@@ -1,0 +1,6 @@
+{
+  "name": "EdgeDesk Live Support",
+  "description": "Real-time customer live support chat platform with embeddable Shadow DOM widget, queue routing, chat handoff, returning customer history, and analytics dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

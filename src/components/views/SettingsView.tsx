@@ -1,0 +1,1037 @@
+import { Palette, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
+import { getContrastForeground, normalizeHexColor } from '../../lib/branding.ts';
+import { cn } from '../../lib/utils.ts';
+import type { AccountRole, Admin, AdminPermissions, AdminStatus, CannedResponse, Category } from '../../shared/types.ts';
+import { ALL_PERMISSIONS, DEFAULT_ADMIN_PERMISSIONS, DEFAULT_SITE_SETTINGS } from '../../shared/types.ts';
+import { Button } from '../ui/button.tsx';
+import { ColorPicker } from '../ui/ColorPicker.tsx';
+import { Dialog } from '../ui/dialog.tsx';
+import { Input, Select, Textarea } from '../ui/input.tsx';
+import { WelcomeImagesManager } from '../ui/WelcomeImagesManager.tsx';
+import { FaqManagerSection } from './FaqManagerSection.tsx';
+
+type SettingsTab = 'admins' | 'branding' | 'faqs' | 'categories' | 'tags' | 'canned';
+
+const COLOR_PRESETS = ['#4F46E5', '#0284C7', '#16A34A', '#D97706', '#DC2626', '#7C3AED'];
+
+const PERMISSION_ITEMS: Array<{ key: keyof AdminPermissions; label: string; hint: string }> = [
+  { key: 'canViewAllCategories', label: 'ดูและรับแชทได้ทุกหมวดหมู่', hint: 'หากปิด จะเห็นเฉพาะหมวดที่ตนรับผิดชอบ' },
+  { key: 'canTransferChat', label: 'โอนสายแชท (Chat Handoff)', hint: 'ส่งต่อห้องแชทให้แอดมินหรือหมวดอื่นได้' },
+  { key: 'canManageTags', label: 'ติดแท็กสถานะลูกค้าและปักหมุดแชท', hint: 'สร้าง/ติดแท็กลูกค้าและปักหมุดแชทสำคัญ' },
+  { key: 'canManageCanned', label: 'จัดการข้อความตอบกลับด่วน', hint: 'เพิ่ม/แก้ไข/ลบ Canned Responses' },
+  { key: 'canViewCustomers', label: 'ดูรายชื่อลูกค้าและประวัติแชทเก่า', hint: 'เข้าหน้า Customer Directory เพื่อดูประวัติรายคน' },
+  { key: 'canExportCustomers', label: 'ส่งออกรายชื่อลูกค้า (CSV / Excel)', hint: 'ดาวน์โหลดไฟล์รายชื่อลูกค้าออกจากระบบได้' },
+  { key: 'canViewAnalytics', label: 'ดูหน้าสรุปสถิติซัพพอร์ต', hint: 'ดูเวลารอเฉลี่ยและภาระงานทีม' },
+  { key: 'canAccessEmbedDemo', label: 'เข้าหน้าฝัง Widget & ทดสอบ', hint: 'ดู Embed Code และหน้าจำลองลูกค้า' },
+  { key: 'canManageCategories', label: 'จัดการหมวดหมู่การพูดคุย', hint: 'เพิ่ม/แก้ไข/ลบหมวดหมู่แชท' },
+];
+
+export function SettingsView({ desk }: { desk: LiveDeskState }) {
+  const isSuperadmin = desk.currentAdmin.accountRole === 'superadmin';
+  const canCategories = canDo(desk.currentAdmin, 'canManageCategories');
+  const canTags = canDo(desk.currentAdmin, 'canManageTags');
+  const canCanned = canDo(desk.currentAdmin, 'canManageCanned');
+
+  const availableTabs = useMemo(() => {
+    const list: Array<{ id: SettingsTab; label: string }> = [];
+    if (isSuperadmin) list.push({ id: 'admins', label: 'ทีมแอดมิน & สิทธิ์' });
+    if (isSuperadmin) list.push({ id: 'branding', label: 'แบรนด์ & ต้อนรับ' });
+    list.push({ id: 'faqs', label: 'คำถามที่พบบ่อย (FAQ)' });
+    if (canCategories) list.push({ id: 'categories', label: 'หมวดหมู่แชท' });
+    if (canTags) list.push({ id: 'tags', label: 'แท็กลูกค้า' });
+    if (canCanned) list.push({ id: 'canned', label: 'ข้อความด่วน' });
+    return list;
+  }, [isSuperadmin, canCategories, canTags, canCanned]);
+
+  const [tab, setTab] = useState<SettingsTab>(availableTabs[0]?.id || 'faqs');
+
+  // Branding & Welcome Settings state (Superadmin only)
+  const [siteName, setSiteName] = useState(desk.siteSettings.siteName);
+  const [logoUrl, setLogoUrl] = useState<string | null>(desk.siteSettings.logoUrl);
+  const [primaryColor, setPrimaryColor] = useState(desk.siteSettings.primaryColor);
+  const [welcomeEnabled, setWelcomeEnabled] = useState(desk.siteSettings.welcomeEnabled);
+  const [welcomeMessage, setWelcomeMessage] = useState(desk.siteSettings.welcomeMessage);
+  const [welcomeImages, setWelcomeImages] = useState<string[]>(
+    desk.siteSettings.welcomeImages?.length
+      ? desk.siteSettings.welcomeImages
+      : desk.siteSettings.welcomeImageUrl
+        ? [desk.siteSettings.welcomeImageUrl]
+        : []
+  );
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [savingBranding, setSavingBranding] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setSiteName(desk.siteSettings.siteName);
+    setLogoUrl(desk.siteSettings.logoUrl);
+    setPrimaryColor(desk.siteSettings.primaryColor);
+    setWelcomeEnabled(desk.siteSettings.welcomeEnabled);
+    setWelcomeMessage(desk.siteSettings.welcomeMessage);
+    setWelcomeImages(
+      desk.siteSettings.welcomeImages?.length
+        ? desk.siteSettings.welcomeImages
+        : desk.siteSettings.welcomeImageUrl
+          ? [desk.siteSettings.welcomeImageUrl]
+          : []
+    );
+  }, [desk.siteSettings]);
+
+  const handleUploadLogo = async (file: File) => {
+    setUploadingLogo(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'อัปโหลดโลโก้ไม่สำเร็จ');
+      setLogoUrl(data.url);
+      toast.success('อัปโหลดโลโก้แล้ว กดบันทึกเพื่อปรับใช้ทันที');
+    } catch (err: any) {
+      toast.error(err.message || 'อัปโหลดโลโก้ไม่สำเร็จ');
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const handleSaveSiteSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const safePrimary = normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor);
+    setPrimaryColor(safePrimary);
+    setSavingBranding(true);
+    try {
+      const res = await desk.authFetch('/api/settings/site', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          siteName: siteName.trim() || DEFAULT_SITE_SETTINGS.siteName,
+          logoUrl,
+          primaryColor: safePrimary,
+          secondaryColor: safePrimary,
+          welcomeEnabled,
+          welcomeMessage: welcomeMessage.trim(),
+          welcomeImages,
+          welcomeImageUrl: welcomeImages[0] ?? null,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'บันทึกการตั้งค่าไม่สำเร็จ');
+        return;
+      }
+      await desk.refreshSiteSettings();
+      toast.success('บันทึกการตั้งค่าแบรนด์ สีธีม และรูปภาพต้อนรับเรียบร้อยแล้ว');
+    } finally {
+      setSavingBranding(false);
+    }
+  };
+
+  // Category modal state
+  const [catDialog, setCatDialog] = useState(false);
+  const [editingCat, setEditingCat] = useState<Category | null>(null);
+  const [catName, setCatName] = useState('');
+  const [catDesc, setCatDesc] = useState('');
+  const [catColor, setCatColor] = useState('#4F46E5');
+
+  // Tag modal state
+  const [tagDialog, setTagDialog] = useState(false);
+  const [tagName, setTagName] = useState('');
+  const [tagColor, setTagColor] = useState('#7C3AED');
+
+  // Admin modal state
+  const [adminDialog, setAdminDialog] = useState(false);
+  const [editingAdmin, setEditingAdmin] = useState<Admin | null>(null);
+  const [admUsername, setAdmUsername] = useState('');
+  const [admName, setAdmName] = useState('');
+  const [admDisplayName, setAdmDisplayName] = useState('');
+  const [admRole, setAdmRole] = useState('');
+  const [admAccountRole, setAdmAccountRole] = useState<AccountRole>('admin');
+  const [admPassword, setAdmPassword] = useState('');
+  const [admStatus, setAdmStatus] = useState<AdminStatus>('online');
+  const [admCats, setAdmCats] = useState<string[]>([]);
+  const [admPerms, setAdmPerms] = useState<AdminPermissions>({ ...DEFAULT_ADMIN_PERMISSIONS });
+
+  // Canned modal state
+  const [cannedDialog, setCannedDialog] = useState(false);
+  const [editingCanned, setEditingCanned] = useState<CannedResponse | null>(null);
+  const [canShortcut, setCanShortcut] = useState('');
+  const [canTitle, setCanTitle] = useState('');
+  const [canContent, setCanContent] = useState('');
+  const [canCatId, setCanCatId] = useState<string>('');
+
+  // --- Categories CRUD ---
+  const openCatModal = (cat?: Category) => {
+    setEditingCat(cat ?? null);
+    setCatName(cat?.name ?? '');
+    setCatDesc(cat?.description ?? '');
+    setCatColor(cat?.color ?? '#4F46E5');
+    setCatDialog(true);
+  };
+
+  const saveCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!catName.trim()) return;
+    const url = editingCat ? `/api/categories/${editingCat.id}` : '/api/categories';
+    const method = editingCat ? 'PATCH' : 'POST';
+    const res = await desk.authFetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: catName, description: catDesc, color: catColor }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || 'บันทึกหมวดหมู่ไม่สำเร็จ');
+      return;
+    }
+    setCatDialog(false);
+    await desk.refreshCategories();
+    toast.success(editingCat ? 'อัปเดตหมวดหมู่แล้ว' : 'เพิ่มหมวดหมู่ใหม่แล้ว');
+  };
+
+  const removeCategory = async (id: string) => {
+    const res = await desk.authFetch(`/api/categories/${id}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast.error(data.error || 'ไม่สามารถลบหมวดหมู่นี้ได้');
+      return;
+    }
+    await desk.refreshCategories();
+    toast.success('ลบหมวดหมู่เรียบร้อยแล้ว');
+  };
+
+  // --- Tags CRUD ---
+  const saveTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tagName.trim()) return;
+    const res = await desk.authFetch('/api/tags', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: tagName, color: tagColor }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || 'เพิ่มแท็กไม่สำเร็จ');
+      return;
+    }
+    setTagDialog(false);
+    setTagName('');
+    await desk.refreshTags();
+    toast.success('เพิ่มแท็กลูกค้าเรียบร้อยแล้ว');
+  };
+
+  const removeTag = async (id: string) => {
+    const res = await desk.authFetch(`/api/tags/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      await desk.refreshTags();
+      toast.success('ลบแท็กเรียบร้อยแล้ว');
+    }
+  };
+
+  // --- Admins & RBAC CRUD (Superadmin Only) ---
+  const openAdminModal = (adm?: Admin) => {
+    setEditingAdmin(adm ?? null);
+    setAdmUsername(adm?.username ?? '');
+    setAdmName(adm?.name ?? '');
+    setAdmDisplayName(adm?.displayName ?? '');
+    setAdmRole(adm?.role ?? 'เจ้าหน้าที่ซัพพอร์ต');
+    setAdmAccountRole(adm?.accountRole ?? 'admin');
+    setAdmPassword('');
+    setAdmStatus(adm?.status ?? 'online');
+    setAdmCats(adm?.categoryIds ?? desk.categories.map((c) => c.id));
+    setAdmPerms(adm ? { ...adm.permissions } : { ...DEFAULT_ADMIN_PERMISSIONS });
+    setAdminDialog(true);
+  };
+
+  const saveAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!admName.trim() || !admUsername.trim()) return;
+    if (!editingAdmin && admPassword.length < 6) {
+      toast.error('กรุณากำหนดรหัสผ่านอย่างน้อย 6 ตัวอักษร');
+      return;
+    }
+    const url = editingAdmin ? `/api/admins/${editingAdmin.id}` : '/api/admins';
+    const method = editingAdmin ? 'PATCH' : 'POST';
+    const payload: Record<string, unknown> = {
+      username: admUsername.trim(),
+      name: admName.trim(),
+      displayName: admDisplayName.trim(),
+      role: admRole.trim(),
+      accountRole: admAccountRole,
+      status: admStatus,
+      categoryIds: admCats,
+      permissions: admAccountRole === 'superadmin' ? ALL_PERMISSIONS : admPerms,
+    };
+    if (admPassword.trim()) payload.password = admPassword;
+
+    const res = await desk.authFetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast.error(data.error || 'บันทึกข้อมูลแอดมินไม่สำเร็จ');
+      return;
+    }
+    setAdminDialog(false);
+    await desk.refreshAdmins();
+    toast.success(editingAdmin ? 'อัปเดตบัญชีและสิทธิ์แอดมินแล้ว' : 'สร้างบัญชีแอดมินใหม่เรียบร้อยแล้ว');
+  };
+
+  const removeAdmin = async (id: string) => {
+    const res = await desk.authFetch(`/api/admins/${id}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast.error(data.error || 'ไม่สามารถลบแอดมินนี้ได้');
+      return;
+    }
+    await desk.refreshAdmins();
+    toast.success('ลบบัญชีแอดมินเรียบร้อยแล้ว');
+  };
+
+  // --- Canned Responses CRUD ---
+  const openCannedModal = (c?: CannedResponse) => {
+    setEditingCanned(c ?? null);
+    setCanShortcut(c?.shortcut ?? '/');
+    setCanTitle(c?.title ?? '');
+    setCanContent(c?.content ?? '');
+    setCanCatId(c?.categoryId ?? '');
+    setCannedDialog(true);
+  };
+
+  const saveCanned = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canShortcut.trim() || !canTitle.trim() || !canContent.trim()) return;
+    const url = editingCanned ? `/api/canned-responses/${editingCanned.id}` : '/api/canned-responses';
+    const method = editingCanned ? 'PATCH' : 'POST';
+    const res = await desk.authFetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shortcut: canShortcut, title: canTitle, content: canContent, categoryId: canCatId || null }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || 'บันทึกข้อความด่วนไม่สำเร็จ');
+      return;
+    }
+    setCannedDialog(false);
+    await desk.refreshCannedResponses();
+    toast.success(editingCanned ? 'อัปเดตข้อความตอบกลับด่วนแล้ว' : 'เพิ่มข้อความตอบกลับด่วนแล้ว');
+  };
+
+  const removeCanned = async (id: string) => {
+    const res = await desk.authFetch(`/api/canned-responses/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      await desk.refreshCannedResponses();
+      toast.success('ลบข้อความตอบกลับด่วนแล้ว');
+    }
+  };
+
+  const activeTab: SettingsTab = availableTabs.some((t) => t.id === tab) ? tab : availableTabs[0]?.id || 'faqs';
+
+  return (
+    <div className="space-y-5 pb-8">
+      <div className="space-y-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-foreground">ตั้งค่าระบบ สิทธิ์ และทีมงาน</h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            จัดการบัญชีแอดมิน แบรนด์และข้อความต้อนรับ คำถามที่พบบ่อย (FAQ) หมวดหมู่แชท แท็กลูกค้า และข้อความตอบกลับด่วน
+          </p>
+        </div>
+
+        {/* Scrollable Segmented Tab Bar (Mobile-friendly, zero clipping) */}
+        <div className="overflow-x-auto pb-1">
+          <div className="inline-flex items-center p-1 rounded-lg bg-secondary gap-1">
+            {availableTabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={cn(
+                  'px-3.5 py-2 sm:py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer',
+                  activeTab === item.id ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Admins & Granular RBAC Tab (Superadmin Only) */}
+      {activeTab === 'admins' && isSuperadmin && (
+        <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-primary" />
+                <span>บัญชีแอดมิน ชื่อนามแฝง และการกำหนดสิทธิ์รายบุคคล</span>
+              </h2>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                สร้างบัญชีพร้อมรหัสผ่านและกำหนดสิทธิ์ละเอียด 9 รายการได้เฉพาะ Superadmin
+              </p>
+            </div>
+            <Button size="sm" onClick={() => openAdminModal()} className="w-full sm:w-auto h-9">
+              <Plus className="h-3.5 w-3.5" />
+              เพิ่มบัญชีแอดมิน
+            </Button>
+          </div>
+
+          {/* Desktop Table */}
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-xs text-muted-foreground">
+                  <th className="text-left font-medium px-5 py-2.5">ชื่อ / นามแฝงที่ลูกค้าเห็น</th>
+                  <th className="text-left font-medium px-3 py-2.5">บทบาท / ชื่อผู้ใช้</th>
+                  <th className="text-left font-medium px-3 py-2.5">สิทธิ์ที่เปิดใช้งาน</th>
+                  <th className="text-right font-medium px-5 py-2.5">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/70">
+                {desk.admins.map((adm) => {
+                  const enabledPermsCount =
+                    adm.accountRole === 'superadmin'
+                      ? PERMISSION_ITEMS.length
+                      : PERMISSION_ITEMS.filter((p) => adm.permissions[p.key]).length;
+                  return (
+                    <tr key={adm.id} className="hover:bg-secondary/35 transition-colors">
+                      <td className="px-5 py-3">
+                        <div className="font-medium text-foreground">{adm.name}</div>
+                        <div className="text-xs text-primary">นามแฝง: {adm.displayName}</div>
+                      </td>
+                      <td className="px-3 py-3 text-xs">
+                        <div className="font-medium text-foreground">
+                          {adm.accountRole === 'superadmin' ? 'Superadmin' : 'Admin'} · {adm.role}
+                        </div>
+                        <div className="text-muted-foreground mt-0.5 font-mono">
+                          @{adm.username} {!adm.hasPassword && '· ยังไม่ตั้งรหัสผ่าน'}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-xs text-muted-foreground">
+                        {adm.accountRole === 'superadmin' ? (
+                          <span className="text-foreground font-medium">สิทธิ์เต็มระบบทุกส่วน</span>
+                        ) : (
+                          <span>
+                            เปิดใช้งาน <span className="font-mono tabular-nums text-foreground font-medium">{enabledPermsCount}/{PERMISSION_ITEMS.length}</span> สิทธิ์
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button size="icon" variant="ghost" onClick={() => openAdminModal(adm)} aria-label="แก้ไขสิทธิ์แอดมิน">
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          {adm.id !== desk.currentAdmin.id && (
+                            <Button size="icon" variant="ghost" onClick={() => removeAdmin(adm.id)} aria-label="ลบแอดมิน">
+                              <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile Stacked Cards */}
+          <div className="md:hidden divide-y divide-border/70">
+            {desk.admins.map((adm) => {
+              const enabledPermsCount =
+                adm.accountRole === 'superadmin'
+                  ? PERMISSION_ITEMS.length
+                  : PERMISSION_ITEMS.filter((p) => adm.permissions[p.key]).length;
+              return (
+                <div key={adm.id} className="p-4 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-foreground truncate">{adm.name}</div>
+                      <div className="text-xs text-primary">นามแฝง: {adm.displayName}</div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => openAdminModal(adm)}>
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      {adm.id !== desk.currentAdmin.id && (
+                        <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => removeAdmin(adm.id)}>
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {adm.accountRole === 'superadmin' ? 'Superadmin' : 'Admin'} · <span className="font-mono">@{adm.username}</span>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {adm.accountRole === 'superadmin'
+                      ? 'สิทธิ์เต็มระบบทุกส่วน'
+                      : `สิทธิ์ที่เปิดใช้งาน ${enabledPermsCount}/${PERMISSION_ITEMS.length} รายการ${!adm.hasPassword ? ' · ยังไม่ตั้งรหัสผ่าน' : ''}`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Branding, Dynamic Favicon, Modern Single Color Picker & Multi-Image Auto Welcome Tab (Superadmin Only) */}
+      {activeTab === 'branding' && isSuperadmin && (
+        <form onSubmit={handleSaveSiteSettings} className="space-y-5">
+          {/* Section 1: Site Branding & Modern Single Color Picker */}
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-border">
+              <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                <Palette className="h-4 w-4 text-primary" />
+                <span>ชื่อเว็บ โลโก้ (Favicon) และสีธีมหลัก</span>
+              </h2>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                ใช้สีหลักเพียงสีเดียวปรับอัตโนมัติทั้งโหมดสว่าง (Light) โหมดมืด (Dark) และหน้าต่างแชทลูกค้า · แก้ไขได้เฉพาะ Superadmin
+              </p>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-6">
+              {/* Site Name + Logo Upload */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-foreground">ชื่อเว็บไซต์ / ชื่อแบรนด์</label>
+                  <Input
+                    value={siteName}
+                    onChange={(e) => setSiteName(e.target.value)}
+                    placeholder="เช่น EdgeDesk"
+                    maxLength={80}
+                    required
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    แสดงบนแถบเมนู หน้าล็อกอิน แท็บเบราว์เซอร์ และชื่อหัวหน้าต่างแชทของลูกค้า
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-foreground">โลโก้เว็บไซต์ & ไอคอนแท็บเบราว์เซอร์ (Favicon)</label>
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        handleUploadLogo(file);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="h-12 w-12 rounded-xl border border-border bg-secondary/50 flex items-center justify-center overflow-hidden shrink-0">
+                      {logoUrl ? (
+                        <img src={logoUrl} alt="ตัวอย่างโลโก้" className="h-full w-full object-cover" />
+                      ) : (
+                        <span
+                          className="h-full w-full flex items-center justify-center text-sm font-bold"
+                          style={{
+                            backgroundColor: normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor),
+                            color: getContrastForeground(normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor)),
+                          }}
+                        >
+                          {(siteName.trim().charAt(0) || 'E').toUpperCase()}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={uploadingLogo}
+                        onClick={() => logoInputRef.current?.click()}
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        {uploadingLogo ? 'กำลังอัปโหลด...' : logoUrl ? 'เปลี่ยนรูปโลโก้' : 'อัปโหลดโลโก้'}
+                      </Button>
+                      {logoUrl && (
+                        <Button type="button" size="sm" variant="ghost" onClick={() => setLogoUrl(null)}>
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          ลบโลโก้
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {/* Browser Tab Favicon Preview */}
+                  <div className="inline-flex items-center gap-2 rounded-lg border border-border bg-secondary/40 px-2.5 py-1.5 text-[11px] text-muted-foreground max-w-full">
+                    {logoUrl ? (
+                      <img src={logoUrl} alt="" className="h-3.5 w-3.5 rounded-xs object-cover shrink-0" />
+                    ) : (
+                      <span
+                        className="h-3.5 w-3.5 rounded-xs shrink-0 inline-block"
+                        style={{ backgroundColor: normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor) }}
+                      />
+                    )}
+                    <span className="truncate font-medium text-foreground">{siteName.trim() || 'EdgeDesk'} — Live Support</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Modern Unified Single Color Picker */}
+              <div className="pt-5 border-t border-border space-y-2">
+                <div className="text-xs font-medium text-foreground">สีธีมหลัก (ใช้ร่วมกันทั้ง Light UI และ Dark UI)</div>
+                <ColorPicker
+                  value={primaryColor}
+                  onChange={setPrimaryColor}
+                  defaultHex={DEFAULT_SITE_SETTINGS.primaryColor}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Section 2: Auto Welcome Message & Ordered Multi-Image Promo Gallery */}
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                  <Sparkles className="h-4 w-4 text-primary" />
+                  <span>ข้อความต้อนรับ & รูปภาพโปรโมชั่นอัตโนมัติ</span>
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  ส่งข้อความและชุดรูปภาพโปรโมชั่นเรียงตามลำดับให้ลูกค้าเห็นทันทีเมื่อเริ่มแชทใหม่
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={welcomeEnabled}
+                  onChange={(e) => setWelcomeEnabled(e.target.checked)}
+                  className="h-4 w-4 accent-primary cursor-pointer"
+                />
+                <span>{welcomeEnabled ? 'เปิดใช้งานอยู่' : 'ปิดใช้งาน'}</span>
+              </label>
+            </div>
+
+            <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[1.35fr_1fr] gap-6 items-start">
+              <div className="space-y-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-foreground">ข้อความต้อนรับอัตโนมัติ</label>
+                  <Textarea
+                    value={welcomeMessage}
+                    onChange={(e) => setWelcomeMessage(e.target.value)}
+                    rows={3}
+                    maxLength={1000}
+                    placeholder="เช่น สวัสดีครับ ยินดีต้อนรับ! แจ้งเรื่องที่ต้องการสอบถามได้เลยครับ หรือดูโปรโมชั่นพิเศษด้านล่างนี้"
+                  />
+                </div>
+
+                <WelcomeImagesManager images={welcomeImages} onChange={setWelcomeImages} maxImages={10} />
+              </div>
+
+              {/* Live Preview inside Customer Chat Bubble */}
+              <div className="rounded-xl border border-border bg-background/60 p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                  <span>ตัวอย่างลำดับที่ลูกค้าจะเห็นทันที</span>
+                  {welcomeImages.length > 0 && (
+                    <span className="font-mono tabular-nums">{welcomeImages.length} รูป</span>
+                  )}
+                </div>
+                {!welcomeEnabled ? (
+                  <div className="py-8 text-center text-xs text-muted-foreground">
+                    ปิดข้อความต้อนรับอัตโนมัติอยู่
+                  </div>
+                ) : !welcomeMessage.trim() && welcomeImages.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-muted-foreground">
+                    กรอกข้อความหรือลากวางรูปภาพเพื่อแสดงตัวอย่าง
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-w-[300px]">
+                    <div className="text-[11px] text-muted-foreground">{siteName.trim() || 'EdgeDesk'} · ทันทีที่เปิดแชท</div>
+                    {welcomeMessage.trim() && (
+                      <div className="rounded-xl rounded-bl-sm border border-border bg-card px-3.5 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words">
+                        {welcomeMessage.trim()}
+                      </div>
+                    )}
+                    {welcomeImages.map((imgUrl, idx) => (
+                      <div key={`${imgUrl}-${idx}`} className="relative">
+                        <img
+                          src={imgUrl}
+                          alt={`ตัวอย่างโปรโมชั่น ${idx + 1}`}
+                          referrerPolicy="no-referrer"
+                          className="max-w-full max-h-44 rounded-xl border border-border object-cover"
+                        />
+                        <span className="absolute top-2 left-2 rounded-md bg-black/70 text-white px-1.5 py-0.5 text-[10px] font-mono tabular-nums">
+                          #{idx + 1}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button type="submit" disabled={savingBranding} className="w-full sm:w-auto h-10 px-5">
+              {savingBranding ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าแบรนด์และข้อความต้อนรับ'}
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {/* FAQ Auto-Reply Tab (Accessible to both Admin & Superadmin) */}
+      {activeTab === 'faqs' && <FaqManagerSection desk={desk} />}
+
+      {/* Categories Tab */}
+      {activeTab === 'categories' && canCategories && (
+        <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">หมวดหมู่สำหรับคัดแยกคิวลูกค้า</h2>
+              <p className="text-xs text-muted-foreground">แสดงในฟอร์มก่อนเริ่มแชทของ Customer Widget อัตโนมัติ</p>
+            </div>
+            <Button size="sm" onClick={() => openCatModal()} className="w-full sm:w-auto h-9">
+              <Plus className="h-3.5 w-3.5" />
+              เพิ่มหมวดหมู่
+            </Button>
+          </div>
+          <div className="divide-y divide-border/70">
+            {desk.categories.map((cat) => (
+              <div key={cat.id} className="px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-secondary/35 transition-colors">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <span className="h-2.5 w-2.5 rounded-xs shrink-0" style={{ backgroundColor: cat.color }} />
+                    <span className="text-sm font-medium text-foreground truncate">{cat.name}</span>
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-0.5 pl-5">{cat.description || 'ไม่มีคำอธิบาย'}</p>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCatModal(cat)}>
+                    <Pencil className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeCategory(cat.id)}>
+                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Customer Tags Tab */}
+      {activeTab === 'tags' && canTags && (
+        <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">แท็กสถานะลูกค้า (LINE OA Tags)</h2>
+              <p className="text-xs text-muted-foreground">ใช้ติดป้ายกลุ่มลูกค้าในห้องแชทและกรองรายชื่อลูกค้า</p>
+            </div>
+            <Button size="sm" onClick={() => setTagDialog(true)} className="w-full sm:w-auto h-9">
+              <Plus className="h-3.5 w-3.5" />
+              เพิ่มแท็กใหม่
+            </Button>
+          </div>
+          <div className="divide-y divide-border/70">
+            {desk.tags.map((t) => (
+              <div key={t.id} className="px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
+                  <span className="text-sm font-medium text-foreground">{t.name}</span>
+                </div>
+                <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeTag(t.id)} aria-label="ลบแท็ก">
+                  <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Canned Responses Tab */}
+      {activeTab === 'canned' && canCanned && (
+        <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">ข้อความตอบกลับด่วน (Canned Responses)</h2>
+              <p className="text-xs text-muted-foreground">
+                พิมพ์เครื่องหมาย <span className="font-mono text-foreground">/</span> ในช่องแชท Inbox เพื่อแทรกทันที
+              </p>
+            </div>
+            <Button size="sm" onClick={() => openCannedModal()} className="w-full sm:w-auto h-9">
+              <Plus className="h-3.5 w-3.5" />
+              เพิ่มข้อความด่วน
+            </Button>
+          </div>
+          <div className="divide-y divide-border/70">
+            {desk.cannedResponses.map((c) => {
+              const catName = c.categoryId ? desk.categories.find((cat) => cat.id === c.categoryId)?.name : 'ใช้ได้ทุกหมวด';
+              return (
+                <div key={c.id} className="px-4 sm:px-5 py-3.5 flex items-start justify-between gap-3 hover:bg-secondary/35 transition-colors">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+                      <span className="font-mono font-semibold text-primary">{c.shortcut}</span>
+                      <span className="font-medium text-foreground">{c.title}</span>
+                      <span className="text-xs text-muted-foreground">· {catName}</span>
+                    </div>
+                    <p className="text-xs text-muted-foreground leading-relaxed">{c.content}</p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCannedModal(c)}>
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeCanned(c.id)}>
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Admin + Granular Permissions Modal */}
+      <Dialog
+        open={adminDialog}
+        onClose={() => setAdminDialog(false)}
+        title={editingAdmin ? 'แก้ไขบัญชีและสิทธิ์แอดมิน' : 'เพิ่มบัญชีแอดมินใหม่'}
+        description="กำหนดชื่อ ชื่อนามแฝงที่ลูกค้าเห็น ชื่อผู้ใช้ รหัสผ่าน และสิทธิ์การเข้าถึงรายบุคคล"
+        className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+      >
+        <form onSubmit={saveAdmin} className="space-y-4 overflow-y-auto max-h-[72vh] pr-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">ชื่อ *</label>
+              <Input value={admName} onChange={(e) => setAdmName(e.target.value)} required placeholder="เช่น ดา" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">ชื่อนามแฝง (ที่ลูกค้าเห็น) *</label>
+              <Input value={admDisplayName} onChange={(e) => setAdmDisplayName(e.target.value)} required placeholder="เช่น แอดมินดา" />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">ชื่อผู้ใช้ (Username) *</label>
+              <Input
+                type="text"
+                value={admUsername}
+                onChange={(e) => setAdmUsername(e.target.value)}
+                required
+                autoCapitalize="none"
+                autoCorrect="off"
+                placeholder="เช่น admin02"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">
+                {editingAdmin ? 'ตั้งรหัสผ่านใหม่ (เว้นว่างหากไม่เปลี่ยน)' : 'รหัสผ่าน (อย่างน้อย 6 ตัว) *'}
+              </label>
+              <Input
+                type="password"
+                value={admPassword}
+                onChange={(e) => setAdmPassword(e.target.value)}
+                required={!editingAdmin}
+                minLength={editingAdmin && !admPassword ? undefined : 6}
+                placeholder="••••••"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">บทบาทบัญชี</label>
+              <Select value={admAccountRole} onChange={(e) => setAdmAccountRole(e.target.value as AccountRole)}>
+                <option value="admin">Admin (กำหนดสิทธิ์ได้)</option>
+                <option value="superadmin">Superadmin (สิทธิ์เต็มระบบ)</option>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">ตำแหน่งงาน</label>
+              <Input value={admRole} onChange={(e) => setAdmRole(e.target.value)} placeholder="เจ้าหน้าที่ซัพพอร์ต" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">สถานะ</label>
+              <Select value={admStatus} onChange={(e) => setAdmStatus(e.target.value as AdminStatus)}>
+                <option value="online">พร้อมรับสาย</option>
+                <option value="busy">ติดสาย</option>
+                <option value="offline">ออฟไลน์</option>
+              </Select>
+            </div>
+          </div>
+
+          {/* Assigned Categories */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">หมวดหมู่ที่รับผิดชอบ</label>
+            <div className="grid grid-cols-2 gap-2">
+              {desk.categories.map((cat) => {
+                const checked = admCats.includes(cat.id);
+                return (
+                  <label
+                    key={cat.id}
+                    className="flex items-center gap-2 text-xs text-foreground cursor-pointer rounded-lg border border-border px-2.5 py-2 hover:bg-secondary/50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setAdmCats((prev) => (prev.includes(cat.id) ? prev.filter((id) => id !== cat.id) : [...prev, cat.id]))
+                      }
+                      className="accent-primary"
+                    />
+                    <span className="truncate">{cat.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Granular 9 Permissions */}
+          {admAccountRole === 'admin' ? (
+            <div className="space-y-2 pt-1">
+              <label className="text-xs font-semibold text-foreground">กำหนดสิทธิ์รายบุคคล (Granular Permissions)</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {PERMISSION_ITEMS.map((perm) => (
+                  <label
+                    key={perm.key}
+                    className="flex items-start gap-2.5 rounded-lg border border-border p-2.5 cursor-pointer hover:bg-secondary/40 transition-colors"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(admPerms[perm.key])}
+                      onChange={(e) => setAdmPerms((prev) => ({ ...prev, [perm.key]: e.target.checked }))}
+                      className="mt-0.5 accent-primary"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-foreground">{perm.label}</div>
+                      <div className="text-[11px] text-muted-foreground">{perm.hint}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg bg-accent/60 p-3 text-xs text-foreground">
+              บัญชีระดับ <strong>Superadmin</strong> ได้รับสิทธิ์เต็มระบบทุกหมวดหมู่ รวมถึงการเพิ่ม/ลบ/กำหนดสิทธิ์แอดมินทั้งหมดโดยอัตโนมัติ
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-border">
+            <Button type="button" variant="outline" onClick={() => setAdminDialog(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit">บันทึกบัญชีแอดมิน</Button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/* Category Dialog */}
+      <Dialog open={catDialog} onClose={() => setCatDialog(false)} title={editingCat ? 'แก้ไขหมวดหมู่' : 'เพิ่มหมวดหมู่ใหม่'}>
+        <form onSubmit={saveCategory} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">ชื่อหมวดหมู่ *</label>
+            <Input value={catName} onChange={(e) => setCatName(e.target.value)} required placeholder="เช่น สอบถามข้อมูลสินค้า" />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">คำอธิบายสั้น</label>
+            <Input value={catDesc} onChange={(e) => setCatDesc(e.target.value)} placeholder="รายละเอียดสั้นสำหรับทีมงาน" />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">สีประจำหมวด</label>
+            <div className="flex items-center gap-2">
+              {COLOR_PRESETS.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => setCatColor(hex)}
+                  className={cn(
+                    'h-8 w-8 rounded-md cursor-pointer transition-transform',
+                    catColor === hex ? 'ring-2 ring-offset-2 ring-ring ring-offset-card scale-105' : ''
+                  )}
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setCatDialog(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit">บันทึก</Button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/* Tag Dialog */}
+      <Dialog open={tagDialog} onClose={() => setTagDialog(false)} title="เพิ่มแท็กสถานะลูกค้าใหม่">
+        <form onSubmit={saveTag} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">ชื่อแท็ก *</label>
+            <Input value={tagName} onChange={(e) => setTagName(e.target.value)} required placeholder="เช่น รอจัดส่ง, สนใจอัปเกรด" />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">สีแท็ก</label>
+            <div className="flex items-center gap-2">
+              {COLOR_PRESETS.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => setTagColor(hex)}
+                  className={cn(
+                    'h-8 w-8 rounded-md cursor-pointer transition-transform',
+                    tagColor === hex ? 'ring-2 ring-offset-2 ring-ring ring-offset-card scale-105' : ''
+                  )}
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setTagDialog(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit">บันทึกแท็ก</Button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/* Canned Response Dialog */}
+      <Dialog open={cannedDialog} onClose={() => setCannedDialog(false)} title={editingCanned ? 'แก้ไขข้อความตอบกลับด่วน' : 'เพิ่มข้อความตอบกลับด่วน'}>
+        <form onSubmit={saveCanned} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">คีย์ลัด (ขึ้นต้นด้วย /) *</label>
+              <Input value={canShortcut} onChange={(e) => setCanShortcut(e.target.value)} required placeholder="/refund" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">หมวดหมู่ที่เกี่ยวข้อง</label>
+              <Select value={canCatId} onChange={(e) => setCanCatId(e.target.value)}>
+                <option value="">ใช้ได้ทุกหมวด</option>
+                {desk.categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">ชื่อหัวข้อ *</label>
+            <Input value={canTitle} onChange={(e) => setCanTitle(e.target.value)} required placeholder="เช่น ขั้นตอนขอคืนเงิน" />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">เนื้อหาข้อความ *</label>
+            <Textarea value={canContent} onChange={(e) => setCanContent(e.target.value)} required rows={4} />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" onClick={() => setCannedDialog(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit">บันทึก</Button>
+          </div>
+        </form>
+      </Dialog>
+    </div>
+  );
+}

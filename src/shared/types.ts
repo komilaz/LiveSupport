@@ -1,0 +1,309 @@
+export type AdminStatus = 'online' | 'busy' | 'offline';
+export type AccountRole = 'superadmin' | 'admin';
+export type RoomStatus = 'queued' | 'active' | 'resolved';
+export type SenderType = 'customer' | 'admin' | 'system';
+
+export interface AdminPermissions {
+  canViewAllCategories: boolean;
+  canTransferChat: boolean;
+  canManageTags: boolean;
+  canManageCanned: boolean;
+  canViewCustomers: boolean;
+  canExportCustomers: boolean;
+  canViewAnalytics: boolean;
+  canAccessEmbedDemo: boolean;
+  canManageCategories: boolean;
+}
+
+export const ALL_PERMISSIONS: AdminPermissions = {
+  canViewAllCategories: true,
+  canTransferChat: true,
+  canManageTags: true,
+  canManageCanned: true,
+  canViewCustomers: true,
+  canExportCustomers: true,
+  canViewAnalytics: true,
+  canAccessEmbedDemo: true,
+  canManageCategories: true,
+};
+
+export const DEFAULT_ADMIN_PERMISSIONS: AdminPermissions = {
+  canViewAllCategories: false,
+  canTransferChat: true,
+  canManageTags: true,
+  canManageCanned: true,
+  canViewCustomers: true,
+  canExportCustomers: false,
+  canViewAnalytics: false,
+  canAccessEmbedDemo: false,
+  canManageCategories: false,
+};
+
+export interface Category {
+  id: string;
+  name: string;
+  description: string;
+  color: string;
+  sortOrder: number;
+  createdAt: number;
+}
+
+export interface Tag {
+  id: string;
+  name: string;
+  color: string;
+  createdAt: number;
+}
+
+export interface SiteSettings {
+  siteName: string;
+  logoUrl: string | null;
+  primaryColor: string;
+  secondaryColor: string;
+  welcomeEnabled: boolean;
+  welcomeMessage: string;
+  welcomeImageUrl: string | null;
+  welcomeImages: string[];
+  updatedAt: number;
+}
+
+export const DEFAULT_SITE_SETTINGS: SiteSettings = {
+  siteName: 'EdgeDesk',
+  logoUrl: null,
+  primaryColor: '#4F46E5',
+  secondaryColor: '#4F46E5',
+  welcomeEnabled: true,
+  welcomeMessage:
+    'สวัสดีครับ ยินดีต้อนรับสู่ทีมซัพพอร์ต สามารถพิมพ์คำถามหรือส่งรูปภาพเข้ามาได้เลยครับ เจ้าหน้าที่จะรีบดูแลให้ทันที',
+  welcomeImageUrl: null,
+  welcomeImages: [],
+  updatedAt: 0,
+};
+
+export interface Admin {
+  id: string;
+  username: string;
+  name: string;
+  displayName: string; // Customer-facing alias (ชื่อนามแฝง)
+  role: string; // Job title (ตำแหน่ง)
+  accountRole: AccountRole; // superadmin | admin
+  status: AdminStatus;
+  categoryIds: string[];
+  permissions: AdminPermissions;
+  hasPassword?: boolean;
+  initials: string;
+  avatarColor: string;
+  createdAt: number;
+}
+
+export interface PublicAdminInfo {
+  id: string;
+  displayName: string;
+  status: AdminStatus;
+}
+
+export interface Customer {
+  id: string;
+  firstName: string;
+  lastName: string;
+  fullName: string;
+  phone: string;
+  tags: Tag[];
+  createdAt: number;
+  lastSeenAt: number;
+  totalRooms?: number;
+}
+
+export interface CustomerDirectoryItem extends Customer {
+  totalRooms: number;
+  totalMessages: number;
+  lastCategoryId: string | null;
+  lastCategoryName: string;
+  lastRoomId: string | null;
+  lastRoomStatus: RoomStatus | null;
+  lastMessagePreview: string;
+}
+
+export interface Room {
+  id: string;
+  customerId: string;
+  categoryId: string;
+  assignedAdminId: string | null;
+  status: RoomStatus;
+  queuePosition: number | null;
+  createdAt: number;
+  acceptedAt: number | null;
+  resolvedAt: number | null;
+  lastMessageAt: number;
+  lastMessagePreview: string;
+  unreadByAdmin: number;
+  isPinned?: boolean;
+  isMuted?: boolean;
+  // Joined view fields
+  customer?: Customer;
+  category?: Category;
+  assignedAdmin?: Admin | PublicAdminInfo | null;
+}
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  customerId: string;
+  senderType: SenderType;
+  senderId: string | null;
+  senderName: string;
+  content: string;
+  imageUrl: string | null;
+  createdAt: number;
+  roomCategoryName?: string;
+  roomCreatedAt?: number;
+}
+
+export interface CannedResponse {
+  id: string;
+  shortcut: string;
+  title: string;
+  content: string;
+  categoryId: string | null;
+  createdAt: number;
+}
+
+export interface FaqItem {
+  id: string;
+  question: string;
+  answer: string;
+  imageUrls: string[];
+  isActive: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HandoffLog {
+  id: string;
+  roomId: string;
+  fromAdminId: string | null;
+  fromAdminName: string | null;
+  toAdminId: string | null;
+  toAdminName: string | null;
+  fromCategoryId: string | null;
+  fromCategoryName: string | null;
+  toCategoryId: string | null;
+  toCategoryName: string | null;
+  note: string;
+  createdAt: number;
+}
+
+export interface AnalyticsSummary {
+  avgWaitSeconds: number;
+  activeCount: number;
+  queuedCount: number;
+  resolvedCount: number;
+  totalRooms: number;
+  totalCustomers: number;
+  returningCustomers: number;
+  categoryBreakdown: Array<{
+    categoryId: string;
+    categoryName: string;
+    color: string;
+    total: number;
+    queued: number;
+    active: number;
+    resolved: number;
+    avgWaitSeconds: number;
+  }>;
+  hourlyVolume: Array<{
+    hour: string;
+    count: number;
+  }>;
+  agentWorkload: Array<{
+    adminId: string;
+    name: string;
+    displayName: string;
+    role: string;
+    status: AdminStatus;
+    activeChats: number;
+    resolvedChats: number;
+    avgWaitSeconds: number;
+  }>;
+}
+
+export interface WidgetSessionResponse {
+  customer: Customer;
+  isReturning: boolean;
+  room: Room;
+  messages: ChatMessage[];
+  pastRooms: Array<{
+    id: string;
+    categoryName: string;
+    status: RoomStatus;
+    createdAt: number;
+    resolvedAt: number | null;
+  }>;
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  envConfigured: boolean;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  admin: Admin;
+}
+
+export type WsClientEvent =
+  | { type: 'admin:subscribe'; token: string }
+  | { type: 'customer:subscribe'; roomId: string; customerId: string }
+  | {
+      type: 'message:send';
+      roomId: string;
+      customerId: string;
+      senderType: 'customer' | 'admin';
+      senderId: string | null;
+      senderName: string;
+      content: string;
+      imageUrl?: string | null;
+      clientMessageId?: string;
+    }
+  | { type: 'typing:update'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
+  | { type: 'room:accept'; roomId: string }
+  | { type: 'room:handoff'; roomId: string; toAdminId: string | null; toCategoryId: string | null; note: string }
+  | { type: 'room:resolve'; roomId: string }
+  | { type: 'room:mark_read'; roomId: string }
+  | { type: 'ping' };
+
+export type WsServerEvent =
+  | {
+      type: 'init:admin';
+      rooms: Room[];
+      categories: Category[];
+      admins: Admin[];
+      tags: Tag[];
+      pinnedRoomIds: string[];
+      mutedRoomIds: string[];
+      siteSettings: SiteSettings;
+      faqs: FaqItem[];
+    }
+  | {
+      type: 'init:customer';
+      room: Room;
+      messages: ChatMessage[];
+      queuePosition: number | null;
+      siteSettings: SiteSettings;
+      faqs: FaqItem[];
+    }
+  | { type: 'room:updated'; room: Room }
+  | { type: 'queue:updated'; rooms: Room[]; newQueuedRoomId?: string }
+  | { type: 'message:created'; message: ChatMessage; room: Room }
+  | { type: 'typing:state'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
+  | { type: 'room:handoff_notice'; roomId: string; handoff: HandoffLog; room: Room; systemMessage: ChatMessage }
+  | { type: 'admins:updated'; admins: Admin[] }
+  | { type: 'categories:updated'; categories: Category[] }
+  | { type: 'tags:updated'; tags: Tag[] }
+  | { type: 'pins:updated'; pinnedRoomIds: string[] }
+  | { type: 'mutes:updated'; mutedRoomIds: string[] }
+  | { type: 'settings:updated'; siteSettings: SiteSettings }
+  | { type: 'faqs:updated'; faqs: FaqItem[] }
+  | { type: 'pong' }
+  | { type: 'error'; message: string };
