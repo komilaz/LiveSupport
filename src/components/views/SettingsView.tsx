@@ -1,11 +1,25 @@
-import { Palette, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Clock, ImagePlus, Palette, Pencil, Plus, ShieldCheck, Shuffle, Sparkles, Timer, Trash2, Upload } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
 import { getContrastForeground, normalizeHexColor } from '../../lib/branding.ts';
 import { cn } from '../../lib/utils.ts';
-import type { AccountRole, Admin, AdminPermissions, AdminStatus, CannedResponse, Category } from '../../shared/types.ts';
-import { ALL_PERMISSIONS, DEFAULT_ADMIN_PERMISSIONS, DEFAULT_SITE_SETTINGS } from '../../shared/types.ts';
+import type {
+  AccountRole,
+  Admin,
+  AdminPermissions,
+  AdminStatus,
+  BusinessHoursConfig,
+  CannedResponse,
+  Category,
+} from '../../shared/types.ts';
+import {
+  ALL_PERMISSIONS,
+  DEFAULT_ADMIN_PERMISSIONS,
+  DEFAULT_BUSINESS_HOURS,
+  DEFAULT_SITE_SETTINGS,
+  isWithinBusinessHours,
+} from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
 import { ColorPicker } from '../ui/ColorPicker.tsx';
 import { Dialog } from '../ui/dialog.tsx';
@@ -13,13 +27,31 @@ import { Input, Select, Textarea } from '../ui/input.tsx';
 import { WelcomeImagesManager } from '../ui/WelcomeImagesManager.tsx';
 import { FaqManagerSection } from './FaqManagerSection.tsx';
 
-type SettingsTab = 'admins' | 'branding' | 'faqs' | 'categories' | 'tags' | 'canned';
+type SettingsTab = 'admins' | 'branding' | 'operations' | 'faqs' | 'categories' | 'tags' | 'canned';
+
+const DAY_LABELS: Array<{ day: number; label: string }> = [
+  { day: 1, label: 'วันจันทร์' },
+  { day: 2, label: 'วันอังคาร' },
+  { day: 3, label: 'วันพุธ' },
+  { day: 4, label: 'วันพฤหัสบดี' },
+  { day: 5, label: 'วันศุกร์' },
+  { day: 6, label: 'วันเสาร์' },
+  { day: 0, label: 'วันอาทิตย์' },
+];
+
+const CANNED_VARIABLES = [
+  { token: '{{ชื่อลูกค้า}}', hint: 'ชื่อจริงลูกค้า' },
+  { token: '{{ชื่อเต็มลูกค้า}}', hint: 'ชื่อ-นามสกุล' },
+  { token: '{{เบอร์โทร}}', hint: 'เบอร์โทรลูกค้า' },
+  { token: '{{ชื่อแอดมิน}}', hint: 'นามแฝงแอดมิน' },
+  { token: '{{ชื่อแบรนด์}}', hint: 'ชื่อเว็บไซต์' },
+];
 
 const COLOR_PRESETS = ['#4F46E5', '#0284C7', '#16A34A', '#D97706', '#DC2626', '#7C3AED'];
 
 const PERMISSION_ITEMS: Array<{ key: keyof AdminPermissions; label: string; hint: string }> = [
   { key: 'canViewAllCategories', label: 'ดูและรับแชทได้ทุกหมวดหมู่', hint: 'หากปิด จะเห็นเฉพาะหมวดที่ตนรับผิดชอบ' },
-  { key: 'canTransferChat', label: 'โอนสายแชท (Chat Handoff)', hint: 'ส่งต่อห้องแชทให้แอดมินหรือหมวดอื่นได้' },
+  { key: 'canTransferChat', label: 'โอนแชตให้ทีมงาน (Chat Handoff)', hint: 'ส่งต่อห้องแชตให้แอดมินหรือหมวดอื่นได้' },
   { key: 'canManageTags', label: 'ติดแท็กสถานะลูกค้าและปักหมุดแชท', hint: 'สร้าง/ติดแท็กลูกค้าและปักหมุดแชทสำคัญ' },
   { key: 'canManageCanned', label: 'จัดการข้อความตอบกลับด่วน', hint: 'เพิ่ม/แก้ไข/ลบ Canned Responses' },
   { key: 'canViewCustomers', label: 'ดูรายชื่อลูกค้าและประวัติแชทเก่า', hint: 'เข้าหน้า Customer Directory เพื่อดูประวัติรายคน' },
@@ -39,6 +71,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
     const list: Array<{ id: SettingsTab; label: string }> = [];
     if (isSuperadmin) list.push({ id: 'admins', label: 'ทีมแอดมิน & สิทธิ์' });
     if (isSuperadmin) list.push({ id: 'branding', label: 'แบรนด์ & ต้อนรับ' });
+    if (isSuperadmin) list.push({ id: 'operations', label: 'เวลาทำการ & คิวอัตโนมัติ' });
     list.push({ id: 'faqs', label: 'คำถามที่พบบ่อย (FAQ)' });
     if (canCategories) list.push({ id: 'categories', label: 'หมวดหมู่แชท' });
     if (canTags) list.push({ id: 'tags', label: 'แท็กลูกค้า' });
@@ -65,6 +98,15 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
   const [savingBranding, setSavingBranding] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Operations: Business Hours, SLA & Auto-Assign state (Superadmin only)
+  const [businessHours, setBusinessHours] = useState<BusinessHoursConfig>(
+    desk.siteSettings.businessHours || DEFAULT_BUSINESS_HOURS
+  );
+  const [slaWarningMinutes, setSlaWarningMinutes] = useState<number>(desk.siteSettings.slaWarningMinutes || 3);
+  const [slaBreachMinutes, setSlaBreachMinutes] = useState<number>(desk.siteSettings.slaBreachMinutes || 5);
+  const [autoAssignEnabled, setAutoAssignEnabled] = useState<boolean>(Boolean(desk.siteSettings.autoAssignEnabled));
+  const [savingOperations, setSavingOperations] = useState(false);
+
   useEffect(() => {
     setSiteName(desk.siteSettings.siteName);
     setLogoUrl(desk.siteSettings.logoUrl);
@@ -78,6 +120,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           ? [desk.siteSettings.welcomeImageUrl]
           : []
     );
+    setBusinessHours(desk.siteSettings.businessHours || DEFAULT_BUSINESS_HOURS);
+    setSlaWarningMinutes(desk.siteSettings.slaWarningMinutes || 3);
+    setSlaBreachMinutes(desk.siteSettings.slaBreachMinutes || 5);
+    setAutoAssignEnabled(Boolean(desk.siteSettings.autoAssignEnabled));
   }, [desk.siteSettings]);
 
   const handleUploadLogo = async (file: File) => {
@@ -86,7 +132,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
       const fd = new FormData();
       fd.append('file', file);
       const res = await fetch('/api/uploads', { method: 'POST', body: fd });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'อัปโหลดโลโก้ไม่สำเร็จ');
       setLogoUrl(data.url);
       toast.success('อัปโหลดโลโก้แล้ว กดบันทึกเพื่อปรับใช้ทันที');
@@ -129,6 +175,36 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
     }
   };
 
+  const handleSaveOperations = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const warn = Math.max(1, Math.min(120, Math.round(Number(slaWarningMinutes) || 3)));
+    const breach = Math.max(warn, Math.min(240, Math.round(Number(slaBreachMinutes) || 5)));
+    setSlaWarningMinutes(warn);
+    setSlaBreachMinutes(breach);
+    setSavingOperations(true);
+    try {
+      const res = await desk.authFetch('/api/settings/site', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          businessHours,
+          slaWarningMinutes: warn,
+          slaBreachMinutes: breach,
+          autoAssignEnabled,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'บันทึกการตั้งค่าเวลาทำการและคิวไม่สำเร็จ');
+        return;
+      }
+      await desk.refreshSiteSettings();
+      toast.success('บันทึกการตั้งค่าเวลาทำการ เวลารอตอบแชต และโหมดแจกเคสเรียบร้อยแล้ว');
+    } finally {
+      setSavingOperations(false);
+    }
+  };
+
   // Category modal state
   const [catDialog, setCatDialog] = useState(false);
   const [editingCat, setEditingCat] = useState<Category | null>(null);
@@ -161,6 +237,9 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
   const [canTitle, setCanTitle] = useState('');
   const [canContent, setCanContent] = useState('');
   const [canCatId, setCanCatId] = useState<string>('');
+  const [canImageUrl, setCanImageUrl] = useState<string | null>(null);
+  const [uploadingCannedImg, setUploadingCannedImg] = useState(false);
+  const cannedImgInputRef = useRef<HTMLInputElement | null>(null);
 
   // --- Categories CRUD ---
   const openCatModal = (cat?: Category) => {
@@ -299,18 +378,54 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
     setCanTitle(c?.title ?? '');
     setCanContent(c?.content ?? '');
     setCanCatId(c?.categoryId ?? '');
+    setCanImageUrl(c?.imageUrl ?? null);
     setCannedDialog(true);
+  };
+
+  const handleUploadCannedImage = async (file: File) => {
+    setUploadingCannedImg(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'อัปโหลดรูปภาพไม่สำเร็จ');
+      if (!data.isImage) throw new Error('กรุณาเลือกไฟล์รูปภาพ (PNG, JPG, WebP, GIF)');
+      setCanImageUrl(data.url);
+    } catch (err: any) {
+      toast.error(err.message || 'อัปโหลดรูปภาพไม่สำเร็จ');
+    } finally {
+      setUploadingCannedImg(false);
+    }
   };
 
   const saveCanned = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canShortcut.trim() || !canTitle.trim() || !canContent.trim()) return;
+    const cleanedShortcut = canShortcut.trim().replace(/^\/+/, '');
+    if (!cleanedShortcut) {
+      toast.error('กรุณาระบุคีย์ลัด เช่น /hello หรือ /qr');
+      return;
+    }
+    if (!canTitle.trim()) {
+      toast.error('กรุณาระบุชื่อหัวข้อ');
+      return;
+    }
+    if (!canContent.trim() && !canImageUrl) {
+      toast.error('กรุณาระบุเนื้อหาข้อความ หรือแนบรูปภาพอย่างน้อย 1 อย่าง');
+      return;
+    }
     const url = editingCanned ? `/api/canned-responses/${editingCanned.id}` : '/api/canned-responses';
     const method = editingCanned ? 'PATCH' : 'POST';
     const res = await desk.authFetch(url, {
       method,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ shortcut: canShortcut, title: canTitle, content: canContent, categoryId: canCatId || null }),
+      body: JSON.stringify({
+        shortcut: `/${cleanedShortcut}`,
+        title: canTitle,
+        content: canContent,
+        categoryId: canCatId || null,
+        imageUrl: canImageUrl,
+      }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -503,7 +618,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                   <Input
                     value={siteName}
                     onChange={(e) => setSiteName(e.target.value)}
-                    placeholder="เช่น EdgeDesk"
+                    placeholder="เช่น ZZChat"
                     maxLength={80}
                     required
                   />
@@ -539,7 +654,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                             color: getContrastForeground(normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor)),
                           }}
                         >
-                          {(siteName.trim().charAt(0) || 'E').toUpperCase()}
+                          {(siteName.trim().charAt(0) || 'Z').toUpperCase()}
                         </span>
                       )}
                     </div>
@@ -572,7 +687,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                         style={{ backgroundColor: normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor) }}
                       />
                     )}
-                    <span className="truncate font-medium text-foreground">{siteName.trim() || 'EdgeDesk'} — Live Support</span>
+                    <span className="truncate font-medium text-foreground">{siteName.trim() || 'ZZChat'} — Live Support</span>
                   </div>
                 </div>
               </div>
@@ -646,7 +761,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                   </div>
                 ) : (
                   <div className="space-y-2 max-w-[300px]">
-                    <div className="text-[11px] text-muted-foreground">{siteName.trim() || 'EdgeDesk'} · ทันทีที่เปิดแชท</div>
+                    <div className="text-[11px] text-muted-foreground">{siteName.trim() || 'ZZChat'} · ทันทีที่เปิดแชท</div>
                     {welcomeMessage.trim() && (
                       <div className="rounded-xl rounded-bl-sm border border-border bg-card px-3.5 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words">
                         {welcomeMessage.trim()}
@@ -674,6 +789,217 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           <div className="flex justify-end">
             <Button type="submit" disabled={savingBranding} className="w-full sm:w-auto h-10 px-5">
               {savingBranding ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าแบรนด์และข้อความต้อนรับ'}
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {/* Operations: Business Hours, SLA Thresholds & Auto-Assignment (Superadmin Only) */}
+      {activeTab === 'operations' && isSuperadmin && (
+        <form onSubmit={handleSaveOperations} className="space-y-5">
+          {/* Auto-Assignment (Round-Robin) + SLA Card */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-xl border border-border bg-card overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-border flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                    <Shuffle className="h-4 w-4 text-primary" />
+                    <span>แจกเคสอัตโนมัติ (Round-Robin)</span>
+                  </h2>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    จ่ายแชทใหม่ให้แอดมินออนไลน์ที่ถือแชทน้อยที่สุดโดยอัตโนมัติ
+                  </p>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={autoAssignEnabled}
+                    onChange={(e) => setAutoAssignEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-primary cursor-pointer"
+                  />
+                  <span>{autoAssignEnabled ? 'เปิดใช้งาน' : 'ปิด'}</span>
+                </label>
+              </div>
+              <div className="p-4 sm:p-5 text-xs text-muted-foreground leading-relaxed space-y-2">
+                <p>
+                  <strong className="text-foreground">เมื่อเปิดใช้งาน:</strong> แชตใหม่ที่เข้ามาในเวลาทำการจะถูกจ่ายตรงเข้าแท็บ{' '}
+                  <span className="text-foreground font-medium">“ของฉัน”</span> ของแอดมินที่สถานะ{' '}
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">พร้อมรับแชต</span>{' '}
+                  และรับผิดชอบหมวดหมู่นั้นโดยเรียงจากคนที่ถือแชตน้อยที่สุดก่อน
+                </p>
+                <p>
+                  <strong className="text-foreground">เมื่อปิดใช้งาน (Manual):</strong>{' '}
+                  แชตใหม่ทั้งหมดจะเข้าคิวรอรับแชต เพื่อให้ทีมงานเลือกกดรับแชตเอง
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-border bg-card overflow-hidden">
+              <div className="px-4 sm:px-5 py-3.5 border-b border-border">
+                <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                  <Timer className="h-4 w-4 text-primary" />
+                  <span>เกณฑ์แจ้งเตือนเวลารอรับแชต</span>
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  กำหนดระยะเวลาเตือนในกล่องแชต และส่งแจ้งเตือนเมื่อลูกค้ารอนานเกินกำหนด
+                </p>
+              </div>
+              <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-foreground">เตือนเมื่อรอใกล้ครบ (นาที)</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={slaWarningMinutes}
+                    onChange={(e) => setSlaWarningMinutes(Number(e.target.value))}
+                    className="font-mono tabular-nums"
+                  />
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                    แสดงสถานะสีเหลืองเมื่อลูกค้ารอถึงเวลาที่กำหนด
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-foreground">รอนานเกินกำหนด (นาที)</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={240}
+                    value={slaBreachMinutes}
+                    onChange={(e) => setSlaBreachMinutes(Number(e.target.value))}
+                    className="font-mono tabular-nums"
+                  />
+                  <p className="text-[11px] text-red-600 dark:text-red-400">
+                    แจ้งเตือนเสียง + ป๊อปอัป + แจ้งเตือนบนเดสก์ท็อป และนับในรายงานตอบกลับทันเวลา
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Business Hours & Offline Away Mode */}
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                  <Clock className="h-4 w-4 text-primary" />
+                  <span>เวลาทำการ & ข้อความนอกเวลาทำการ (Business Hours)</span>
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  สถานะปัจจุบัน:{' '}
+                  <span
+                    className={cn(
+                      'font-semibold',
+                      isWithinBusinessHours(businessHours)
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    )}
+                  >
+                    {!businessHours.enabled
+                      ? 'เปิดรับแชทตลอด 24 ชม. (ไม่ได้เปิดจำกัดเวลาทำการ)'
+                      : isWithinBusinessHours(businessHours)
+                        ? 'อยู่ในเวลาทำการ'
+                        : 'อยู่นอกเวลาทำการ (กำลังส่งข้อความตอบกลับอัตโนมัติ)'}
+                  </span>
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={businessHours.enabled}
+                  onChange={(e) => setBusinessHours((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  className="h-4 w-4 accent-primary cursor-pointer"
+                />
+                <span>{businessHours.enabled ? 'เปิดใช้ตารางเวลาทำการ' : 'ปิด (เปิดตลอด 24 ชม.)'}</span>
+              </label>
+            </div>
+
+            <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-6 items-start">
+              {/* Weekly Schedule Rows */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-foreground mb-2">ตารางเวลาทำการรายวัน (เวลาประเทศไทย UTC+7)</div>
+                <div className="rounded-lg border border-border divide-y divide-border/70">
+                  {DAY_LABELS.map((item) => {
+                    const slot = businessHours.schedule.find((s) => s.day === item.day) || {
+                      day: item.day,
+                      enabled: false,
+                      start: '09:00',
+                      end: '18:00',
+                    };
+                    const updateDay = (patch: Partial<typeof slot>) => {
+                      setBusinessHours((prev) => {
+                        const exists = prev.schedule.some((s) => s.day === item.day);
+                        const nextSchedule = exists
+                          ? prev.schedule.map((s) => (s.day === item.day ? { ...s, ...patch } : s))
+                          : [...prev.schedule, { ...slot, ...patch }];
+                        return { ...prev, schedule: nextSchedule };
+                      });
+                    };
+                    return (
+                      <div
+                        key={item.day}
+                        className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <label className="inline-flex items-center gap-2.5 min-w-[110px] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={slot.enabled}
+                            disabled={!businessHours.enabled}
+                            onChange={(e) => updateDay({ enabled: e.target.checked })}
+                            className="h-4 w-4 accent-primary cursor-pointer"
+                          />
+                          <span className={cn('font-medium', slot.enabled ? 'text-foreground' : 'text-muted-foreground')}>
+                            {item.label}
+                          </span>
+                        </label>
+
+                        {slot.enabled ? (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="time"
+                              value={slot.start}
+                              disabled={!businessHours.enabled}
+                              onChange={(e) => updateDay({ start: e.target.value })}
+                              className="h-8 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground disabled:opacity-50"
+                            />
+                            <span className="text-muted-foreground">ถึง</span>
+                            <input
+                              type="time"
+                              value={slot.end}
+                              disabled={!businessHours.enabled}
+                              onChange={(e) => updateDay({ end: e.target.value })}
+                              className="h-8 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground disabled:opacity-50"
+                            />
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">หยุดทำการ</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Offline Away Message */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-foreground">ข้อความตอบกลับอัตโนมัตินอกเวลาทำการ</label>
+                <Textarea
+                  value={businessHours.offlineMessage}
+                  onChange={(e) => setBusinessHours((prev) => ({ ...prev, offlineMessage: e.target.value }))}
+                  rows={5}
+                  maxLength={1000}
+                  placeholder="เช่น ขณะนี้อยู่นอกเวลาทำการ ฝากข้อความไว้ได้เลยครับ ทีมงานจะติดต่อกลับทันทีเมื่อเปิดทำการ"
+                />
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  เมื่อลูกค้าทักเข้ามานอกเวลาทำการ หน้าต่างแชทจะแสดงแถบแจ้งเตือนนอกเวลาทำการและส่งข้อความนี้ให้อัตโนมัติทันที
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button type="submit" disabled={savingOperations} className="w-full sm:w-auto h-10 px-5">
+              {savingOperations ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าเวลาทำการและคิว'}
             </Button>
           </div>
         </form>
@@ -768,13 +1094,23 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
               const catName = c.categoryId ? desk.categories.find((cat) => cat.id === c.categoryId)?.name : 'ใช้ได้ทุกหมวด';
               return (
                 <div key={c.id} className="px-4 sm:px-5 py-3.5 flex items-start justify-between gap-3 hover:bg-secondary/35 transition-colors">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
-                      <span className="font-mono font-semibold text-primary">{c.shortcut}</span>
-                      <span className="font-medium text-foreground">{c.title}</span>
-                      <span className="text-xs text-muted-foreground">· {catName}</span>
+                  <div className="flex items-start gap-3 min-w-0">
+                    {c.imageUrl && (
+                      <img
+                        src={c.imageUrl}
+                        alt=""
+                        className="h-11 w-11 rounded-lg border border-border object-cover shrink-0 mt-0.5"
+                      />
+                    )}
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+                        <span className="font-mono font-semibold text-primary">{c.shortcut}</span>
+                        <span className="font-medium text-foreground">{c.title}</span>
+                        <span className="text-xs text-muted-foreground">· {catName}</span>
+                        {c.imageUrl && <span className="text-xs text-primary">· มีรูปแนบ</span>}
+                      </div>
+                      <p className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">{c.content}</p>
                     </div>
-                    <p className="text-xs text-muted-foreground leading-relaxed">{c.content}</p>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCannedModal(c)}>
@@ -854,8 +1190,8 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-foreground">สถานะ</label>
               <Select value={admStatus} onChange={(e) => setAdmStatus(e.target.value as AdminStatus)}>
-                <option value="online">พร้อมรับสาย</option>
-                <option value="busy">ติดสาย</option>
+                <option value="online">พร้อมรับแชต</option>
+                <option value="busy">ติดแชต</option>
                 <option value="offline">ออฟไลน์</option>
               </Select>
             </div>
@@ -997,12 +1333,17 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
       </Dialog>
 
       {/* Canned Response Dialog */}
-      <Dialog open={cannedDialog} onClose={() => setCannedDialog(false)} title={editingCanned ? 'แก้ไขข้อความตอบกลับด่วน' : 'เพิ่มข้อความตอบกลับด่วน'}>
+      <Dialog
+        open={cannedDialog}
+        onClose={() => setCannedDialog(false)}
+        title={editingCanned ? 'แก้ไขข้อความตอบกลับด่วน' : 'เพิ่มข้อความตอบกลับด่วน'}
+        description="รองรับตัวแปรอัตโนมัติและแนบรูปภาพ (เช่น QR พร้อมเพย์ หรือตารางราคา) เพื่อส่งใน 1 คลิก"
+      >
         <form onSubmit={saveCanned} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-foreground">คีย์ลัด (ขึ้นต้นด้วย /) *</label>
-              <Input value={canShortcut} onChange={(e) => setCanShortcut(e.target.value)} required placeholder="/refund" />
+              <Input value={canShortcut} onChange={(e) => setCanShortcut(e.target.value)} required placeholder="/pay" />
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-foreground">หมวดหมู่ที่เกี่ยวข้อง</label>
@@ -1018,12 +1359,87 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           </div>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-foreground">ชื่อหัวข้อ *</label>
-            <Input value={canTitle} onChange={(e) => setCanTitle(e.target.value)} required placeholder="เช่น ขั้นตอนขอคืนเงิน" />
+            <Input value={canTitle} onChange={(e) => setCanTitle(e.target.value)} required placeholder="เช่น แจ้งเลขบัญชีและ QR ชำระเงิน" />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">เนื้อหาข้อความ *</label>
-            <Textarea value={canContent} onChange={(e) => setCanContent(e.target.value)} required rows={4} />
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-foreground">
+                เนื้อหาข้อความ {canImageUrl ? '(ไม่บังคับเมื่อมีรูปแนบ)' : '*'}
+              </label>
+              <span className="text-[11px] text-muted-foreground">แตะตัวแปรด้านล่างเพื่อแทรก</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {CANNED_VARIABLES.map((v) => (
+                <button
+                  key={v.token}
+                  type="button"
+                  onClick={() => setCanContent((prev) => (prev ? `${prev} ${v.token}` : v.token))}
+                  title={v.hint}
+                  className="px-2 py-1 rounded-md border border-border bg-secondary/50 hover:bg-secondary text-[11px] font-mono text-foreground cursor-pointer transition-colors"
+                >
+                  {v.token}
+                </button>
+              ))}
+            </div>
+            <Textarea
+              value={canContent}
+              onChange={(e) => setCanContent(e.target.value)}
+              required={!canImageUrl}
+              rows={4}
+              placeholder="เช่น สวัสดีครับคุณ {{ชื่อลูกค้า}} แอดมิน {{ชื่อแอดมิน}} ขออนุญาตแจ้งรายละเอียดครับ"
+            />
           </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">รูปภาพแนบพร้อมข้อความ (ไม่บังคับ)</label>
+            <input
+              ref={cannedImgInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  handleUploadCannedImage(file);
+                  e.target.value = '';
+                }
+              }}
+            />
+            {canImageUrl ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/30 p-2.5">
+                <div className="flex items-center gap-3 min-w-0">
+                  <img src={canImageUrl} alt="รูปแนบข้อความด่วน" className="h-14 w-14 rounded-lg border border-border object-cover shrink-0" />
+                  <span className="text-xs text-muted-foreground">รูปนี้จะถูกเตรียมส่งพร้อมข้อความอัตโนมัติใน Inbox</span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={uploadingCannedImg}
+                    onClick={() => cannedImgInputRef.current?.click()}
+                  >
+                    เปลี่ยนรูป
+                  </Button>
+                  <Button type="button" size="icon" variant="ghost" onClick={() => setCanImageUrl(null)} aria-label="ลบรูปแนบ">
+                    <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={uploadingCannedImg}
+                onClick={() => cannedImgInputRef.current?.click()}
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+                {uploadingCannedImg ? 'กำลังอัปโหลด...' : 'อัปโหลดรูปแนบ (เช่น QR / ตารางราคา)'}
+              </Button>
+            )}
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" onClick={() => setCannedDialog(false)}>
               ยกเลิก

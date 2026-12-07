@@ -49,9 +49,9 @@ function isSafeLogoHref(url: string | null | undefined): url is string {
 }
 
 function buildFallbackSvgFavicon(siteName: string, primaryColor: string): string {
-  const initial = (siteName.trim().charAt(0) || 'E').toUpperCase();
+  const initial = (siteName.trim().charAt(0) || 'Z').toUpperCase();
   const fg = getContrastForeground(primaryColor);
-  const safeInitial = initial.replace(/[<>&"']/g, 'E');
+  const safeInitial = initial.replace(/[<>&"']/g, 'Z');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${primaryColor}"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="${fg}" font-family="system-ui,sans-serif" font-weight="700" font-size="34">${safeInitial}</text></svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }

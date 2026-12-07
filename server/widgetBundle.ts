@@ -18,18 +18,19 @@ export function buildWidgetScript(): string {
 
   var initialThemeAttr = (scriptEl && scriptEl.getAttribute('data-theme')) || 'light';
   var explicitTitleAttr = (scriptEl && scriptEl.getAttribute('data-title')) || '';
-  var brandTitle = explicitTitleAttr || 'EdgeDesk Support';
+  var brandTitle = explicitTitleAttr || 'ZZChat Support';
   var mountSelector = (scriptEl && scriptEl.getAttribute('data-mount')) || null;
 
   // Destroy any prior instance if re-mounted
-  if (window.EdgeDeskWidget && typeof window.EdgeDeskWidget.destroy === 'function') {
+  if (window.ZZChatWidget && typeof window.ZZChatWidget.destroy === 'function') {
+    window.ZZChatWidget.destroy();
+  } else if (window.EdgeDeskWidget && typeof window.EdgeDeskWidget.destroy === 'function') {
     window.EdgeDeskWidget.destroy();
   }
 
   var STORAGE_KEY = 'edgedesk_widget_session_v1';
-  var boot = (window.__EDGEDESK_BOOTSTRAP__ && typeof window.__EDGEDESK_BOOTSTRAP__ === 'object')
-    ? window.__EDGEDESK_BOOTSTRAP__
-    : null;
+  var rawBoot = window.__ZZCHAT_BOOTSTRAP__ || window.__EDGEDESK_BOOTSTRAP__;
+  var boot = (rawBoot && typeof rawBoot === 'object') ? rawBoot : null;
 
   var state = {
     open: false,
@@ -37,7 +38,7 @@ export function buildWidgetScript(): string {
     categories: (boot && Array.isArray(boot.categories)) ? boot.categories : [],
     faqs: (boot && Array.isArray(boot.faqs)) ? boot.faqs : [],
     siteSettings: (boot && boot.siteSettings) ? boot.siteSettings : {
-      siteName: 'EdgeDesk',
+      siteName: 'ZZChat',
       logoUrl: null,
       primaryColor: '#4F46E5',
       secondaryColor: '#4F46E5',
@@ -62,11 +63,15 @@ export function buildWidgetScript(): string {
     uploading: false,
     lightboxUrl: null,
     errorText: '',
+    chatDraft: '',
     submitting: false,
+    csatSelected: 0,
+    csatComment: '',
+    csatSubmitting: false,
   };
 
   var host = document.createElement('div');
-  host.id = 'edgedesk-widget-host';
+  host.id = 'zzchat-widget-host';
   host.style.all = 'initial';
   host.style.position = mountSelector ? 'relative' : 'fixed';
   host.style.zIndex = '2147483000';
@@ -612,6 +617,105 @@ export function buildWidgetScript(): string {
       color: var(--ed-primary-fg);
       border-color: transparent;
     }
+
+    .ed-away-banner {
+      padding: 8px 12px;
+      background: rgba(217, 119, 6, 0.12);
+      border-bottom: 1px solid rgba(217, 119, 6, 0.25);
+      color: #b45309;
+      font-size: 11.5px;
+      line-height: 1.4;
+      flex-shrink: 0;
+    }
+    .ed-root[data-theme="dark"] .ed-away-banner {
+      background: rgba(217, 119, 6, 0.18);
+      color: #fde68a;
+    }
+
+    .ed-file-card {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--ed-border);
+      background: var(--ed-bg);
+      color: var(--ed-fg);
+      text-decoration: none;
+      font-size: 12px;
+      margin-top: 4px;
+      max-width: 100%;
+    }
+    .ed-file-card:hover { background: var(--ed-surface); }
+    .ed-file-name {
+      font-weight: 600;
+      max-width: 160px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ed-file-size {
+      font-size: 10.5px;
+      color: var(--ed-muted);
+      font-family: "JetBrains Mono", monospace;
+    }
+    .ed-audio {
+      width: 215px;
+      max-width: 100%;
+      height: 34px;
+      margin-top: 4px;
+    }
+    .ed-video {
+      max-width: 225px;
+      max-height: 185px;
+      border-radius: 10px;
+      border: 1px solid var(--ed-border);
+      background: #000;
+      margin-top: 4px;
+    }
+
+    .ed-csat-card {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--ed-border);
+      background: var(--ed-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ed-csat-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-align: center;
+      color: var(--ed-fg);
+    }
+    .ed-csat-stars {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .ed-star-btn {
+      width: 34px;
+      height: 34px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ed-muted);
+      font-size: 20px;
+      transition: transform 120ms ease;
+    }
+    .ed-star-btn:hover { transform: scale(1.12); }
+    .ed-star-btn.active { color: #f59e0b; }
+    .ed-csat-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
   \`;
   shadow.appendChild(styleEl);
 
@@ -627,6 +731,32 @@ export function buildWidgetScript(): string {
   function formatDate(ts) {
     var d = new Date(ts);
     return d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+  }
+  function formatFileSize(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+  function isWithinBusinessHoursNow() {
+    var bh = state.siteSettings && state.siteSettings.businessHours;
+    if (!bh || !bh.enabled) return true;
+    try {
+      var offsetMin = typeof bh.timezoneOffsetMinutes === 'number' && isFinite(bh.timezoneOffsetMinutes) ? bh.timezoneOffsetMinutes : 420;
+      var shifted = new Date(Date.now() + offsetMin * 60000);
+      var day = shifted.getUTCDay();
+      var minutesNow = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+      var rule = Array.isArray(bh.schedule) ? bh.schedule.find(function (d) { return d && d.day === day; }) : null;
+      if (!rule || !rule.enabled) return false;
+      var sParts = String(rule.start || '09:00').split(':');
+      var eParts = String(rule.end || '18:00').split(':');
+      var startM = (parseInt(sParts[0], 10) || 0) * 60 + (parseInt(sParts[1], 10) || 0);
+      var endM = (parseInt(eParts[0], 10) || 0) * 60 + (parseInt(eParts[1], 10) || 0);
+      if (endM <= startM) return minutesNow >= startM || minutesNow < endM;
+      return minutesNow >= startM && minutesNow < endM;
+    } catch (e) {
+      return true;
+    }
   }
 
   function svgEl(pathD, size) {
@@ -768,7 +898,7 @@ export function buildWidgetScript(): string {
     if (!state.room || !faq) return;
     var now = Date.now();
     var uid = Math.random().toString(36).slice(2, 7);
-    var siteName = (state.siteSettings && state.siteSettings.siteName) ? state.siteSettings.siteName : 'EdgeDesk';
+    var siteName = (state.siteSettings && state.siteSettings.siteName) ? state.siteSettings.siteName : 'ZZChat';
     var safeImgs = Array.isArray(faq.imageUrls) ? faq.imageUrls.filter(isSafeMediaUrl) : [];
     state.localFaqItems.push(
       {
@@ -870,8 +1000,13 @@ export function buildWidgetScript(): string {
         state.room = event.room;
         render(false);
       }
+    } else if (event.type === 'room:csat_submitted') {
+      if (state.room && event.room && event.room.id === state.room.id) {
+        state.room = event.room;
+        render(false);
+      }
     } else if (event.type === 'message:created') {
-      if (state.customer && event.message && event.message.customerId === state.customer.id) {
+      if (state.customer && event.message && event.message.customerId === state.customer.id && !event.message.isInternal) {
         upsertMessage(event.message);
         if (event.room && state.room && event.room.id === event.room.id) {
           state.room = event.room;
@@ -966,71 +1101,146 @@ export function buildWidgetScript(): string {
       });
   }
 
-  function sendTextMessage(text, imageUrl) {
+  function sendTextMessage(text, imageUrl, attachment) {
     if (!state.room || !state.customer) return;
     var trimmed = (text || '').trim();
-    if (!trimmed && !imageUrl) return;
+    if (!trimmed && !imageUrl && !attachment) return;
+    state.errorText = '';
     var clientId = 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    var payload = {
+      senderType: 'customer',
+      senderId: state.customer.id,
+      senderName: state.customer.fullName,
+      content: trimmed,
+      imageUrl: imageUrl || null,
+      attachmentUrl: attachment ? attachment.attachmentUrl : null,
+      attachmentName: attachment ? attachment.attachmentName : null,
+      attachmentMime: attachment ? attachment.attachmentMime : null,
+      attachmentSize: attachment ? attachment.attachmentSize : null,
+      clientMessageId: clientId
+    };
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify({
+      state.ws.send(JSON.stringify(Object.assign({
         type: 'message:send',
         roomId: state.room.id,
-        customerId: state.customer.id,
-        senderType: 'customer',
-        senderId: state.customer.id,
-        senderName: state.customer.fullName,
-        content: trimmed,
-        imageUrl: imageUrl || null,
-        clientMessageId: clientId
-      }));
+        customerId: state.customer.id
+      }, payload)));
     } else {
       fetchWithTimeout(apiBase + '/api/rooms/' + encodeURIComponent(state.room.id) + '/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          senderType: 'customer',
-          senderId: state.customer.id,
-          senderName: state.customer.fullName,
-          content: trimmed,
-          imageUrl: imageUrl || null,
-          clientMessageId: clientId
+        body: JSON.stringify(payload)
+      }, 12000)
+        .then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; });
         })
-      }, 12000).then(function (r) { return r.json(); }).then(function (res) {
-        if (res && res.message) {
-          upsertMessage(res.message);
-          render(true);
-        }
-      }).catch(function () {});
+        .then(function (res) {
+          if (!res.ok) {
+            state.errorText = (res.data && res.data.error) || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่';
+            render(false);
+            return;
+          }
+          if (res.data && res.data.message) {
+            upsertMessage(res.data.message);
+            render(true);
+          }
+        })
+        .catch(function () {
+          state.errorText = 'ไม่สามารถส่งข้อความได้ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ต';
+          render(false);
+        });
     }
   }
 
-  function uploadImageFile(file) {
+  function uploadFile(file) {
     if (!file) return;
     state.uploading = true;
-    render();
+    state.errorText = '';
+    render(false);
     var fd = new FormData();
     fd.append('file', file);
-    fetchWithTimeout(apiBase + '/api/uploads', { method: 'POST', body: fd }, 20000)
+    fetchWithTimeout(apiBase + '/api/uploads', { method: 'POST', body: fd }, 25000)
       .then(function (r) {
-        if (!r.ok) return r.json().then(function (d) { throw new Error(d.error || 'อัปโหลดรูปไม่สำเร็จ'); });
+        if (!r.ok) {
+          return r.json().catch(function () { return {}; }).then(function (d) {
+            throw new Error((d && d.error) || 'อัปโหลดไฟล์ไม่สำเร็จ');
+          });
+        }
         return r.json();
       })
       .then(function (data) {
         state.uploading = false;
         if (data && data.url) {
           var fullUrl = data.url.startsWith('http') ? data.url : (originUrl + data.url);
-          sendTextMessage('', fullUrl);
+          if (data.isImage) {
+            sendTextMessage('', fullUrl, null);
+          } else {
+            sendTextMessage('', null, {
+              attachmentUrl: fullUrl,
+              attachmentName: data.originalName || file.name,
+              attachmentMime: data.mimeType || file.type || 'application/octet-stream',
+              attachmentSize: data.size || file.size
+            });
+          }
         }
         render(true);
       })
       .catch(function (err) {
         state.uploading = false;
-        state.errorText = (err && err.message) || 'อัปโหลดรูปไม่สำเร็จ';
-        render();
+        state.errorText = (err && err.message) || 'อัปโหลดไฟล์ไม่สำเร็จ';
+        render(false);
+      });
+  }
+
+  function submitCsatRating() {
+    if (!state.room || !state.customer || state.csatSelected < 1 || state.csatSubmitting) return;
+    state.csatSubmitting = true;
+    state.errorText = '';
+    render(false);
+    fetchWithTimeout(apiBase + '/api/widget/rooms/' + encodeURIComponent(state.room.id) + '/csat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerId: state.customer.id,
+        rating: state.csatSelected,
+        comment: (state.csatComment || '').trim()
+      })
+    }, 10000)
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; });
+      })
+      .then(function (res) {
+        state.csatSubmitting = false;
+        if (!res.ok) {
+          state.errorText = (res.data && res.data.error) || 'ส่งคะแนนประเมินไม่สำเร็จ กรุณาลองใหม่';
+          render(false);
+          return;
+        }
+        if (res.data && res.data.room) {
+          state.room = res.data.room;
+        } else if (state.room) {
+          state.room = Object.assign({}, state.room, {
+            csatRating: state.csatSelected,
+            csatComment: (state.csatComment || '').trim()
+          });
+        }
+        render(false);
+      })
+      .catch(function () {
+        state.csatSubmitting = false;
+        state.errorText = 'ส่งคะแนนประเมินไม่สำเร็จ กรุณาลองใหม่อีกครั้ง';
+        render(false);
       });
   }
 
   function render(scrollToBottom) {
+    var prevActive = shadow.activeElement;
+    var prevFocusClass = prevActive && prevActive.className ? String(prevActive.className) : '';
+    var prevSelStart = (prevActive && typeof prevActive.selectionStart === 'number') ? prevActive.selectionStart : null;
+    var prevSelEnd = (prevActive && typeof prevActive.selectionEnd === 'number') ? prevActive.selectionEnd : null;
+    var prevMsgList = root.querySelector('.ed-messages');
+    var prevScrollTop = prevMsgList ? prevMsgList.scrollTop : null;
+
     root.setAttribute('data-theme', state.theme);
     applyBrandingVars();
     root.innerHTML = '';
@@ -1065,7 +1275,7 @@ export function buildWidgetScript(): string {
     if (!state.room) {
       subEl.textContent = 'ทีมซัพพอร์ตพร้อมดูแลแบบ Real-time';
     } else if (state.room.status === 'queued') {
-      subEl.textContent = 'กำลังรอเจ้าหน้าที่รับสาย · คิวที่ #' + (state.room.queuePosition || 1);
+      subEl.textContent = 'กำลังรอเจ้าหน้าที่รับแชต · คิวที่ #' + (state.room.queuePosition || 1);
     } else if (state.room.status === 'active') {
       var adminAlias = state.room.assignedAdmin ? (state.room.assignedAdmin.displayName || state.room.assignedAdmin.name) : null;
       subEl.textContent = adminAlias ? ('ดูแลโดย ' + adminAlias) : 'กำลังสนทนากับเจ้าหน้าที่';
@@ -1132,6 +1342,13 @@ export function buildWidgetScript(): string {
     body.className = 'ed-body';
 
     if (!state.room) {
+      if (!isWithinBusinessHoursNow()) {
+        var awayPre = document.createElement('div');
+        awayPre.className = 'ed-away-banner';
+        awayPre.textContent = 'ขณะนี้อยู่นอกเวลาทำการ คุณสามารถฝากข้อความและเบอร์ติดต่อกลับไว้ได้ทันที';
+        panel.appendChild(awayPre);
+      }
+
       // Pre-chat Form
       var form = document.createElement('form');
       form.className = 'ed-form-wrap';
@@ -1266,6 +1483,13 @@ export function buildWidgetScript(): string {
       }
       panel.appendChild(statusBar);
 
+      if (!isWithinBusinessHoursNow()) {
+        var awayBar = document.createElement('div');
+        awayBar.className = 'ed-away-banner';
+        awayBar.textContent = 'อยู่นอกเวลาทำการ · ฝากข้อความไว้ได้ทันที ทีมงานจะรีบติดต่อกลับ';
+        panel.appendChild(awayBar);
+      }
+
       var msgList = document.createElement('div');
       msgList.className = 'ed-messages';
 
@@ -1377,6 +1601,48 @@ export function buildWidgetScript(): string {
               row.appendChild(img);
             }
 
+            if (m.attachmentUrl && isSafeMediaUrl(m.attachmentUrl)) {
+              var attUrl = m.attachmentUrl.startsWith('http') ? m.attachmentUrl : (originUrl + m.attachmentUrl);
+              var attMime = String(m.attachmentMime || '');
+              if (attMime.indexOf('audio/') === 0) {
+                var aud = document.createElement('audio');
+                aud.className = 'ed-audio';
+                aud.controls = true;
+                aud.src = attUrl;
+                row.appendChild(aud);
+              } else if (attMime.indexOf('video/') === 0) {
+                var vid = document.createElement('video');
+                vid.className = 'ed-video';
+                vid.controls = true;
+                vid.src = attUrl;
+                row.appendChild(vid);
+              } else {
+                var fileLink = document.createElement('a');
+                fileLink.className = 'ed-file-card';
+                fileLink.href = attUrl;
+                fileLink.target = '_blank';
+                fileLink.rel = 'noopener noreferrer';
+                if (m.attachmentName) fileLink.download = m.attachmentName;
+                var fIcon = svgEl(['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'], 15);
+                fIcon.style.color = 'var(--ed-primary)';
+                fIcon.style.flexShrink = '0';
+                var fInfo = document.createElement('div');
+                var fName = document.createElement('div');
+                fName.className = 'ed-file-name';
+                fName.textContent = m.attachmentName || 'ไฟล์แนบ';
+                fInfo.appendChild(fName);
+                if (m.attachmentSize) {
+                  var fSize = document.createElement('div');
+                  fSize.className = 'ed-file-size';
+                  fSize.textContent = formatFileSize(m.attachmentSize);
+                  fInfo.appendChild(fSize);
+                }
+                fileLink.appendChild(fIcon);
+                fileLink.appendChild(fInfo);
+                row.appendChild(fileLink);
+              }
+            }
+
             msgList.appendChild(row);
           }
         } else {
@@ -1469,19 +1735,108 @@ export function buildWidgetScript(): string {
         panel.appendChild(drawer);
       }
 
+      if (state.errorText) {
+        var chatErr = document.createElement('div');
+        chatErr.className = 'ed-error';
+        chatErr.style.margin = '6px 12px 0';
+        chatErr.style.display = 'flex';
+        chatErr.style.alignItems = 'center';
+        chatErr.style.justifyContent = 'space-between';
+        chatErr.style.gap = '8px';
+        var chatErrTxt = document.createElement('span');
+        chatErrTxt.textContent = state.errorText;
+        var chatErrClose = document.createElement('button');
+        chatErrClose.type = 'button';
+        chatErrClose.textContent = '×';
+        chatErrClose.setAttribute('aria-label', 'ปิดข้อความแจ้งเตือน');
+        chatErrClose.style.border = 'none';
+        chatErrClose.style.background = 'transparent';
+        chatErrClose.style.color = 'inherit';
+        chatErrClose.style.fontSize = '15px';
+        chatErrClose.style.cursor = 'pointer';
+        chatErrClose.onclick = function () {
+          state.errorText = '';
+          render(false);
+        };
+        chatErr.appendChild(chatErrTxt);
+        chatErr.appendChild(chatErrClose);
+        panel.appendChild(chatErr);
+      }
+
       if (state.room.status === 'resolved') {
         var resBar = document.createElement('div');
         resBar.className = 'ed-resolved-bar';
-        var resText = document.createElement('div');
-        resText.className = 'ed-resolved-text';
-        resText.textContent = 'เคสนี้ปิดการสนทนาแล้ว คุณสามารถเปิดเคสใหม่พร้อมเก็บประวัติเดิมไว้ได้';
+
+        // Post-Resolution CSAT Rating Widget
+        var csatCard = document.createElement('div');
+        csatCard.className = 'ed-csat-card';
+        if (state.room.csatRating != null) {
+          var thankTitle = document.createElement('div');
+          thankTitle.className = 'ed-csat-title';
+          thankTitle.textContent = 'ขอบคุณสำหรับคะแนนประเมิน (' + state.room.csatRating + '.0 / 5 ดาว)';
+          csatCard.appendChild(thankTitle);
+          if (state.room.csatComment) {
+            var cmtText = document.createElement('div');
+            cmtText.className = 'ed-resolved-text';
+            cmtText.textContent = '“' + state.room.csatComment + '”';
+            csatCard.appendChild(cmtText);
+          }
+        } else {
+          var csatTitle = document.createElement('div');
+          csatTitle.className = 'ed-csat-title';
+          csatTitle.textContent = 'ประเมินความพึงพอใจในการบริการ';
+          csatCard.appendChild(csatTitle);
+
+          var starWrap = document.createElement('div');
+          starWrap.className = 'ed-csat-stars';
+          [1, 2, 3, 4, 5].forEach(function (n) {
+            var sBtn = document.createElement('button');
+            sBtn.type = 'button';
+            sBtn.className = 'ed-star-btn' + (n <= state.csatSelected ? ' active' : '');
+            sBtn.textContent = n <= state.csatSelected ? '★' : '☆';
+            sBtn.setAttribute('aria-label', 'ให้คะแนน ' + n + ' ดาว');
+            sBtn.onclick = function () {
+              state.csatSelected = n;
+              render(false);
+            };
+            starWrap.appendChild(sBtn);
+          });
+          csatCard.appendChild(starWrap);
+
+          if (state.csatSelected > 0) {
+            var csatRow = document.createElement('div');
+            csatRow.className = 'ed-csat-row';
+            var csatInput = document.createElement('input');
+            csatInput.className = 'ed-input ed-csat-input';
+            csatInput.style.height = '34px';
+            csatInput.placeholder = 'ข้อเสนอแนะเพิ่มเติม (ไม่บังคับ)';
+            csatInput.maxLength = 500;
+            csatInput.value = state.csatComment || '';
+            csatInput.oninput = function () { state.csatComment = csatInput.value; };
+            var csatBtn = document.createElement('button');
+            csatBtn.type = 'button';
+            csatBtn.className = 'ed-send-btn';
+            csatBtn.style.height = '34px';
+            csatBtn.disabled = state.csatSubmitting;
+            csatBtn.textContent = state.csatSubmitting ? '...' : 'ส่งคะแนน';
+            csatBtn.onclick = submitCsatRating;
+            csatRow.appendChild(csatInput);
+            csatRow.appendChild(csatBtn);
+            csatCard.appendChild(csatRow);
+          }
+        }
+        resBar.appendChild(csatCard);
+
         var reopenBtn = document.createElement('button');
         reopenBtn.className = 'ed-submit';
         reopenBtn.textContent = 'เริ่มการสนทนารอบใหม่';
         reopenBtn.onclick = function () {
+          state.csatSelected = 0;
+          state.csatComment = '';
+          state.chatDraft = '';
+          state.errorText = '';
           startSession(state.customer.firstName, state.customer.lastName, state.customer.phone, state.room.categoryId, true);
         };
-        resBar.appendChild(resText);
         if (activeFaqs.length > 0) {
           var resFaqBtn = document.createElement('button');
           resFaqBtn.type = 'button';
@@ -1518,11 +1873,11 @@ export function buildWidgetScript(): string {
 
         var fileInput = document.createElement('input');
         fileInput.type = 'file';
-        fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+        fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*,video/mp4,video/webm';
         fileInput.style.display = 'none';
         fileInput.onchange = function () {
           if (fileInput.files && fileInput.files[0]) {
-            uploadImageFile(fileInput.files[0]);
+            uploadFile(fileInput.files[0]);
             fileInput.value = '';
           }
         };
@@ -1530,17 +1885,19 @@ export function buildWidgetScript(): string {
         var imgBtn = document.createElement('button');
         imgBtn.type = 'button';
         imgBtn.className = 'ed-icon-btn';
-        imgBtn.title = 'แนบรูปภาพ';
+        imgBtn.title = 'แนบรูปภาพ หรือไฟล์เอกสาร';
         imgBtn.disabled = state.uploading;
-        imgBtn.appendChild(svgEl(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M17 8l-5-5-5 5', 'M12 3v12'], 16));
+        imgBtn.appendChild(svgEl('M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48', 16));
         imgBtn.onclick = function () { fileInput.click(); };
 
         var textarea = document.createElement('textarea');
         textarea.className = 'ed-textarea';
         textarea.rows = 1;
-        textarea.placeholder = state.uploading ? 'กำลังอัปโหลดรูป...' : 'พิมพ์ข้อความ...';
+        textarea.placeholder = state.uploading ? 'กำลังอัปโหลดไฟล์...' : 'พิมพ์ข้อความ...';
+        textarea.value = state.chatDraft || '';
         var typingTimeout = null;
         textarea.oninput = function () {
+          state.chatDraft = textarea.value;
           if (state.ws && state.ws.readyState === WebSocket.OPEN && state.room && state.customer) {
             state.ws.send(JSON.stringify({
               type: 'typing:update',
@@ -1569,6 +1926,7 @@ export function buildWidgetScript(): string {
             var val = textarea.value;
             if (val.trim()) {
               textarea.value = '';
+              state.chatDraft = '';
               sendTextMessage(val, null);
             }
           }
@@ -1582,6 +1940,7 @@ export function buildWidgetScript(): string {
           var val = textarea.value;
           if (val.trim()) {
             textarea.value = '';
+            state.chatDraft = '';
             sendTextMessage(val, null);
           }
         };
@@ -1597,6 +1956,8 @@ export function buildWidgetScript(): string {
         requestAnimationFrame(function () {
           msgList.scrollTop = msgList.scrollHeight;
         });
+      } else if (prevScrollTop !== null) {
+        msgList.scrollTop = prevScrollTop;
       }
     }
 
@@ -1641,10 +2002,28 @@ export function buildWidgetScript(): string {
       render(true);
     };
     root.appendChild(launcher);
+
+    if (prevFocusClass.indexOf('ed-textarea') !== -1) {
+      var restoredTextarea = root.querySelector('.ed-textarea');
+      if (restoredTextarea) {
+        restoredTextarea.focus();
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          try { restoredTextarea.setSelectionRange(prevSelStart, prevSelEnd); } catch (e) {}
+        }
+      }
+    } else if (prevFocusClass.indexOf('ed-csat-input') !== -1) {
+      var restoredCsat = root.querySelector('.ed-csat-input');
+      if (restoredCsat) {
+        restoredCsat.focus();
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          try { restoredCsat.setSelectionRange(prevSelStart, prevSelEnd); } catch (e) {}
+        }
+      }
+    }
   }
 
   // Public API for host page & Live Demo control
-  window.EdgeDeskWidget = {
+  var publicApi = {
     open: function () { state.open = true; state.unreadCount = 0; render(true); },
     close: function () { state.open = false; render(false); },
     setTheme: function (theme) { state.theme = theme === 'dark' ? 'dark' : 'light'; render(false); },
@@ -1656,6 +2035,8 @@ export function buildWidgetScript(): string {
       state.localFaqItems = [];
       state.faqDrawerOpen = false;
       state.isReturning = false;
+      state.chatDraft = '';
+      state.errorText = '';
       try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
       render(false);
     },
@@ -1665,6 +2046,8 @@ export function buildWidgetScript(): string {
       if (host && host.parentNode) host.parentNode.removeChild(host);
     }
   };
+  window.ZZChatWidget = publicApi;
+  window.EdgeDeskWidget = publicApi;
 
   fetchPublicSettings();
   fetchCategories();

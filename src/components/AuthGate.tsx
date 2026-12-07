@@ -17,7 +17,7 @@ export function AuthGate({ theme, siteSettings, onToggleTheme, onAuthenticated }
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const brandName = siteSettings.siteName || 'EdgeDesk';
+  const brandName = siteSettings.siteName || 'ZZChat';
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();

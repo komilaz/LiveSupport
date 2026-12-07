@@ -32,12 +32,12 @@ export function Dialog({ open, onClose, title, description, children, className 
     >
       <div
         className={cn(
-          'w-full max-w-lg rounded-xl border border-border bg-card text-card-foreground shadow-xl transition-all duration-150',
+          'w-full max-w-lg max-h-[calc(100vh-2rem)] flex flex-col rounded-xl border border-border bg-card text-card-foreground shadow-xl transition-all duration-150',
           className
         )}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4 shrink-0">
           <div className="min-w-0">
             <h2 className="text-base font-semibold tracking-tight text-foreground">{title}</h2>
             {description && <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>}
@@ -51,7 +51,7 @@ export function Dialog({ open, onClose, title, description, children, className 
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="p-5">{children}</div>
+        <div className="p-5 overflow-y-auto">{children}</div>
       </div>
     </div>
   );

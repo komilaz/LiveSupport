@@ -1,11 +1,43 @@
-import { ArrowLeft, ArrowUpRight, Download, FileSpreadsheet, Phone, Search, Tag as TagIcon, Users } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import { ArrowLeft, ArrowUpRight, Check, Download, FileSpreadsheet, Lock, Paperclip, Phone, Search, Tag as TagIcon, Users } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
 import { cn, formatDate, formatDateTime, formatTime } from '../../lib/utils.ts';
-import type { ChatMessage, Customer, CustomerDirectoryItem, RoomStatus } from '../../shared/types.ts';
+import {
+  CUSTOMER_EXPORT_COLUMNS,
+  type ChatMessage,
+  type Customer,
+  type CustomerDirectoryItem,
+  type CustomerExportField,
+  type RoomStatus,
+} from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
+import { Dialog } from '../ui/dialog.tsx';
 import { Input, Select } from '../ui/input.tsx';
+
+const EXPORT_FIELDS_STORAGE_KEY = 'edgedesk_customer_export_fields_v1';
+
+function loadSavedExportFields(): CustomerExportField[] {
+  const validKeys = new Set(CUSTOMER_EXPORT_COLUMNS.map((c) => c.key));
+  const defaults = CUSTOMER_EXPORT_COLUMNS.filter((c) => c.defaultSelected).map((c) => c.key);
+  try {
+    const raw = localStorage.getItem(EXPORT_FIELDS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return defaults;
+    const cleaned = parsed.filter((k): k is CustomerExportField => typeof k === 'string' && validKeys.has(k as CustomerExportField));
+    return cleaned.length > 0 ? cleaned : defaults;
+  } catch {
+    return defaults;
+  }
+}
+
+function formatAttachmentSize(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 interface CustomersViewProps {
   desk: LiveDeskState;
@@ -13,7 +45,7 @@ interface CustomersViewProps {
 }
 
 const STATUS_LABEL: Record<RoomStatus, string> = {
-  queued: 'รอรับสาย',
+  queued: 'รอรับแชต',
   active: 'กำลังดูแล',
   resolved: 'ปิดเคสแล้ว',
 };
@@ -25,6 +57,9 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
   const [customers, setCustomers] = useState<CustomerDirectoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState<'csv' | 'xlsx' | null>(null);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'csv' | 'xlsx'>('xlsx');
+  const [selectedExportFields, setSelectedExportFields] = useState<CustomerExportField[]>(loadSavedExportFields);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<{
@@ -34,6 +69,7 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
   } | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const latestCustomerReqRef = useRef(0);
 
   const canExport = canDo(desk.currentAdmin, 'canExportCustomers');
   const canManageTags = canDo(desk.currentAdmin, 'canManageTags');
@@ -60,15 +96,26 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
   }, [fetchList]);
 
   const openCustomer = async (custId: string) => {
+    const reqId = ++latestCustomerReqRef.current;
     setSelectedId(custId);
     setLoadingDetail(true);
     try {
       const res = await desk.authFetch(`/api/customers/${encodeURIComponent(custId)}/history`);
+      if (reqId !== latestCustomerReqRef.current) return;
       if (res.ok) {
         setDetail(await res.json());
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'โหลดประวัติลูกค้าไม่สำเร็จ');
+      }
+    } catch {
+      if (reqId === latestCustomerReqRef.current) {
+        toast.error('ไม่สามารถโหลดประวัติลูกค้าได้ กรุณาลองใหม่');
       }
     } finally {
-      setLoadingDetail(false);
+      if (reqId === latestCustomerReqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   };
 
@@ -82,11 +129,43 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
     await Promise.all([openCustomer(detail.customer.id), fetchList()]);
   };
 
+  const updateExportFields = (next: CustomerExportField[]) => {
+    setSelectedExportFields(next);
+    try {
+      localStorage.setItem(EXPORT_FIELDS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const toggleExportField = (key: CustomerExportField) => {
+    const exists = selectedExportFields.includes(key);
+    const next = exists
+      ? selectedExportFields.filter((k) => k !== key)
+      : CUSTOMER_EXPORT_COLUMNS.map((c) => c.key).filter((k) => k === key || selectedExportFields.includes(k));
+    updateExportFields(next);
+  };
+
+  const openExportDialog = (format: 'csv' | 'xlsx') => {
+    setExportFormat(format);
+    setExportDialogOpen(true);
+  };
+
   const handleExport = async (format: 'csv' | 'xlsx') => {
     if (!canExport) return;
+    if (selectedExportFields.length === 0) {
+      toast.error('กรุณาเลือกข้อมูลอย่างน้อย 1 คอลัมน์ก่อนส่งออก');
+      return;
+    }
     setExporting(format);
     try {
-      const params = new URLSearchParams({ format });
+      const orderedFields = CUSTOMER_EXPORT_COLUMNS.map((c) => c.key).filter((k) =>
+        selectedExportFields.includes(k)
+      );
+      const params = new URLSearchParams({
+        format,
+        fields: orderedFields.join(','),
+      });
       if (query.trim()) params.set('q', query.trim());
       if (tagId !== 'all') params.set('tagId', tagId);
       if (categoryId !== 'all') params.set('categoryId', categoryId);
@@ -100,12 +179,15 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
       const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 10);
       a.href = url;
-      a.download = `edgedesk-customers-${stamp}.${format}`;
+      a.download = `zzchat-customers-${stamp}.${format}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      toast.success(`ส่งออกรายชื่อลูกค้าเป็นไฟล์ .${format.toUpperCase()} เรียบร้อยแล้ว`);
+      setExportDialogOpen(false);
+      toast.success(
+        `ส่งออกรายชื่อลูกค้า (${orderedFields.length} คอลัมน์) เป็นไฟล์ .${format.toUpperCase()} เรียบร้อยแล้ว`
+      );
     } catch (err: any) {
       toast.error(err.message || 'ส่งออกไฟล์ไม่สำเร็จ');
     } finally {
@@ -123,7 +205,7 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-foreground">รายชื่อลูกค้าและประวัติแชท</h1>
             <p className="text-xs text-muted-foreground mt-0.5">
-              ดูรายชื่อลูกค้าทั้งหมด ชื่อ-นามสกุล เบอร์โทร แท็กสถานะ เปิดอ่านแชทเก่ารายคน และส่งออกไฟล์ CSV / Excel
+              ดูรายชื่อลูกค้าทั้งหมด ชื่อ-นามสกุล เบอร์โทร แท็กสถานะ เปิดอ่านแชทเก่ารายคน และเลือกคอลัมน์ส่งออกไฟล์ CSV / Excel
             </p>
           </div>
 
@@ -133,20 +215,20 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                 size="sm"
                 variant="outline"
                 disabled={exporting !== null}
-                onClick={() => handleExport('csv')}
+                onClick={() => openExportDialog('csv')}
                 className="flex-1 sm:flex-none h-9"
               >
                 <Download className="h-3.5 w-3.5" />
-                {exporting === 'csv' ? 'กำลังสร้าง...' : 'Export CSV'}
+                Export CSV
               </Button>
               <Button
                 size="sm"
                 disabled={exporting !== null}
-                onClick={() => handleExport('xlsx')}
+                onClick={() => openExportDialog('xlsx')}
                 className="flex-1 sm:flex-none h-9"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
-                {exporting === 'xlsx' ? 'กำลังสร้าง...' : 'Export Excel (.xlsx)'}
+                Export Excel (.xlsx)
               </Button>
             </div>
           )}
@@ -406,16 +488,26 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                               m.senderType === 'admin' ? 'ml-auto items-end' : 'mr-auto items-start'
                             )}
                           >
-                            <span className="text-[11px] text-muted-foreground">
-                              {m.senderName} · <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
+                            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                              {m.isInternal && (
+                                <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                  <Lock className="h-2.5 w-2.5" />
+                                  โน้ตภายใน
+                                </span>
+                              )}
+                              <span>
+                                {m.senderName} · <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
+                              </span>
                             </span>
                             {m.content && (
                               <div
                                 className={cn(
                                   'rounded-xl px-3 py-2 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words',
-                                  m.senderType === 'admin'
-                                    ? 'bg-primary text-primary-foreground'
-                                    : 'bg-card border border-border text-foreground'
+                                  m.isInternal
+                                    ? 'bg-amber-500/10 text-amber-950 dark:text-amber-100 border border-amber-500/35'
+                                    : m.senderType === 'admin'
+                                      ? 'bg-primary text-primary-foreground'
+                                      : 'bg-card border border-border text-foreground'
                                 )}
                               >
                                 {m.content}
@@ -430,6 +522,42 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                                 className="max-w-[220px] rounded-lg border border-border object-cover cursor-zoom-in"
                               />
                             )}
+                            {m.attachmentUrl && (
+                              m.attachmentMime?.startsWith('audio/') ? (
+                                <div className="rounded-xl border border-border bg-card px-2.5 py-2 max-w-[280px]">
+                                  <audio controls preload="metadata" src={m.attachmentUrl} className="w-full h-8" />
+                                  {m.attachmentName && (
+                                    <div className="mt-1 text-[11px] text-muted-foreground truncate">
+                                      {m.attachmentName}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : m.attachmentMime?.startsWith('video/') ? (
+                                <video
+                                  controls
+                                  preload="metadata"
+                                  src={m.attachmentUrl}
+                                  className="max-w-[260px] max-h-[220px] rounded-lg border border-border bg-black"
+                                />
+                              ) : (
+                                <a
+                                  href={m.attachmentUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  download={m.attachmentName || undefined}
+                                  className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs text-foreground hover:bg-secondary/60 transition-colors max-w-[280px]"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-primary shrink-0" />
+                                  <span className="truncate font-medium">{m.attachmentName || 'ไฟล์แนบ'}</span>
+                                  {m.attachmentSize ? (
+                                    <span className="text-[11px] text-muted-foreground font-mono shrink-0">
+                                      {formatAttachmentSize(m.attachmentSize)}
+                                    </span>
+                                  ) : null}
+                                  <Download className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                </a>
+                              )
+                            )}
                           </div>
                         )}
                       </React.Fragment>
@@ -441,6 +569,148 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
           )}
         </div>
       </div>
+
+      <Dialog
+        open={exportDialogOpen}
+        onClose={() => !exporting && setExportDialogOpen(false)}
+        title="เลือกข้อมูลที่ต้องการส่งออก (Export ลูกค้า)"
+        description={`จะส่งออกรายชื่อลูกค้าตามตัวกรองปัจจุบันทั้งหมด ${customers.length} ราย`}
+        className="max-w-xl"
+      >
+        <div className="space-y-4">
+          {/* Format Toggle */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">รูปแบบไฟล์</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setExportFormat('xlsx')}
+                className={cn(
+                  'flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer',
+                  exportFormat === 'xlsx'
+                    ? 'border-primary bg-primary/10 text-primary'
+                    : 'border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
+                )}
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                Excel (.xlsx)
+              </button>
+              <button
+                type="button"
+                onClick={() => setExportFormat('csv')}
+                className={cn(
+                  'flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer',
+                  exportFormat === 'csv'
+                    ? 'border-primary bg-primary/10 text-primary'
+                    : 'border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
+                )}
+              >
+                <Download className="h-4 w-4" />
+                CSV (.csv)
+              </button>
+            </div>
+          </div>
+
+          {/* Column Selection Header & Quick Actions */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-foreground">
+                เลือกคอลัมน์ที่ต้องการดึงออก ({selectedExportFields.length}/{CUSTOMER_EXPORT_COLUMNS.length})
+              </span>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => updateExportFields(CUSTOMER_EXPORT_COLUMNS.map((c) => c.key))}
+                  className="px-2 py-1 rounded-md border border-border bg-secondary/40 hover:bg-secondary text-foreground transition-colors cursor-pointer"
+                >
+                  เลือกทั้งหมด
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateExportFields(['fullName', 'phone'])}
+                  className="px-2 py-1 rounded-md border border-border bg-secondary/40 hover:bg-secondary text-foreground transition-colors cursor-pointer"
+                >
+                  เฉพาะชื่อ-เบอร์โทร
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateExportFields([])}
+                  className="px-2 py-1 rounded-md border border-border bg-card hover:bg-secondary/60 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                >
+                  ล้างทั้งหมด
+                </button>
+              </div>
+            </div>
+
+            {/* Checkbox Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {CUSTOMER_EXPORT_COLUMNS.map((col) => {
+                const checked = selectedExportFields.includes(col.key);
+                return (
+                  <button
+                    key={col.key}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={checked}
+                    onClick={() => toggleExportField(col.key)}
+                    className={cn(
+                      'flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors cursor-pointer',
+                      checked
+                        ? 'border-primary/60 bg-primary/5'
+                        : 'border-border bg-card hover:bg-secondary/40'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors',
+                        checked
+                          ? 'border-primary bg-primary text-primary-foreground'
+                          : 'border-input bg-background'
+                      )}
+                    >
+                      {checked && <Check className="h-3 w-3" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">{col.label}</span>
+                      <span className="block text-[11px] text-muted-foreground leading-snug">
+                        {col.description}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Actions */}
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={exporting !== null}
+              onClick={() => setExportDialogOpen(false)}
+            >
+              ยกเลิก
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={exporting !== null || selectedExportFields.length === 0}
+              onClick={() => handleExport(exportFormat)}
+            >
+              {exportFormat === 'xlsx' ? (
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exporting
+                ? 'กำลังสร้างไฟล์...'
+                : `ดาวน์โหลด ${exportFormat === 'xlsx' ? 'Excel (.xlsx)' : 'CSV (.csv)'}`}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
 
       {lightboxUrl && (
         <div

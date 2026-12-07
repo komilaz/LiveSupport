@@ -1,17 +1,23 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRightLeft,
   Bell,
   BellOff,
   CheckCircle2,
   Clock,
-  ImagePlus,
+  Download,
+  FileText,
   Info,
+  Lock,
   MessageSquare,
+  Mic,
+  Paperclip,
   Phone,
   Pin,
   Search,
   Send,
+  Star,
   Tag as TagIcon,
   UserCheck,
   X,
@@ -37,10 +43,31 @@ interface InboxViewProps {
 type LineTab = 'mine' | 'queued' | 'team' | 'resolved';
 
 const STATUS_LABEL: Record<RoomStatus, string> = {
-  queued: 'รอรับสาย',
+  queued: 'รอรับแชต',
   active: 'กำลังดูแล',
   resolved: 'ปิดเคสแล้ว',
 };
+
+function formatFileSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function applyCannedVariables(template: string, room: Room | null, admin: Admin, siteName: string): string {
+  const firstName = room?.customer?.firstName || room?.customer?.fullName || 'ลูกค้า';
+  const fullName = room?.customer?.fullName || 'ลูกค้า';
+  const phone = room?.customer?.phone || '-';
+  const adminName = admin.displayName || admin.name;
+  const brand = siteName || 'ZZChat';
+  return template
+    .replace(/\{\{\s*ชื่อลูกค้า\s*\}\}/g, firstName)
+    .replace(/\{\{\s*ชื่อเต็มลูกค้า\s*\}\}/g, fullName)
+    .replace(/\{\{\s*เบอร์โทร\s*\}\}/g, phone)
+    .replace(/\{\{\s*ชื่อแอดมิน\s*\}\}/g, adminName)
+    .replace(/\{\{\s*ชื่อแบรนด์\s*\}\}/g, brand);
+}
 
 export function InboxView({
   desk,
@@ -54,7 +81,12 @@ export function InboxView({
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
+  const [pendingImageByRoom, setPendingImageByRoom] = useState<Record<string, string | null>>({});
+  const [composerMode, setComposerMode] = useState<'reply' | 'internal'>('reply');
+  const [showInternalOnNonActive, setShowInternalOnNonActive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [showCannedMenu, setShowCannedMenu] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [handoffTargetAdminId, setHandoffTargetAdminId] = useState<string>('');
@@ -71,10 +103,17 @@ export function InboxView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cancelRecordingRef = useRef(false);
 
   const me = desk.currentAdmin;
   const canTransfer = canDo(me, 'canTransferChat');
   const canManageTags = canDo(me, 'canManageTags');
+  const slaWarnMs = Math.max(1, desk.siteSettings.slaWarningMinutes || 3) * 60_000;
+  const slaBreachMs = Math.max(1, desk.siteSettings.slaBreachMinutes || 5) * 60_000;
 
   useEffect(() => {
     onMobileChatOpenChange?.(mobileChatOpen);
@@ -158,10 +197,30 @@ export function InboxView({
   );
 
   const currentDraft = selectedRoomId ? draftsByRoom[selectedRoomId] || '' : '';
+  const currentPendingImage = selectedRoomId ? pendingImageByRoom[selectedRoomId] || null : null;
   const setCurrentDraft = (val: string) => {
     if (!selectedRoomId) return;
     setDraftsByRoom((prev) => ({ ...prev, [selectedRoomId]: val }));
   };
+  const setCurrentPendingImage = (url: string | null) => {
+    if (!selectedRoomId) return;
+    setPendingImageByRoom((prev) => ({ ...prev, [selectedRoomId]: url }));
+  };
+
+  useEffect(() => {
+    setShowInternalOnNonActive(false);
+  }, [selectedRoomId]);
+
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      try {
+        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedRoomId) return;
@@ -189,14 +248,36 @@ export function InboxView({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, selectedRoomId]);
 
+  const effectiveInternalMode =
+    selectedRoom?.status === 'active' ? composerMode === 'internal' : showInternalOnNonActive;
+
   const matchingCanned = useMemo(() => {
+    if (effectiveInternalMode) return [];
     const trimmed = currentDraft.trim();
     const q = trimmed.startsWith('/') ? trimmed.toLowerCase() : '';
     return desk.cannedResponses.filter((c) => {
       if (!q) return true;
       return c.shortcut.toLowerCase().includes(q) || c.title.toLowerCase().includes(q) || c.content.toLowerCase().includes(q);
     });
-  }, [desk.cannedResponses, currentDraft]);
+  }, [desk.cannedResponses, currentDraft, effectiveInternalMode]);
+
+  const mentionMatch = useMemo(() => {
+    if (!effectiveInternalMode) return null;
+    const match = currentDraft.match(/(?:^|\s)@([^\s@]*)$/);
+    return match ? match[1].toLowerCase() : null;
+  }, [currentDraft, effectiveInternalMode]);
+
+  const matchingMentionAdmins = useMemo(() => {
+    if (mentionMatch === null) return [];
+    return desk.admins.filter((a) => {
+      if (!mentionMatch) return true;
+      return (
+        a.displayName.toLowerCase().includes(mentionMatch) ||
+        a.name.toLowerCase().includes(mentionMatch) ||
+        a.username.toLowerCase().includes(mentionMatch)
+      );
+    });
+  }, [desk.admins, mentionMatch]);
 
   const handleOpenRoom = (room: Room) => {
     onSelectRoom(room.id);
@@ -204,16 +285,47 @@ export function InboxView({
     setShowCannedMenu(false);
   };
 
-  const handleAccept = () => {
+  const handleAccept = async () => {
     if (!selectedRoom) return;
-    desk.sendWs({ type: 'room:accept', roomId: selectedRoom.id });
+    const roomId = selectedRoom.id;
+    const customerName = selectedRoom.customer?.fullName ?? '';
+    const sent = desk.sendWs({ type: 'room:accept', roomId });
+    if (!sent) {
+      try {
+        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/accept`, { method: 'POST' });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err.error || 'รับแชตไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
+      } catch {
+        toast.error('ไม่สามารถเชื่อมต่อเพื่อรับแชตได้ กรุณาลองใหม่');
+        return;
+      }
+    }
     setLineTab('mine');
-    toast.success(`รับสายคุณ ${selectedRoom.customer?.fullName ?? ''} เข้า "แชทของฉัน" แล้ว`);
+    toast.success(`รับแชตคุณ ${customerName} เข้า "แชตของฉัน" แล้ว`);
   };
 
-  const handleResolve = () => {
+  const handleResolve = async () => {
     if (!selectedRoom) return;
-    desk.sendWs({ type: 'room:resolve', roomId: selectedRoom.id });
+    const roomId = selectedRoom.id;
+    const sent = desk.sendWs({ type: 'room:resolve', roomId });
+    if (!sent) {
+      try {
+        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/resolve`, { method: 'POST' });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err.error || 'ปิดเคสไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
+      } catch {
+        toast.error('ไม่สามารถเชื่อมต่อเพื่อปิดเคสได้ กรุณาลองใหม่');
+        return;
+      }
+    }
     setInfoDrawerOpen(false);
     toast.success('ปิดเคสการสนทนาเรียบร้อยแล้ว');
   };
@@ -228,22 +340,44 @@ export function InboxView({
     setHandoffOpen(true);
   };
 
-  const handleConfirmHandoff = (e: React.FormEvent) => {
+  const handleConfirmHandoff = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedRoom) return;
-    desk.sendWs({
-      type: 'room:handoff',
-      roomId: selectedRoom.id,
+    const roomId = selectedRoom.id;
+    const payload = {
       toAdminId: handoffTargetAdminId || null,
       toCategoryId: handoffTargetCategoryId || selectedRoom.categoryId,
       note: handoffNote.trim(),
+    };
+    const sent = desk.sendWs({
+      type: 'room:handoff',
+      roomId,
+      ...payload,
     });
+    if (!sent) {
+      try {
+        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/handoff`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err.error || 'โอนแชตไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
+      } catch {
+        toast.error('ไม่สามารถเชื่อมต่อเพื่อโอนแชตได้ กรุณาลองใหม่');
+        return;
+      }
+    }
     setHandoffOpen(false);
-    toast.success('โอนสายการสนทนาเรียบร้อยแล้ว');
+    toast.success('โอนแชตเรียบร้อยแล้ว');
   };
 
   const emitTyping = (isTyping: boolean) => {
-    if (!selectedRoom) return;
+    if (!selectedRoom || effectiveInternalMode) return;
     desk.sendWs({
       type: 'typing:update',
       roomId: selectedRoom.id,
@@ -253,43 +387,184 @@ export function InboxView({
     });
   };
 
-  const handleSendMessage = (contentOverride?: string, imageUrl?: string | null) => {
+  const extractMentionedAdminIds = (text: string): string[] => {
+    const lower = text.toLowerCase();
+    const ids: string[] = [];
+    for (const adm of desk.admins) {
+      const tokens = [adm.displayName, adm.name, adm.username]
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      if (tokens.some((tok) => lower.includes(`@${tok}`))) {
+        ids.push(adm.id);
+      }
+    }
+    return ids;
+  };
+
+  const handleSendMessage = async (
+    contentOverride?: string,
+    imageUrlOverride?: string | null,
+    attachment?: {
+      attachmentUrl: string;
+      attachmentName: string;
+      attachmentMime: string;
+      attachmentSize: number;
+    } | null
+  ) => {
     if (!selectedRoom) return;
     const text = (contentOverride ?? currentDraft).trim();
-    if (!text && !imageUrl) return;
+    const resolvedImageUrl = imageUrlOverride !== undefined ? imageUrlOverride : currentPendingImage;
+    if (!text && !resolvedImageUrl && !attachment) return;
+    const isInternal = effectiveInternalMode;
+    const mentionedAdminIds = isInternal ? extractMentionedAdminIds(text) : [];
     const clientMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    desk.sendWs({
-      type: 'message:send',
-      roomId: selectedRoom.id,
-      customerId: selectedRoom.customerId,
-      senderType: 'admin',
+    const roomId = selectedRoom.id;
+    const msgPayload = {
+      senderType: 'admin' as const,
       senderId: me.id,
       senderName: me.displayName,
       content: text,
-      imageUrl: imageUrl ?? null,
+      imageUrl: resolvedImageUrl ?? null,
+      attachmentUrl: attachment?.attachmentUrl ?? null,
+      attachmentName: attachment?.attachmentName ?? null,
+      attachmentMime: attachment?.attachmentMime ?? null,
+      attachmentSize: attachment?.attachmentSize ?? null,
+      isInternal,
+      mentionedAdminIds,
       clientMessageId,
+    };
+    const sent = desk.sendWs({
+      type: 'message:send',
+      roomId,
+      customerId: selectedRoom.customerId,
+      ...msgPayload,
     });
+    if (!sent) {
+      try {
+        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msgPayload),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          toast.error(err.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        await Promise.all([desk.loadRoomDetail(roomId), desk.refreshRooms()]);
+      } catch {
+        toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถส่งข้อความได้');
+        return;
+      }
+    }
     if (contentOverride === undefined) {
       setCurrentDraft('');
+      setCurrentPendingImage(null);
       setShowCannedMenu(false);
     }
     emitTyping(false);
   };
 
-  const handleUploadImage = async (file: File) => {
+  const handleInsertMention = (adm: Admin) => {
+    const replaced = currentDraft.replace(/(^|\s)@([^\s@]*)$/, `$1@${adm.displayName} `);
+    setCurrentDraft(replaced);
+  };
+
+  const handleUploadFile = async (file: File) => {
     if (!selectedRoom) return;
     setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', file);
       const res = await fetch('/api/uploads', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'อัปโหลดรูปไม่สำเร็จ');
-      handleSendMessage('', data.url);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'อัปโหลดไฟล์ไม่สำเร็จ');
+      if (data.isImage) {
+        await handleSendMessage('', data.url, null);
+      } else {
+        await handleSendMessage('', null, {
+          attachmentUrl: data.url,
+          attachmentName: data.originalName || file.name,
+          attachmentMime: data.mimeType || file.type || 'application/octet-stream',
+          attachmentSize: data.size || file.size,
+        });
+      }
     } catch (err: any) {
-      toast.error(err.message || 'อัปโหลดรูปไม่สำเร็จ');
+      toast.error(err.message || 'อัปโหลดไฟล์ไม่สำเร็จ');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const cleanupRecording = () => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    try {
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    } catch {
+      // ignore
+    }
+    mediaStreamRef.current = null;
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+    setRecordingSeconds(0);
+  };
+
+  const startVoiceRecording = async () => {
+    if (!selectedRoom || isRecording || uploading) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      toast.error('เบราว์เซอร์นี้ไม่รองรับการอัดข้อความเสียง');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordingChunksRef.current = [];
+      cancelRecordingRef.current = false;
+
+      const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (evt) => {
+        if (evt.data && evt.data.size > 0) recordingChunksRef.current.push(evt.data);
+      };
+
+      recorder.onstop = async () => {
+        const wasCancelled = cancelRecordingRef.current;
+        const mimeType = recorder.mimeType || chosenMime || 'audio/webm';
+        const baseMime = mimeType.split(';')[0];
+        const blob = new Blob(recordingChunksRef.current, { type: baseMime });
+        cleanupRecording();
+        if (wasCancelled || blob.size < 200) return;
+
+        const ext = baseMime.includes('mp4') ? 'm4a' : baseMime.includes('ogg') ? 'ogg' : 'webm';
+        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: baseMime });
+        await handleUploadFile(file);
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      recordingTimerRef.current = setInterval(() => {
+        setRecordingSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      cleanupRecording();
+      toast.error('ไม่สามารถเข้าถึงไมโครโฟนได้ กรุณาอนุญาตสิทธิ์ไมโครโฟนในเบราว์เซอร์');
+    }
+  };
+
+  const stopVoiceRecording = (cancel: boolean) => {
+    cancelRecordingRef.current = cancel;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      rec.stop();
+    } else {
+      cleanupRecording();
     }
   };
 
@@ -366,22 +641,72 @@ export function InboxView({
             <dd className="text-right text-foreground font-medium truncate">{selectedRoom.category?.name}</dd>
             <dt className="text-muted-foreground">ผู้ดูแล</dt>
             <dd className="text-right text-foreground truncate">
-              {assignedAdmin ? `${assignedAdmin.displayName || assignedAdmin.name}` : 'รอรับสาย'}
+              {assignedAdmin ? `${assignedAdmin.displayName || assignedAdmin.name}` : 'รอรับแชต'}
             </dd>
-            <dt className="text-muted-foreground">เวลารอรับสาย</dt>
+            <dt className="text-muted-foreground">เวลารอรับแชต</dt>
             <dd className="text-right font-mono tabular-nums text-foreground">
-              {selectedRoom.acceptedAt
-                ? formatDurationSeconds(Math.round((selectedRoom.acceptedAt - selectedRoom.createdAt) / 1000))
-                : formatElapsedTimer(selectedRoom.createdAt, nowTs)}
+              {selectedRoom.acceptedAt ? (
+                formatDurationSeconds(Math.round((selectedRoom.acceptedAt - selectedRoom.createdAt) / 1000))
+              ) : (
+                <span
+                  className={cn(
+                    nowTs - selectedRoom.createdAt >= slaBreachMs
+                      ? 'text-red-600 dark:text-red-400 font-semibold'
+                      : nowTs - selectedRoom.createdAt >= slaWarnMs
+                        ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                        : ''
+                  )}
+                >
+                  {formatElapsedTimer(selectedRoom.createdAt, nowTs)}
+                  {selectedRoom.status === 'queued' && nowTs - selectedRoom.createdAt >= slaBreachMs
+                    ? ' (รอนานเกินกำหนด)'
+                    : selectedRoom.status === 'queued' && nowTs - selectedRoom.createdAt >= slaWarnMs
+                      ? ' (ใกล้ครบเวลารอ)'
+                      : ''}
+                </span>
+              )}
             </dd>
           </dl>
+
+          {/* Post-Resolution CSAT Rating Summary */}
+          {selectedRoom.csatRating != null && (
+            <div className="rounded-lg border border-border bg-secondary/40 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">ผลประเมินความพึงพอใจ</span>
+                <span className="font-mono tabular-nums text-xs font-semibold text-amber-600 dark:text-amber-400">
+                  {selectedRoom.csatRating}.0 / 5
+                </span>
+              </div>
+              <div className="flex items-center gap-0.5" aria-label={`คะแนน ${selectedRoom.csatRating} จาก 5 ดาว`}>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <Star
+                    key={star}
+                    className={cn(
+                      'h-3.5 w-3.5',
+                      star <= (selectedRoom.csatRating || 0)
+                        ? 'fill-amber-400 text-amber-500'
+                        : 'text-muted-foreground/30'
+                    )}
+                  />
+                ))}
+              </div>
+              {selectedRoom.csatComment && (
+                <p className="text-xs text-muted-foreground leading-relaxed">“{selectedRoom.csatComment}”</p>
+              )}
+              {selectedRoom.csatAt && (
+                <div className="text-[10.5px] text-muted-foreground font-mono tabular-nums">
+                  {formatDateTime(selectedRoom.csatAt)}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Mobile/Tablet Quick Actions inside Sheet */}
           <div className="flex flex-wrap gap-2 pt-2 xl:hidden">
             {selectedRoom.status === 'queued' && (
               <Button size="sm" className="flex-1 h-10" onClick={handleAccept}>
                 <UserCheck className="h-4 w-4" />
-                รับสายลูกค้า
+                รับแชตลูกค้า
               </Button>
             )}
             {selectedRoom.status === 'active' && (
@@ -389,7 +714,7 @@ export function InboxView({
                 {canTransfer && (
                   <Button size="sm" variant="outline" className="flex-1 h-10" onClick={openHandoffDialog}>
                     <ArrowRightLeft className="h-4 w-4" />
-                    โอนสาย
+                    โอนแชต
                   </Button>
                 )}
                 <Button size="sm" variant="secondary" className="flex-1 h-10" onClick={handleResolve}>
@@ -461,9 +786,9 @@ export function InboxView({
 
         {/* Handoff Logs */}
         <div className="p-4 space-y-2.5">
-          <h3 className="text-xs font-semibold text-muted-foreground">ประวัติการโอนสาย</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground">ประวัติการโอนแชต</h3>
           {handoffLogs.length === 0 ? (
-            <p className="text-xs text-muted-foreground">ยังไม่มีการโอนสายในห้องนี้</p>
+            <p className="text-xs text-muted-foreground">ยังไม่มีการโอนแชตในห้องนี้</p>
           ) : (
             <ul className="space-y-2.5">
               {handoffLogs.map((log) => (
@@ -506,7 +831,7 @@ export function InboxView({
           <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-secondary/80">
             {[
               { id: 'mine', label: 'ของฉัน', count: counts.mine, alert: counts.mineUnread > 0 },
-              { id: 'queued', label: 'รอรับสาย', count: counts.queued, alert: counts.queued > 0 },
+              { id: 'queued', label: 'รอรับแชต', count: counts.queued, alert: counts.queued > 0 },
               { id: 'team', label: 'ทีม', count: counts.team, alert: false },
               { id: 'resolved', label: 'ปิดแล้ว', count: counts.resolved, alert: false },
             ].map((tab) => (
@@ -572,6 +897,26 @@ export function InboxView({
               </Select>
             </div>
           </div>
+          {/* Wait-Time Alert Strip */}
+          {desk.slaBreachedRoomIds.length > 0 && (
+            <div className="rounded-lg border border-red-300/70 dark:border-red-800/70 bg-red-50 dark:bg-red-950/40 px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-red-700 dark:text-red-300 font-medium min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  ลูกค้ารอนานเกินกำหนด <span className="font-mono tabular-nums font-bold">{desk.slaBreachedRoomIds.length}</span> ห้อง
+                </span>
+              </div>
+              {lineTab !== 'queued' && (
+                <button
+                  type="button"
+                  onClick={() => setLineTab('queued')}
+                  className="text-[11px] font-semibold text-red-700 dark:text-red-300 underline shrink-0 cursor-pointer"
+                >
+                  ดูคิว
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Chat Room Rows */}
@@ -581,14 +926,14 @@ export function InboxView({
               <MessageSquare className="h-7 w-7 mb-2.5 opacity-40" />
               <p className="text-sm font-medium text-foreground">
                 {lineTab === 'mine'
-                  ? 'ยังไม่มีห้องแชทที่คุณกำลังดูแล'
+                  ? 'ยังไม่มีห้องแชตที่คุณกำลังดูแล'
                   : lineTab === 'queued'
-                    ? 'ไม่มีคิวรอรับสายในขณะนี้'
-                    : 'ไม่มีรายการแชทในแท็บนี้'}
+                    ? 'ไม่มีคิวรอรับแชตในขณะนี้'
+                    : 'ไม่มีรายการแชตในแท็บนี้'}
               </p>
               {lineTab === 'mine' && counts.queued > 0 && (
                 <Button size="sm" variant="outline" className="mt-3" onClick={() => setLineTab('queued')}>
-                  ดูคิวรอรับสาย ({counts.queued})
+                  ดูคิวรอรับแชต ({counts.queued})
                 </Button>
               )}
             </div>
@@ -596,6 +941,9 @@ export function InboxView({
             filteredRooms.map((room) => {
               const isSelected = room.id === selectedRoomId;
               const isQueued = room.status === 'queued';
+              const waitMs = isQueued ? Math.max(0, nowTs - room.createdAt) : 0;
+              const isSlaBreach = isQueued && waitMs >= slaBreachMs;
+              const isSlaWarn = isQueued && !isSlaBreach && waitMs >= slaWarnMs;
               const isPinned = desk.pinnedRoomIds.includes(room.id);
               const isMuted = desk.mutedRoomIds.includes(room.id);
               const roomDraft = (draftsByRoom[room.id] || '').trim();
@@ -623,28 +971,54 @@ export function InboxView({
                         />
                       )}
                     </div>
-                    <span className="font-mono tabular-nums text-[11px] text-muted-foreground shrink-0">
+                    <span
+                      className={cn(
+                        'font-mono tabular-nums text-[11px] shrink-0',
+                        isSlaBreach
+                          ? 'text-red-600 dark:text-red-400 font-semibold'
+                          : isSlaWarn
+                            ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                            : 'text-muted-foreground'
+                      )}
+                    >
                       {isQueued ? formatElapsedTimer(room.createdAt, nowTs) : formatTime(room.lastMessageAt)}
                     </span>
                   </div>
 
-                  {/* Clean unboxed metadata + tag dots */}
+                  {/* Clean unboxed metadata + SLA text + tag dots */}
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-1.5 min-w-0 truncate text-muted-foreground">
                       <span
                         className={cn(
                           'font-medium shrink-0',
-                          isQueued
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : room.status === 'active'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-muted-foreground'
+                          isSlaBreach
+                            ? 'text-red-600 dark:text-red-400'
+                            : isQueued
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : room.status === 'active'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-muted-foreground'
                         )}
                       >
-                        {isQueued ? `คิว #${room.queuePosition ?? 1}` : STATUS_LABEL[room.status]}
+                        {isQueued
+                          ? isSlaBreach
+                            ? `คิว #${room.queuePosition ?? 1} · รอนานเกินกำหนด`
+                            : isSlaWarn
+                              ? `คิว #${room.queuePosition ?? 1} · ใกล้ครบเวลารอ`
+                              : `คิว #${room.queuePosition ?? 1}`
+                          : STATUS_LABEL[room.status]}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="truncate">{room.category?.name || 'ทั่วไป'}</span>
+                      {room.csatRating != null && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-mono tabular-nums shrink-0">
+                            <Star className="h-3 w-3 fill-amber-400 text-amber-500" />
+                            <span>{room.csatRating}</span>
+                          </span>
+                        </>
+                      )}
                       {custTags.slice(0, 2).map((t) => (
                         <React.Fragment key={t.id}>
                           <span aria-hidden="true">·</span>
@@ -692,7 +1066,7 @@ export function InboxView({
             <MessageSquare className="h-9 w-9 mb-3 opacity-35" />
             <p className="text-sm font-medium text-foreground">เลือกห้องแชทจากด้านซ้ายเพื่อเริ่มดูแลลูกค้า</p>
             <p className="mt-1 text-xs max-w-xs">
-              คุณสามารถรับสายและดูแลลูกค้าได้หลายห้องพร้อมกัน สลับห้องได้โดยไม่เสียข้อความที่พิมพ์ค้างไว้
+              คุณสามารถรับแชตและดูแลลูกค้าได้หลายห้องพร้อมกัน สลับห้องได้โดยไม่เสียข้อความที่พิมพ์ค้างไว้
             </p>
           </div>
         ) : (
@@ -732,8 +1106,8 @@ export function InboxView({
                 {selectedRoom.status === 'queued' && (
                   <Button size="sm" onClick={handleAccept} className="h-9">
                     <UserCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">รับสายลูกค้า</span>
-                    <span className="sm:hidden">รับสาย</span>
+                    <span className="hidden sm:inline">รับแชตลูกค้า</span>
+                    <span className="sm:hidden">รับแชต</span>
                   </Button>
                 )}
                 {selectedRoom.status === 'active' && (
@@ -741,7 +1115,7 @@ export function InboxView({
                     {canTransfer && (
                       <Button size="sm" variant="outline" onClick={openHandoffDialog} className="hidden sm:inline-flex">
                         <ArrowRightLeft className="h-3.5 w-3.5" />
-                        โอนสาย
+                        โอนแชต
                       </Button>
                     )}
                     <Button size="sm" variant="secondary" onClick={handleResolve} className="hidden sm:inline-flex">
@@ -789,7 +1163,7 @@ export function InboxView({
                   variant="outline"
                   className="xl:hidden h-10 w-10 sm:h-9 sm:w-9"
                   onClick={() => setInfoDrawerOpen(true)}
-                  title="ข้อมูลลูกค้า แท็ก และโอนสาย"
+                  title="ข้อมูลลูกค้า แท็ก และโอนแชต"
                   aria-label="ข้อมูลลูกค้าและเครื่องมือ"
                 >
                   <Info className="h-4 w-4" />
@@ -820,6 +1194,54 @@ export function InboxView({
                     {m.senderType === 'system' ? (
                       <div className="text-center text-xs text-muted-foreground py-1">
                         {m.content} · <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
+                      </div>
+                    ) : m.isInternal ? (
+                      /* Admin-only Internal Whisper Note */
+                      <div className="ml-auto max-w-[88%] sm:max-w-[80%] flex flex-col items-end gap-1">
+                        <div className="flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-400 px-0.5 font-medium">
+                          <Lock className="h-3 w-3 shrink-0" />
+                          <span>โน้ตภายใน · ลูกค้าไม่เห็น</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{m.senderName}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
+                        </div>
+                        <div className="rounded-xl rounded-br-sm border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap break-words space-y-2">
+                          {m.content && <div>{m.content}</div>}
+                          {m.imageUrl && (
+                            <img
+                              src={m.imageUrl}
+                              alt="รูปภาพในโน้ตภายใน"
+                              referrerPolicy="no-referrer"
+                              onClick={() => setLightboxUrl(m.imageUrl)}
+                              className="max-w-[220px] max-h-[220px] rounded-lg border border-amber-300/60 object-cover cursor-zoom-in"
+                            />
+                          )}
+                          {m.attachmentUrl && (
+                            m.attachmentMime?.startsWith('audio/') ? (
+                              <audio controls src={m.attachmentUrl} className="w-60 max-w-full h-9" />
+                            ) : m.attachmentMime?.startsWith('video/') ? (
+                              <video controls src={m.attachmentUrl} className="max-w-[240px] max-h-[200px] rounded-lg border border-border bg-black" />
+                            ) : (
+                              <a
+                                href={m.attachmentUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                download={m.attachmentName || undefined}
+                                className="inline-flex items-center gap-2 rounded-lg border border-amber-300/70 dark:border-amber-700/60 bg-background/80 px-3 py-2 text-xs hover:bg-background transition-colors"
+                              >
+                                <FileText className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                                <span className="truncate max-w-[180px] font-medium">{m.attachmentName || 'ไฟล์แนบ'}</span>
+                                {m.attachmentSize ? (
+                                  <span className="text-[11px] text-muted-foreground font-mono tabular-nums shrink-0">
+                                    {formatFileSize(m.attachmentSize)}
+                                  </span>
+                                ) : null}
+                                <Download className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                              </a>
+                            )
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div
@@ -854,6 +1276,38 @@ export function InboxView({
                             className="mt-1 max-w-[240px] max-h-[240px] rounded-xl border border-border object-cover cursor-zoom-in"
                           />
                         )}
+                        {m.attachmentUrl && (
+                          m.attachmentMime?.startsWith('audio/') ? (
+                            <div className="mt-1 rounded-xl border border-border bg-card px-2.5 py-1.5">
+                              <audio controls src={m.attachmentUrl} className="w-60 max-w-full h-9" />
+                            </div>
+                          ) : m.attachmentMime?.startsWith('video/') ? (
+                            <video
+                              controls
+                              src={m.attachmentUrl}
+                              className="mt-1 max-w-[260px] max-h-[220px] rounded-xl border border-border bg-black"
+                            />
+                          ) : (
+                            <a
+                              href={m.attachmentUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              download={m.attachmentName || undefined}
+                              className="mt-1 inline-flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs text-foreground hover:bg-secondary/60 transition-colors max-w-full"
+                            >
+                              <FileText className="h-4 w-4 text-primary shrink-0" />
+                              <div className="min-w-0">
+                                <div className="font-medium truncate max-w-[190px]">{m.attachmentName || 'ไฟล์แนบ'}</div>
+                                {m.attachmentSize ? (
+                                  <div className="text-[11px] text-muted-foreground font-mono tabular-nums">
+                                    {formatFileSize(m.attachmentSize)}
+                                  </div>
+                                ) : null}
+                              </div>
+                              <Download className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            </a>
+                          )
+                        )}
                       </div>
                     )}
                   </React.Fragment>
@@ -867,28 +1321,134 @@ export function InboxView({
             </div>
 
             {/* Composer */}
-            <div className="border-t border-border bg-card p-3 sm:p-3.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] relative shrink-0">
-              {selectedRoom.status === 'queued' ? (
-                <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-                  <div className="text-xs text-muted-foreground">
-                    ลูกค้ารายนี้รอรับสาย (คิว #{selectedRoom.queuePosition ?? 1}) กดรับสายเพื่อเริ่มตอบในนาม{' '}
-                    <span className="font-medium text-foreground">{me.displayName}</span>
+            <div
+              className={cn(
+                'border-t border-border p-3 sm:p-3.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] relative shrink-0 transition-colors',
+                effectiveInternalMode ? 'bg-amber-50/70 dark:bg-amber-950/25' : 'bg-card'
+              )}
+            >
+              {selectedRoom.status !== 'active' && !showInternalOnNonActive ? (
+                selectedRoom.status === 'queued' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 py-1">
+                    <div className="text-xs text-muted-foreground">
+                      ลูกค้ารายนี้รอรับแชต (คิว #{selectedRoom.queuePosition ?? 1}) กดรับแชตเพื่อเริ่มตอบในนาม{' '}
+                      <span className="font-medium text-foreground">{me.displayName}</span>
+                    </div>
+                    <div className="flex items-center gap-2 w-full sm:w-auto">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setShowInternalOnNonActive(true)}
+                        className="h-10 sm:h-9 flex-1 sm:flex-initial"
+                      >
+                        <Lock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                        โน้ตภายใน
+                      </Button>
+                      <Button size="sm" onClick={handleAccept} className="h-10 sm:h-9 flex-1 sm:flex-initial">
+                        <UserCheck className="h-4 w-4" />
+                        รับแชตเข้ากล่องของฉัน
+                      </Button>
+                    </div>
                   </div>
-                  <Button size="sm" onClick={handleAccept} className="w-full sm:w-auto h-10 sm:h-9">
-                    <UserCheck className="h-4 w-4" />
-                    รับสายเข้าแชทของฉัน
-                  </Button>
-                </div>
-              ) : selectedRoom.status === 'resolved' ? (
-                <div className="text-center text-xs text-muted-foreground py-1.5">
-                  เคสนี้ปิดการสนทนาแล้ว ประวัติทั้งหมดถูกบันทึกไว้และจะแสดงอัตโนมัติเมื่อลูกค้าติดต่อกลับมาอีกครั้ง
-                </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1">
+                    <span className="text-xs text-muted-foreground">
+                      เคสนี้ปิดการสนทนาแล้ว ประวัติทั้งหมดถูกบันทึกไว้และจะแสดงอัตโนมัติเมื่อลูกค้าติดต่อกลับมาอีกครั้ง
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setShowInternalOnNonActive(true)}
+                      className="h-9 shrink-0"
+                    >
+                      <Lock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                      เพิ่มโน้ตภายใน
+                    </Button>
+                  </div>
+                )
               ) : (
                 <>
-                  {(showCannedMenu || currentDraft.startsWith('/')) && matchingCanned.length > 0 && (
-                    <div className="absolute bottom-full left-3 right-3 mb-2 max-h-60 overflow-y-auto rounded-xl border border-border bg-popover shadow-lg divide-y divide-border/70 z-20">
+                  {/* Reply vs Internal Note Mode Bar */}
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    {selectedRoom.status === 'active' ? (
+                      <div className="inline-flex items-center rounded-lg bg-secondary/80 p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setComposerMode('reply')}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap',
+                            composerMode === 'reply'
+                              ? 'bg-card text-foreground shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          ตอบลูกค้า
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setComposerMode('internal');
+                            setShowCannedMenu(false);
+                          }}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap',
+                            composerMode === 'internal'
+                              ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          <Lock className="h-3 w-3" />
+                          <span>โน้ตภายใน (ลูกค้าไม่เห็น)</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs font-medium text-amber-800 dark:text-amber-300">
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>โหมดโน้ตภายใน · ลูกค้าจะไม่เห็นข้อความนี้</span>
+                      </div>
+                    )}
+
+                    {selectedRoom.status !== 'active' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowInternalOnNonActive(false)}
+                        className="text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        ปิดโน้ต
+                      </button>
+                    )}
+                  </div>
+
+                  {/* @Mention Autocomplete Popover (Internal Note Mode) */}
+                  {effectiveInternalMode && matchingMentionAdmins.length > 0 && (
+                    <div className="absolute bottom-full left-3 right-3 mb-2 max-h-52 overflow-y-auto rounded-xl border border-amber-300/70 dark:border-amber-700/60 bg-popover shadow-lg divide-y divide-border/70 z-20">
+                      <div className="px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
+                        แท็กเรียกเพื่อนร่วมทีม (@mention)
+                      </div>
+                      {matchingMentionAdmins.map((adm) => (
+                        <button
+                          key={adm.id}
+                          type="button"
+                          onClick={() => handleInsertMention(adm)}
+                          className="w-full text-left px-3 py-2 hover:bg-secondary/70 transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-medium text-foreground">
+                            @{adm.displayName}{' '}
+                            <span className="text-muted-foreground font-normal">({adm.name})</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-muted-foreground">@{adm.username}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Rich Canned Responses Menu */}
+                  {!effectiveInternalMode && (showCannedMenu || currentDraft.startsWith('/')) && matchingCanned.length > 0 && (
+                    <div className="absolute bottom-full left-3 right-3 mb-2 max-h-64 overflow-y-auto rounded-xl border border-border bg-popover shadow-lg divide-y divide-border/70 z-20">
                       <div className="px-3 py-2 text-[11px] font-medium text-muted-foreground flex items-center justify-between">
-                        <span>ข้อความตอบกลับด่วน (แตะเพื่อแทรก)</span>
+                        <span>ข้อความตอบกลับด่วน (แทนค่าตัวแปรลูกค้าอัตโนมัติ)</span>
                         <button
                           type="button"
                           onClick={() => setShowCannedMenu(false)}
@@ -897,98 +1457,200 @@ export function InboxView({
                           ปิด
                         </button>
                       </div>
-                      {matchingCanned.map((c) => (
-                        <button
-                          key={c.id}
-                          type="button"
-                          onClick={() => {
-                            setCurrentDraft(c.content);
-                            setShowCannedMenu(false);
-                          }}
-                          className="w-full text-left px-3 py-2.5 hover:bg-secondary/70 transition-colors cursor-pointer"
-                        >
-                          <div className="flex items-center gap-2 text-xs">
-                            <span className="font-mono font-semibold text-primary">{c.shortcut}</span>
-                            <span className="font-medium text-foreground">{c.title}</span>
-                          </div>
-                          <p className="text-xs text-muted-foreground truncate mt-0.5">{c.content}</p>
-                        </button>
-                      ))}
+                      {matchingCanned.map((c) => {
+                        const previewText = applyCannedVariables(
+                          c.content,
+                          selectedRoom,
+                          me,
+                          desk.siteSettings.siteName
+                        );
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setCurrentDraft(previewText);
+                              setCurrentPendingImage(c.imageUrl ?? null);
+                              setShowCannedMenu(false);
+                            }}
+                            className="w-full text-left px-3 py-2.5 hover:bg-secondary/70 transition-colors cursor-pointer flex items-start gap-2.5"
+                          >
+                            {c.imageUrl && (
+                              <img
+                                src={c.imageUrl}
+                                alt=""
+                                className="h-9 w-9 rounded-md border border-border object-cover shrink-0 mt-0.5"
+                              />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 text-xs">
+                                <span className="font-mono font-semibold text-primary">{c.shortcut}</span>
+                                <span className="font-medium text-foreground truncate">{c.title}</span>
+                                {c.imageUrl && (
+                                  <span className="text-[10.5px] text-primary shrink-0">· มีรูปแนบ</span>
+                                )}
+                              </div>
+                              <p className="text-xs text-muted-foreground truncate mt-0.5">{previewText}</p>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
-                  <div className="flex items-end gap-1.5 sm:gap-2">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          handleUploadImage(file);
-                          e.target.value = '';
+                  {/* Staged Canned Image Preview */}
+                  {currentPendingImage && (
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-secondary/50 p-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={currentPendingImage}
+                          alt="รูปที่เตรียมส่ง"
+                          className="h-10 w-10 rounded-md border border-border object-cover shrink-0"
+                        />
+                        <span className="text-xs text-muted-foreground truncate">
+                          รูปภาพจากข้อความด่วน (จะส่งพร้อมข้อความเมื่อกดส่ง)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPendingImage(null)}
+                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-muted-foreground hover:bg-secondary cursor-pointer shrink-0"
+                        aria-label="นำรูปที่เตรียมส่งออก"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Voice Recording Strip OR Input Bar */}
+                  {isRecording ? (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-red-300/80 dark:border-red-800/70 bg-red-50 dark:bg-red-950/40 px-3 py-2">
+                      <div className="flex items-center gap-2 text-xs font-medium text-red-700 dark:text-red-300">
+                        <span className="h-2.5 w-2.5 rounded-full bg-red-600 animate-pulse" />
+                        <span>กำลังอัดข้อความเสียง</span>
+                        <span className="font-mono tabular-nums font-semibold">
+                          {String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
+                          {String(recordingSeconds % 60).padStart(2, '0')}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => stopVoiceRecording(true)}
+                          className="h-8 text-xs"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          ยกเลิก
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => stopVoiceRecording(false)}
+                          className="h-8 text-xs"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          ส่งเสียง
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-end gap-1.5 sm:gap-2">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*,video/mp4,video/webm"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            handleUploadFile(file);
+                            e.target.value = '';
+                          }
+                        }}
+                      />
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
+                        title="แนบรูปภาพ เอกสาร PDF/Word/Excel หรือวิดีโอ (สูงสุด 10MB)"
+                        disabled={uploading}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Paperclip className="h-4 w-4" />
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
+                        title="อัดข้อความเสียง (Voice Note)"
+                        disabled={uploading}
+                        onClick={startVoiceRecording}
+                      >
+                        <Mic className="h-4 w-4" />
+                      </Button>
+
+                      {!effectiveInternalMode && (
+                        <Button
+                          type="button"
+                          variant={showCannedMenu ? 'secondary' : 'outline'}
+                          size="icon"
+                          className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
+                          title="ข้อความตอบกลับด่วน"
+                          onClick={() => setShowCannedMenu((v) => !v)}
+                        >
+                          <Zap className="h-4 w-4" />
+                        </Button>
+                      )}
+
+                      <Textarea
+                        value={currentDraft}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setCurrentDraft(val);
+                          if (!effectiveInternalMode) {
+                            emitTyping(val.trim().length > 0);
+                            if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+                            typingTimerRef.current = setTimeout(() => emitTyping(false), 1800);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            handleSendMessage();
+                          }
+                        }}
+                        rows={1}
+                        placeholder={
+                          uploading
+                            ? 'กำลังอัปโหลดไฟล์...'
+                            : effectiveInternalMode
+                              ? 'พิมพ์โน้ตภายในถึงทีมงาน... (พิมพ์ @ เพื่อเรียกเพื่อนร่วมทีม)'
+                              : `ตอบในนาม "${me.displayName}"... (พิมพ์ / เพื่อใช้ข้อความด่วน)`
                         }
-                      }}
-                    />
+                        className="min-h-[40px] sm:min-h-[38px] max-h-28 resize-none py-2 text-sm"
+                      />
 
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="icon"
-                      className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
-                      title="แนบรูปภาพ"
-                      disabled={uploading}
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      <ImagePlus className="h-4 w-4" />
-                    </Button>
-
-                    <Button
-                      type="button"
-                      variant={showCannedMenu ? 'secondary' : 'outline'}
-                      size="icon"
-                      className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
-                      title="ข้อความตอบกลับด่วน"
-                      onClick={() => setShowCannedMenu((v) => !v)}
-                    >
-                      <Zap className="h-4 w-4" />
-                    </Button>
-
-                    <Textarea
-                      value={currentDraft}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setCurrentDraft(val);
-                        emitTyping(val.trim().length > 0);
-                        if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-                        typingTimerRef.current = setTimeout(() => emitTyping(false), 1800);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSendMessage();
-                        }
-                      }}
-                      rows={1}
-                      placeholder={
-                        uploading
-                          ? 'กำลังอัปโหลดรูป...'
-                          : `ตอบในนาม "${me.displayName}"... (พิมพ์ / เพื่อใช้ข้อความด่วน)`
-                      }
-                      className="min-h-[40px] sm:min-h-[38px] max-h-28 resize-none py-2 text-sm"
-                    />
-
-                    <Button
-                      type="button"
-                      onClick={() => handleSendMessage()}
-                      disabled={!currentDraft.trim() || uploading}
-                      className="h-10 sm:h-9 px-3.5 sm:px-4 shrink-0"
-                    >
-                      <Send className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                      <span className="hidden sm:inline">ส่ง</span>
-                    </Button>
-                  </div>
+                      <Button
+                        type="button"
+                        onClick={() => handleSendMessage()}
+                        disabled={(!currentDraft.trim() && !currentPendingImage) || uploading}
+                        className="h-10 sm:h-9 px-3.5 sm:px-4 shrink-0"
+                      >
+                        {effectiveInternalMode ? (
+                          <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                        ) : (
+                          <Send className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+                        )}
+                        <span className="hidden sm:inline">{effectiveInternalMode ? 'บันทึกโน้ต' : 'ส่ง'}</span>
+                      </Button>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1034,8 +1696,8 @@ export function InboxView({
       <Dialog
         open={handoffOpen}
         onClose={() => setHandoffOpen(false)}
-        title="โอนสายการสนทนา (Chat Handoff)"
-        description="ส่งต่อห้องแชทและประวัติทั้งหมดไปยังแอดมินคนอื่นหรือย้ายไปหมวดหมู่ที่เกี่ยวข้อง"
+        title="โอนแชตให้ทีมงาน (Chat Handoff)"
+        description="ส่งต่อห้องแชตและประวัติทั้งหมดไปยังแอดมินคนอื่นหรือย้ายไปหมวดหมู่ที่เกี่ยวข้อง"
       >
         <form onSubmit={handleConfirmHandoff} className="space-y-4">
           <div className="space-y-1.5">
@@ -1046,7 +1708,7 @@ export function InboxView({
                 .filter((a) => a.id !== me.id)
                 .map((adm) => (
                   <option key={adm.id} value={adm.id}>
-                    {adm.name} ({adm.displayName}) — {adm.status === 'online' ? 'พร้อมรับสาย' : adm.status === 'busy' ? 'ติดสาย' : 'ออฟไลน์'}
+                    {adm.name} ({adm.displayName}) — {adm.status === 'online' ? 'พร้อมรับแชต' : adm.status === 'busy' ? 'ติดแชต' : 'ออฟไลน์'}
                   </option>
                 ))}
             </Select>
@@ -1079,7 +1741,7 @@ export function InboxView({
             </Button>
             <Button type="submit">
               <ArrowRightLeft className="h-3.5 w-3.5" />
-              ยืนยันโอนสาย
+              ยืนยันโอนแชต
             </Button>
           </div>
         </form>

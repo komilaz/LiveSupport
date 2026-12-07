@@ -7,7 +7,9 @@ import type {
   Admin,
   AdminPermissions,
   AdminStatus,
+  AnalyticsDateRange,
   AnalyticsSummary,
+  BusinessHoursConfig,
   CannedResponse,
   Category,
   ChatMessage,
@@ -23,7 +25,13 @@ import type {
   Tag,
   WidgetSessionResponse,
 } from '../src/shared/types.ts';
-import { ALL_PERMISSIONS, DEFAULT_ADMIN_PERMISSIONS, DEFAULT_SITE_SETTINGS } from '../src/shared/types.ts';
+import {
+  ALL_PERMISSIONS,
+  DEFAULT_ADMIN_PERMISSIONS,
+  DEFAULT_BUSINESS_HOURS,
+  DEFAULT_SITE_SETTINGS,
+  isWithinBusinessHours,
+} from '../src/shared/types.ts';
 import {
   generateSessionToken,
   getCustomerVisibleAdminName,
@@ -149,7 +157,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS site_settings (
     id TEXT PRIMARY KEY,
-    site_name TEXT NOT NULL DEFAULT 'EdgeDesk',
+    site_name TEXT NOT NULL DEFAULT 'ZZChat',
     logo_url TEXT,
     primary_color TEXT NOT NULL DEFAULT '#4F46E5',
     secondary_color TEXT NOT NULL DEFAULT '#4F46E5',
@@ -236,7 +244,7 @@ function runMigrations(): void {
     db.exec("ALTER TABLE admins ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '{}'");
   }
 
-  // Migrate site_settings to include welcome_images_json for ordered multi-image promos
+  // Migrate site_settings to include welcome_images_json, business hours, SLA, and auto-assign
   const settingCols = (db.prepare('PRAGMA table_info(site_settings)').all() as Array<{ name: string }>).map((c) => c.name);
   if (!settingCols.includes('welcome_images_json')) {
     db.exec("ALTER TABLE site_settings ADD COLUMN welcome_images_json TEXT NOT NULL DEFAULT '[]'");
@@ -248,6 +256,57 @@ function runMigrations(): void {
         JSON.stringify([existingRow.welcome_image_url])
       );
     }
+  }
+  if (!settingCols.includes('business_hours_json')) {
+    db.exec("ALTER TABLE site_settings ADD COLUMN business_hours_json TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (!settingCols.includes('sla_warning_minutes')) {
+    db.exec('ALTER TABLE site_settings ADD COLUMN sla_warning_minutes INTEGER NOT NULL DEFAULT 2');
+  }
+  if (!settingCols.includes('sla_breach_minutes')) {
+    db.exec('ALTER TABLE site_settings ADD COLUMN sla_breach_minutes INTEGER NOT NULL DEFAULT 5');
+  }
+  if (!settingCols.includes('auto_assign_enabled')) {
+    db.exec('ALTER TABLE site_settings ADD COLUMN auto_assign_enabled INTEGER NOT NULL DEFAULT 0');
+  }
+
+  // Migrate rooms for CSAT ratings
+  const roomCols = (db.prepare('PRAGMA table_info(rooms)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!roomCols.includes('csat_rating')) {
+    db.exec('ALTER TABLE rooms ADD COLUMN csat_rating INTEGER');
+  }
+  if (!roomCols.includes('csat_comment')) {
+    db.exec("ALTER TABLE rooms ADD COLUMN csat_comment TEXT NOT NULL DEFAULT ''");
+  }
+  if (!roomCols.includes('csat_at')) {
+    db.exec('ALTER TABLE rooms ADD COLUMN csat_at INTEGER');
+  }
+
+  // Migrate messages for Internal Notes (@mention) & rich attachments (PDF/doc/voice/video)
+  const msgCols = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!msgCols.includes('is_internal')) {
+    db.exec('ALTER TABLE messages ADD COLUMN is_internal INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!msgCols.includes('mentioned_admin_ids_json')) {
+    db.exec("ALTER TABLE messages ADD COLUMN mentioned_admin_ids_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!msgCols.includes('attachment_url')) {
+    db.exec('ALTER TABLE messages ADD COLUMN attachment_url TEXT');
+  }
+  if (!msgCols.includes('attachment_name')) {
+    db.exec('ALTER TABLE messages ADD COLUMN attachment_name TEXT');
+  }
+  if (!msgCols.includes('attachment_mime')) {
+    db.exec('ALTER TABLE messages ADD COLUMN attachment_mime TEXT');
+  }
+  if (!msgCols.includes('attachment_size')) {
+    db.exec('ALTER TABLE messages ADD COLUMN attachment_size INTEGER');
+  }
+
+  // Migrate canned_responses for optional image attachment
+  const cannedCols = (db.prepare('PRAGMA table_info(canned_responses)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!cannedCols.includes('image_url')) {
+    db.exec('ALTER TABLE canned_responses ADD COLUMN image_url TEXT');
   }
 
   // Backfill username, display_name & permissions for any pre-existing rows
@@ -494,7 +553,7 @@ function seedIfEmpty(): void {
   insertCanned.run('can_hello', '/hello', 'ทักทายลูกค้า', 'สวัสดีครับ/ค่ะ ยินดีให้บริการครับ ไม่ทราบว่ามีเรื่องใดให้ทีมงานช่วยดูแลเพิ่มเติมไหมครับ', null, now - 70 * hour);
   insertCanned.run('can_slip', '/slip', 'ขอสลิปการโอนเงิน', 'รบกวนส่งภาพสลิปการโอนเงินหรือหมายเลขคำสั่งซื้อเข้ามาในแชทนี้ได้เลยนะครับ เดี๋ยวเจ้าหน้าที่ตรวจสอบยอดให้ทันทีครับ', 'cat_billing', now - 70 * hour);
   insertCanned.run('can_check', '/check', 'กำลังตรวจสอบข้อมูล', 'ได้รับข้อมูลเรียบร้อยแล้วครับ ขอเวลาตรวจสอบในระบบสักครู่ (ประมาณ 1-2 นาที) แล้วจะรีบแจ้งผลทันทีนะครับ', null, now - 70 * hour);
-  insertCanned.run('can_transfer', '/transfer', 'แจ้งโอนสายเจ้าหน้าที่เฉพาะทาง', 'เพื่อความรวดเร็วและแม่นยำ ขออนุญาตโอนสายสนทนานี้ให้เจ้าหน้าที่เฉพาะทางดูแลต่อนะครับ ประวัติแชททั้งหมดจะถูกส่งต่อไปด้วยโดยไม่ต้องเล่าซ้ำครับ', null, now - 70 * hour);
+  insertCanned.run('can_transfer', '/transfer', 'แจ้งโอนแชตให้เจ้าหน้าที่เฉพาะทาง', 'เพื่อความรวดเร็วและแม่นยำ ขออนุญาตโอนแชตนี้ให้เจ้าหน้าที่เฉพาะทางดูแลต่อนะครับ ประวัติแชททั้งหมดจะถูกส่งต่อไปด้วยโดยไม่ต้องเล่าซ้ำครับ', null, now - 70 * hour);
   insertCanned.run('can_track', '/track', 'แจ้งอัปเดตพัสดุ', 'ตรวจสอบสถานะพัสดุล่าสุดเรียบร้อยแล้วครับ สินค้าอยู่ระหว่างนำจ่ายโดยขนส่ง และจะได้รับภายในวันนี้ครับ', 'cat_order', now - 70 * hour);
   insertCanned.run('can_close', '/close', 'ขอบคุณและปิดการสนทนา', 'ขอบคุณที่ติดต่อเข้ามานะครับ หากมีข้อสงสัยเพิ่มเติมสามารถทักแชทกลับมาได้ตลอดเวลาเลยครับ ประวัติการคุยจะยังอยู่ครบถ้วนครับ', null, now - 70 * hour);
 
@@ -530,8 +589,8 @@ function seedIfEmpty(): void {
   insertRoom.run('room_wichai_active', 'cust_wichai', 'cat_tech', 'adm_pim', 'active', now - 15 * minute, now - 14 * minute, null, now - 3 * minute, 'ติดตั้งสคริปต์แล้วครับ อยากให้ตั้งค่าเริ่มต้นเป็นโหมดมืดต้องเพิ่ม attribute อะไรครับ', 1);
   insertMsg.run('msg_w1', 'room_wichai_active', 'cust_wichai', 'customer', 'cust_wichai', 'วิชัย เจริญกิจ', 'ติดตั้งสคริปต์แล้วครับ อยากให้ตั้งค่าเริ่มต้นเป็นโหมดมืดต้องเพิ่ม attribute อะไรครับ', null, now - 15 * minute);
   insertMsg.run('msg_w2', 'room_wichai_active', 'cust_wichai', 'system', null, 'ระบบ', 'แอดมินพิม เข้าร่วมการสนทนาแล้ว', null, now - 14 * minute);
-  insertMsg.run('msg_w3', 'room_wichai_active', 'cust_wichai', 'admin', 'adm_pim', 'แอดมินพิม', 'ยินดีต้อนรับกลับครับคุณวิชัย สามารถเพิ่ม data-theme="dark" ในแท็ก script ได้เลยครับ หรือถ้าอยากให้ทีมเทคนิคช่วยเช็กเพิ่ม เดี๋ยวโอนสายให้แอดมินกานต์ช่วยตรวจได้นะครับ', null, now - 12 * minute);
-  insertMsg.run('msg_w4', 'room_wichai_active', 'cust_wichai', 'customer', 'cust_wichai', 'วิชัย เจริญกิจ', 'ขอบคุณครับ ลองใส่แล้วขึ้นธีมมืดสวยมากครับ ช่วยโอนสายให้ทีมเทคนิคเช็กเรื่อง CSP header นิดนึงได้ไหมครับ', null, now - 3 * minute);
+  insertMsg.run('msg_w3', 'room_wichai_active', 'cust_wichai', 'admin', 'adm_pim', 'แอดมินพิม', 'ยินดีต้อนรับกลับครับคุณวิชัย สามารถเพิ่ม data-theme="dark" ในแท็ก script ได้เลยครับ หรือถ้าอยากให้ทีมเทคนิคช่วยเช็กเพิ่ม เดี๋ยวโอนแชตให้แอดมินกานต์ช่วยตรวจได้นะครับ', null, now - 12 * minute);
+  insertMsg.run('msg_w4', 'room_wichai_active', 'cust_wichai', 'customer', 'cust_wichai', 'วิชัย เจริญกิจ', 'ขอบคุณครับ ลองใส่แล้วขึ้นธีมมืดสวยมากครับ ช่วยโอนแชตให้ทีมเทคนิคเช็กเรื่อง CSP header นิดนึงได้ไหมครับ', null, now - 3 * minute);
 
   insertRoom.run('room_nipa_1', 'cust_nipa', 'cat_order', 'adm_ton', 'resolved', now - 15 * hour, now - 15 * hour + 52_000, now - 14 * hour, now - 14 * hour, 'ได้รับเลขพัสดุแล้วค่ะ ขอบคุณมากค่ะ', 0);
   insertMsg.run('msg_n1', 'room_nipa_1', 'cust_nipa', 'customer', 'cust_nipa', 'นิภา สุวรรณภูมิ', 'ขอเช็กเลขพัสดุของออเดอร์เมื่อวานหน่อยค่ะ', null, now - 15 * hour + 6_000);
@@ -544,8 +603,24 @@ function seedIfEmpty(): void {
 seedIfEmpty();
 ensureDefaultTestAccounts();
 
+// Normalize legacy default seed/system wording from "สาย" -> "แชต" without touching user-edited content
+db.prepare(
+  `UPDATE canned_responses
+   SET title = 'แจ้งโอนแชตให้เจ้าหน้าที่เฉพาะทาง',
+       content = 'เพื่อความรวดเร็วและแม่นยำ ขออนุญาตโอนแชตนี้ให้เจ้าหน้าที่เฉพาะทางดูแลต่อนะครับ ประวัติแชททั้งหมดจะถูกส่งต่อไปด้วยโดยไม่ต้องเล่าซ้ำครับ'
+   WHERE id = 'can_transfer' AND title = 'แจ้งโอนสายเจ้าหน้าที่เฉพาะทาง'`
+).run();
+db.prepare(
+  `UPDATE messages SET content = REPLACE(content, 'โอนสาย', 'โอนแชต') WHERE id IN ('msg_w3', 'msg_w4') AND content LIKE '%โอนสาย%'`
+).run();
+db.prepare(
+  `UPDATE messages SET content = REPLACE(REPLACE(content, 'รับสาย', 'รับแชต'), 'โอนสาย', 'โอนแชต') WHERE sender_type = 'system' AND (content LIKE '%รับสาย%' OR content LIKE '%โอนสาย%')`
+).run();
+
 function ensureSiteSettingsRow(): void {
-  const existing = db.prepare("SELECT id FROM site_settings WHERE id = 'default'").get();
+  const existing = db.prepare("SELECT id, site_name FROM site_settings WHERE id = 'default'").get() as
+    | { id: string; site_name: string }
+    | undefined;
   if (!existing) {
     db.prepare(
       `INSERT INTO site_settings (id, site_name, logo_url, primary_color, secondary_color, welcome_enabled, welcome_message, welcome_image_url, updated_at)
@@ -558,6 +633,11 @@ function ensureSiteSettingsRow(): void {
       DEFAULT_SITE_SETTINGS.welcomeEnabled ? 1 : 0,
       DEFAULT_SITE_SETTINGS.welcomeMessage,
       DEFAULT_SITE_SETTINGS.welcomeImageUrl,
+      Date.now()
+    );
+  } else if (existing.site_name === 'EdgeDesk' || existing.site_name === 'EdgeDesk Live Support') {
+    db.prepare("UPDATE site_settings SET site_name = ?, updated_at = ? WHERE id = 'default'").run(
+      DEFAULT_SITE_SETTINGS.siteName,
       Date.now()
     );
   }
@@ -724,6 +804,17 @@ function mapCustomer(row: any, tags: Tag[] = []): Customer {
 }
 
 function mapMessage(row: any): ChatMessage {
+  let mentionedAdminIds: string[] | undefined;
+  if (typeof row.mentioned_admin_ids_json === 'string' && row.mentioned_admin_ids_json.trim() && row.mentioned_admin_ids_json !== '[]') {
+    try {
+      const parsed = JSON.parse(row.mentioned_admin_ids_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        mentionedAdminIds = parsed.map(String);
+      }
+    } catch {
+      // ignore
+    }
+  }
   return {
     id: row.id,
     roomId: row.room_id,
@@ -733,6 +824,12 @@ function mapMessage(row: any): ChatMessage {
     senderName: row.sender_name,
     content: row.content,
     imageUrl: row.image_url ?? null,
+    attachmentUrl: row.attachment_url ?? null,
+    attachmentName: row.attachment_name ?? null,
+    attachmentMime: row.attachment_mime ?? null,
+    attachmentSize: typeof row.attachment_size === 'number' ? row.attachment_size : null,
+    isInternal: Boolean(row.is_internal),
+    mentionedAdminIds,
     createdAt: row.created_at,
     roomCategoryName: row.room_category_name ?? undefined,
     roomCreatedAt: row.room_created_at ?? undefined,
@@ -1024,12 +1121,58 @@ function parseWelcomeImages(row: any): string[] {
   return result;
 }
 
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function sanitizeBusinessHours(input: unknown): BusinessHoursConfig {
+  const base: BusinessHoursConfig = {
+    enabled: DEFAULT_BUSINESS_HOURS.enabled,
+    timezoneOffsetMinutes: DEFAULT_BUSINESS_HOURS.timezoneOffsetMinutes,
+    offlineMessage: DEFAULT_BUSINESS_HOURS.offlineMessage,
+    schedule: DEFAULT_BUSINESS_HOURS.schedule.map((d) => ({ ...d })),
+  };
+  if (!input || typeof input !== 'object') return base;
+  const raw = input as Record<string, unknown>;
+  if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
+  if (typeof raw.timezoneOffsetMinutes === 'number' && Number.isFinite(raw.timezoneOffsetMinutes)) {
+    base.timezoneOffsetMinutes = Math.max(-720, Math.min(840, Math.round(raw.timezoneOffsetMinutes)));
+  }
+  if (typeof raw.offlineMessage === 'string' && raw.offlineMessage.trim()) {
+    base.offlineMessage = raw.offlineMessage.trim().slice(0, 2000);
+  }
+  if (Array.isArray(raw.schedule)) {
+    const byDay = new Map<number, { day: number; enabled: boolean; start: string; end: string }>();
+    for (const item of raw.schedule) {
+      if (!item || typeof item !== 'object') continue;
+      const d = Number((item as any).day);
+      if (!Number.isInteger(d) || d < 0 || d > 6) continue;
+      const start = HHMM_RE.test(String((item as any).start || '')) ? String((item as any).start) : '09:00';
+      const end = HHMM_RE.test(String((item as any).end || '')) ? String((item as any).end) : '18:00';
+      byDay.set(d, { day: d, enabled: Boolean((item as any).enabled), start, end });
+    }
+    base.schedule = [0, 1, 2, 3, 4, 5, 6].map((day) => byDay.get(day) ?? base.schedule[day]);
+  }
+  return base;
+}
+
 function mapSiteSettings(row: any): SiteSettings {
-  if (!row) return { ...DEFAULT_SITE_SETTINGS, welcomeImages: [] };
+  if (!row) return { ...DEFAULT_SITE_SETTINGS, welcomeImages: [], businessHours: sanitizeBusinessHours(null) };
   const primary = HEX_COLOR_RE.test(row.primary_color || '')
     ? row.primary_color.toUpperCase()
     : DEFAULT_SITE_SETTINGS.primaryColor;
   const welcomeImages = parseWelcomeImages(row);
+  let parsedBh: unknown = null;
+  if (typeof row.business_hours_json === 'string' && row.business_hours_json.trim()) {
+    try {
+      parsedBh = JSON.parse(row.business_hours_json);
+    } catch {
+      parsedBh = null;
+    }
+  }
+  const slaWarning = Math.max(1, Math.min(1440, Number(row.sla_warning_minutes ?? DEFAULT_SITE_SETTINGS.slaWarningMinutes) || 2));
+  const slaBreach = Math.max(
+    slaWarning,
+    Math.min(1440, Number(row.sla_breach_minutes ?? DEFAULT_SITE_SETTINGS.slaBreachMinutes) || 5)
+  );
   return {
     siteName: row.site_name || DEFAULT_SITE_SETTINGS.siteName,
     logoUrl: row.logo_url || null,
@@ -1039,6 +1182,10 @@ function mapSiteSettings(row: any): SiteSettings {
     welcomeMessage: row.welcome_message ?? '',
     welcomeImageUrl: welcomeImages[0] ?? null,
     welcomeImages,
+    businessHours: sanitizeBusinessHours(parsedBh),
+    slaWarningMinutes: slaWarning,
+    slaBreachMinutes: slaBreach,
+    autoAssignEnabled: Boolean(row.auto_assign_enabled),
     updatedAt: row.updated_at || Date.now(),
   };
 }
@@ -1057,6 +1204,10 @@ export function updateSiteSettings(input: {
   welcomeMessage?: string;
   welcomeImageUrl?: string | null;
   welcomeImages?: string[];
+  businessHours?: BusinessHoursConfig;
+  slaWarningMinutes?: number;
+  slaBreachMinutes?: number;
+  autoAssignEnabled?: boolean;
 }): { ok: true; siteSettings: SiteSettings } | { ok: false; error: string } {
   const current = getSiteSettings();
 
@@ -1095,11 +1246,27 @@ export function updateSiteSettings(input: {
   }
   const nextWelcomeImageUrl = nextWelcomeImages[0] ?? null;
 
+  const nextBusinessHours =
+    input.businessHours !== undefined ? sanitizeBusinessHours(input.businessHours) : current.businessHours;
+  const nextSlaWarning =
+    typeof input.slaWarningMinutes === 'number' && Number.isFinite(input.slaWarningMinutes)
+      ? Math.max(1, Math.min(1440, Math.round(input.slaWarningMinutes)))
+      : current.slaWarningMinutes;
+  const rawSlaBreach =
+    typeof input.slaBreachMinutes === 'number' && Number.isFinite(input.slaBreachMinutes)
+      ? Math.max(1, Math.min(1440, Math.round(input.slaBreachMinutes)))
+      : current.slaBreachMinutes;
+  const nextSlaBreach = Math.max(nextSlaWarning, rawSlaBreach);
+  const nextAutoAssign =
+    input.autoAssignEnabled !== undefined ? Boolean(input.autoAssignEnabled) : current.autoAssignEnabled;
+
   const now = Date.now();
   db.prepare(
     `UPDATE site_settings
      SET site_name = ?, logo_url = ?, primary_color = ?, secondary_color = ?,
-         welcome_enabled = ?, welcome_message = ?, welcome_image_url = ?, welcome_images_json = ?, updated_at = ?
+         welcome_enabled = ?, welcome_message = ?, welcome_image_url = ?, welcome_images_json = ?,
+         business_hours_json = ?, sla_warning_minutes = ?, sla_breach_minutes = ?, auto_assign_enabled = ?,
+         updated_at = ?
      WHERE id = 'default'`
   ).run(
     nextSiteName,
@@ -1110,6 +1277,10 @@ export function updateSiteSettings(input: {
     nextWelcomeMessage,
     nextWelcomeImageUrl,
     JSON.stringify(nextWelcomeImages),
+    JSON.stringify(nextBusinessHours),
+    nextSlaWarning,
+    nextSlaBreach,
+    nextAutoAssign ? 1 : 0,
     now
   );
 
@@ -1422,7 +1593,7 @@ export function deleteAdmin(id: string): { ok: boolean; error?: string } {
   return { ok: true };
 }
 
-// --- Canned Responses CRUD ---
+// --- Canned Responses CRUD (Rich with optional image attachment & template variables) ---
 export function listCannedResponses(): CannedResponse[] {
   const rows = db.prepare('SELECT * FROM canned_responses ORDER BY created_at DESC').all() as any[];
   return rows.map((r) => ({
@@ -1431,22 +1602,25 @@ export function listCannedResponses(): CannedResponse[] {
     title: r.title,
     content: r.content,
     categoryId: r.category_id ?? null,
+    imageUrl: sanitizeImageUrl(r.image_url),
     createdAt: r.created_at,
   }));
 }
 
-export function createCannedResponse(input: { shortcut: string; title: string; content: string; categoryId: string | null }): CannedResponse {
+export function createCannedResponse(input: {
+  shortcut: string;
+  title: string;
+  content: string;
+  categoryId: string | null;
+  imageUrl?: string | null;
+}): CannedResponse {
   const id = `can_${crypto.randomUUID().slice(0, 8)}`;
   const now = Date.now();
   const normalizedShortcut = input.shortcut.trim().startsWith('/') ? input.shortcut.trim() : `/${input.shortcut.trim()}`;
-  db.prepare('INSERT INTO canned_responses (id, shortcut, title, content, category_id, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-    id,
-    normalizedShortcut,
-    input.title.trim(),
-    input.content.trim(),
-    input.categoryId || null,
-    now
-  );
+  const safeImg = sanitizeImageUrl(input.imageUrl);
+  db.prepare(
+    'INSERT INTO canned_responses (id, shortcut, title, content, category_id, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(id, normalizedShortcut, input.title.trim(), input.content.trim(), input.categoryId || null, safeImg, now);
   const row = db.prepare('SELECT * FROM canned_responses WHERE id = ?').get(id) as any;
   return {
     id: row.id,
@@ -1454,23 +1628,28 @@ export function createCannedResponse(input: { shortcut: string; title: string; c
     title: row.title,
     content: row.content,
     categoryId: row.category_id ?? null,
+    imageUrl: sanitizeImageUrl(row.image_url),
     createdAt: row.created_at,
   };
 }
 
 export function updateCannedResponse(
   id: string,
-  input: { shortcut?: string; title?: string; content?: string; categoryId?: string | null }
+  input: { shortcut?: string; title?: string; content?: string; categoryId?: string | null; imageUrl?: string | null }
 ): CannedResponse | null {
   const existing = db.prepare('SELECT * FROM canned_responses WHERE id = ?').get(id) as any;
   if (!existing) return null;
   const rawShortcut = input.shortcut !== undefined ? input.shortcut.trim() : existing.shortcut;
   const normalizedShortcut = rawShortcut.startsWith('/') ? rawShortcut : `/${rawShortcut}`;
-  db.prepare('UPDATE canned_responses SET shortcut = ?, title = ?, content = ?, category_id = ? WHERE id = ?').run(
+  const nextImageUrl = input.imageUrl !== undefined ? sanitizeImageUrl(input.imageUrl) : existing.image_url;
+  db.prepare(
+    'UPDATE canned_responses SET shortcut = ?, title = ?, content = ?, category_id = ?, image_url = ? WHERE id = ?'
+  ).run(
     normalizedShortcut,
     input.title !== undefined ? input.title.trim() : existing.title,
     input.content !== undefined ? input.content.trim() : existing.content,
     input.categoryId !== undefined ? input.categoryId : existing.category_id,
+    nextImageUrl,
     id
   );
   const row = db.prepare('SELECT * FROM canned_responses WHERE id = ?').get(id) as any;
@@ -1480,6 +1659,7 @@ export function updateCannedResponse(
     title: row.title,
     content: row.content,
     categoryId: row.category_id ?? null,
+    imageUrl: sanitizeImageUrl(row.image_url),
     createdAt: row.created_at,
   };
 }
@@ -1529,6 +1709,9 @@ function hydrateRooms(rawRooms: any[], forAdminId?: string): Room[] {
       lastMessageAt: row.last_message_at,
       lastMessagePreview: row.last_message_preview || '',
       unreadByAdmin: row.unread_by_admin ?? 0,
+      csatRating: typeof row.csat_rating === 'number' ? row.csat_rating : null,
+      csatComment: row.csat_comment || null,
+      csatAt: typeof row.csat_at === 'number' ? row.csat_at : null,
       isPinned: pinnedSet.has(row.id),
       isMuted: mutedSet.has(row.id),
       customer,
@@ -1570,17 +1753,21 @@ export function getRoomById(roomId: string, forAdminId?: string): Room | null {
   return hydrateRooms([row], forAdminId)[0] ?? null;
 }
 
-export function getCustomerFullMessages(customerId: string): ChatMessage[] {
-  const rows = db
-    .prepare(
-      `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+export function getCustomerFullMessages(customerId: string, includeInternal = false): ChatMessage[] {
+  const sql = includeInternal
+    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
        WHERE m.customer_id = ?
        ORDER BY m.created_at ASC`
-    )
-    .all(customerId);
+    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+       FROM messages m
+       JOIN rooms r ON r.id = m.room_id
+       LEFT JOIN categories c ON c.id = r.category_id
+       WHERE m.customer_id = ? AND COALESCE(m.is_internal, 0) = 0
+       ORDER BY m.created_at ASC`;
+  const rows = db.prepare(sql).all(customerId);
   return rows.map(mapMessage);
 }
 
@@ -1701,12 +1888,30 @@ export function getCustomerDetailHistory(customerId: string) {
   if (!row) return null;
   const tags = getAllCustomerTagsMap().get(customerId) || [];
   const pastRooms = getCustomerPastRooms(customerId);
-  const messages = getCustomerFullMessages(customerId);
+  const messages = getCustomerFullMessages(customerId, true);
   return {
     customer: mapCustomer({ ...row, total_rooms: pastRooms.length }, tags),
     pastRooms,
     messages,
   };
+}
+
+function pickAutoAssignAdmin(categoryId: string): Admin | null {
+  const onlineAdmins = listAdmins().filter((a) => a.status === 'online');
+  if (onlineAdmins.length === 0) return null;
+  const categoryMatched = onlineAdmins.filter(
+    (a) => a.accountRole === 'superadmin' || a.permissions.canViewAllCategories || a.categoryIds.length === 0 || a.categoryIds.includes(categoryId)
+  );
+  const candidates = categoryMatched.length > 0 ? categoryMatched : onlineAdmins;
+  const activeCountStmt = db.prepare("SELECT COUNT(*) as c FROM rooms WHERE status = 'active' AND assigned_admin_id = ?");
+  const lastAssignStmt = db.prepare('SELECT COALESCE(MAX(accepted_at), 0) as t FROM rooms WHERE assigned_admin_id = ?');
+  const scored = candidates.map((adm) => ({
+    admin: adm,
+    activeCount: (activeCountStmt.get(adm.id) as { c: number }).c,
+    lastAssignedAt: (lastAssignStmt.get(adm.id) as { t: number }).t,
+  }));
+  scored.sort((a, b) => a.activeCount - b.activeCount || a.lastAssignedAt - b.lastAssignedAt);
+  return scored[0]?.admin ?? null;
 }
 
 // Start or resume Customer Widget session
@@ -1716,7 +1921,7 @@ export function startOrResumeWidgetSession(input: {
   phone: string;
   categoryId: string;
   forceNewRoom?: boolean;
-}): { session: WidgetSessionResponse; isNewRoom: boolean } {
+}): { session: WidgetSessionResponse; isNewRoom: boolean; autoAssignedAdminId: string | null } {
   const now = Date.now();
   const firstName = input.firstName.trim();
   const lastName = input.lastName.trim();
@@ -1766,6 +1971,7 @@ export function startOrResumeWidgetSession(input: {
     : null;
 
   let isNewRoom = false;
+  let autoAssignedAdminId: string | null = null;
   let roomId: string;
 
   if (openRoomRow) {
@@ -1777,28 +1983,46 @@ export function startOrResumeWidgetSession(input: {
     isNewRoom = true;
     roomId = `room_${crypto.randomUUID().slice(0, 10)}`;
     const catName = (db.prepare('SELECT name FROM categories WHERE id = ?').get(categoryId) as any)?.name ?? 'ทั่วไป';
+    const siteSettings = getSiteSettings();
+    const isOpenNow = isWithinBusinessHours(siteSettings.businessHours, now);
+    const autoAdmin = isOpenNow && siteSettings.autoAssignEnabled ? pickAutoAssignAdmin(categoryId) : null;
+    autoAssignedAdminId = autoAdmin?.id ?? null;
+
     db.prepare(
       `INSERT INTO rooms (id, customer_id, category_id, assigned_admin_id, status, created_at, accepted_at, resolved_at, last_message_at, last_message_preview, unread_by_admin)
-       VALUES (?, ?, ?, NULL, 'queued', ?, NULL, NULL, ?, ?, 1)`
-    ).run(roomId, customerId, categoryId, now, now, `เปิดแชทใหม่ (${catName})`);
-
-    const sysId = `msg_${crypto.randomUUID().slice(0, 10)}`;
-    db.prepare(
-      'INSERT INTO messages (id, room_id, customer_id, sender_type, sender_id, sender_name, content, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`
     ).run(
-      sysId,
+      roomId,
+      customerId,
+      categoryId,
+      autoAdmin ? autoAdmin.id : null,
+      autoAdmin ? 'active' : 'queued',
+      now,
+      autoAdmin ? now : null,
+      now,
+      `เปิดแชทใหม่ (${catName})`
+    );
+
+    const insertSysOrAuto = db.prepare(
+      'INSERT INTO messages (id, room_id, customer_id, sender_type, sender_id, sender_name, content, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    let seq = 0;
+
+    insertSysOrAuto.run(
+      `msg_${crypto.randomUUID().slice(0, 10)}`,
       roomId,
       customerId,
       'system',
       null,
       'ระบบ',
-      `เริ่มคำขอติดต่อใหม่ในหมวด "${catName}" — กำลังรอเจ้าหน้าที่รับสาย`,
+      autoAdmin
+        ? `เริ่มคำขอติดต่อใหม่ในหมวด "${catName}" — มอบหมายให้ ${getCustomerVisibleAdminName(autoAdmin)} ดูแลอัตโนมัติ`
+        : `เริ่มคำขอติดต่อใหม่ในหมวด "${catName}" — กำลังรอเจ้าหน้าที่รับแชต`,
       null,
-      now
+      now + seq++
     );
 
     // Send automatic Welcome Message & Ordered Promo Images immediately if enabled
-    const siteSettings = getSiteSettings();
     const welcomeText = siteSettings.welcomeMessage.trim();
     const welcomeImages =
       siteSettings.welcomeImages.length > 0
@@ -1806,14 +2030,11 @@ export function startOrResumeWidgetSession(input: {
         : siteSettings.welcomeImageUrl
           ? [siteSettings.welcomeImageUrl]
           : [];
+    const senderLabel = siteSettings.siteName || 'ZZChat';
+
     if (siteSettings.welcomeEnabled && (welcomeText || welcomeImages.length > 0)) {
-      const insertWelcome = db.prepare(
-        'INSERT INTO messages (id, room_id, customer_id, sender_type, sender_id, sender_name, content, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      );
-      const senderLabel = siteSettings.siteName || 'EdgeDesk';
-      let seq = 1;
       if (welcomeText) {
-        insertWelcome.run(
+        insertSysOrAuto.run(
           `msg_welcome_${crypto.randomUUID().slice(0, 10)}`,
           roomId,
           customerId,
@@ -1826,7 +2047,7 @@ export function startOrResumeWidgetSession(input: {
         );
       }
       for (const imgUrl of welcomeImages) {
-        insertWelcome.run(
+        insertSysOrAuto.run(
           `msg_welcome_${crypto.randomUUID().slice(0, 10)}`,
           roomId,
           customerId,
@@ -1839,17 +2060,33 @@ export function startOrResumeWidgetSession(input: {
         );
       }
     }
+
+    // If outside Business Hours, send automatic Away / Offline callback message
+    if (!isOpenNow && siteSettings.businessHours.offlineMessage.trim()) {
+      insertSysOrAuto.run(
+        `msg_away_${crypto.randomUUID().slice(0, 10)}`,
+        roomId,
+        customerId,
+        'admin',
+        null,
+        `${senderLabel} (นอกเวลาทำการ)`,
+        siteSettings.businessHours.offlineMessage.trim(),
+        null,
+        now + seq++
+      );
+    }
   }
 
   const room = sanitizeRoomForCustomer(getRoomById(roomId)!);
   const custRow = db.prepare('SELECT * FROM customers WHERE id = ?').get(customerId) as any;
   const totalRooms = (db.prepare('SELECT COUNT(*) as c FROM rooms WHERE customer_id = ?').get(customerId) as { c: number }).c;
   const customer = mapCustomer({ ...custRow, total_rooms: totalRooms }, []);
-  const messages = getCustomerFullMessages(customerId);
+  const messages = getCustomerFullMessages(customerId, false);
   const pastRooms = getCustomerPastRooms(customerId);
 
   return {
     isNewRoom,
+    autoAssignedAdminId,
     session: {
       customer,
       isReturning,
@@ -1885,8 +2122,26 @@ export function saveMessage(input: {
   senderName: string;
   content: string;
   imageUrl?: string | null;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  attachmentMime?: string | null;
+  attachmentSize?: number | null;
+  isInternal?: boolean;
+  mentionedAdminIds?: string[];
 }): { message: ChatMessage; room: Room; created: boolean } {
   const safeImageUrl = sanitizeImageUrl(input.imageUrl);
+  const safeAttachmentUrl = sanitizeImageUrl(input.attachmentUrl);
+  const safeAttachmentName = input.attachmentName ? String(input.attachmentName).trim().slice(0, 180) : null;
+  const safeAttachmentMime = input.attachmentMime ? String(input.attachmentMime).trim().slice(0, 120) : null;
+  const safeAttachmentSize =
+    typeof input.attachmentSize === 'number' && Number.isFinite(input.attachmentSize) && input.attachmentSize >= 0
+      ? Math.round(input.attachmentSize)
+      : null;
+  const isInternal = Boolean(input.isInternal) && input.senderType === 'admin';
+  const mentionedIds = isInternal && Array.isArray(input.mentionedAdminIds)
+    ? input.mentionedAdminIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 20)
+    : [];
+
   const msgId = input.id?.trim() || `msg_${crypto.randomUUID().slice(0, 12)}`;
   const existing = db
     .prepare(
@@ -1915,7 +2170,11 @@ export function saveMessage(input: {
 
   const now = Date.now();
   db.prepare(
-    'INSERT INTO messages (id, room_id, customer_id, sender_type, sender_id, sender_name, content, image_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    `INSERT INTO messages (
+      id, room_id, customer_id, sender_type, sender_id, sender_name, content, image_url,
+      attachment_url, attachment_name, attachment_mime, attachment_size,
+      is_internal, mentioned_admin_ids_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     msgId,
     input.roomId,
@@ -1925,23 +2184,38 @@ export function saveMessage(input: {
     finalSenderName,
     input.content.trim(),
     safeImageUrl,
+    safeAttachmentUrl,
+    safeAttachmentName,
+    safeAttachmentMime,
+    safeAttachmentSize,
+    isInternal ? 1 : 0,
+    JSON.stringify(mentionedIds),
     now
   );
 
-  const preview = input.content.trim() || (safeImageUrl ? '[ส่งรูปภาพ]' : '');
-  if (input.senderType === 'customer') {
-    db.prepare('UPDATE rooms SET last_message_at = ?, last_message_preview = ?, unread_by_admin = unread_by_admin + 1 WHERE id = ?').run(
-      now,
-      preview,
-      input.roomId
-    );
-    db.prepare('UPDATE customers SET last_seen_at = ? WHERE id = ?').run(now, input.customerId);
-  } else {
-    db.prepare('UPDATE rooms SET last_message_at = ?, last_message_preview = ?, unread_by_admin = 0 WHERE id = ?').run(
-      now,
-      preview,
-      input.roomId
-    );
+  if (!isInternal) {
+    const attachmentPreview = safeAttachmentUrl
+      ? safeAttachmentMime?.startsWith('audio/')
+        ? '[ข้อความเสียง]'
+        : safeAttachmentMime?.startsWith('video/')
+          ? '[วิดีโอ]'
+          : `[ไฟล์: ${safeAttachmentName || 'เอกสาร'}]`
+      : '';
+    const preview = input.content.trim() || (safeImageUrl ? '[ส่งรูปภาพ]' : attachmentPreview);
+    if (input.senderType === 'customer') {
+      db.prepare('UPDATE rooms SET last_message_at = ?, last_message_preview = ?, unread_by_admin = unread_by_admin + 1 WHERE id = ?').run(
+        now,
+        preview,
+        input.roomId
+      );
+      db.prepare('UPDATE customers SET last_seen_at = ? WHERE id = ?').run(now, input.customerId);
+    } else {
+      db.prepare('UPDATE rooms SET last_message_at = ?, last_message_preview = ?, unread_by_admin = 0 WHERE id = ?').run(
+        now,
+        preview,
+        input.roomId
+      );
+    }
   }
 
   const row = db
@@ -2023,7 +2297,7 @@ export function handoffRoom(input: {
   const targetText = toAlias
     ? `ให้ ${toAlias}${toCategory ? ` (หมวด ${toCategory.name})` : ''}`
     : `เข้าคิวหมวด "${toCategory?.name ?? 'ทั่วไป'}"`;
-  const systemText = `${fromAlias} โอนสาย${targetText}`;
+  const systemText = `${fromAlias} โอนแชต${targetText}`;
 
   const saved = saveMessage({
     roomId: input.roomId,
@@ -2068,23 +2342,110 @@ export function markRoomRead(roomId: string): Room | null {
   return getRoomById(roomId);
 }
 
-export function getAnalyticsSummary(): AnalyticsSummary {
-  const rooms = db.prepare('SELECT * FROM rooms').all() as any[];
+export function submitRoomCsat(input: {
+  roomId: string;
+  customerId: string;
+  rating: number;
+  comment?: string;
+}): { ok: true; room: Room } | { ok: false; error: string } {
+  const rating = Math.round(Number(input.rating));
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return { ok: false, error: 'กรุณาให้คะแนนความพึงพอใจระหว่าง 1 ถึง 5 ดาว' };
+  }
+  const row = db.prepare('SELECT id, customer_id FROM rooms WHERE id = ?').get(input.roomId) as any;
+  if (!row || row.customer_id !== input.customerId) {
+    return { ok: false, error: 'ไม่พบห้องแชทหรือไม่มีสิทธิ์ให้คะแนนห้องนี้' };
+  }
+  const comment = (input.comment || '').trim().slice(0, 500);
+  const now = Date.now();
+  db.prepare('UPDATE rooms SET csat_rating = ?, csat_comment = ?, csat_at = ? WHERE id = ?').run(
+    rating,
+    comment,
+    now,
+    input.roomId
+  );
+  return { ok: true, room: getRoomById(input.roomId)! };
+}
+
+export function getAnalyticsSummary(options?: {
+  range?: AnalyticsDateRange;
+  fromTs?: number | null;
+  toTs?: number | null;
+}): AnalyticsSummary {
+  const now = Date.now();
+  const range: AnalyticsDateRange =
+    options?.range === 'today' ||
+    options?.range === '7d' ||
+    options?.range === '30d' ||
+    options?.range === 'custom'
+      ? options.range
+      : 'all';
+
+  let fromTs: number | null = null;
+  let toTs: number | null = null;
+  let rangeLabel = 'ทั้งหมด';
+
+  if (range === 'today') {
+    const startOfDay = new Date(now);
+    startOfDay.setHours(0, 0, 0, 0);
+    fromTs = startOfDay.getTime();
+    toTs = now;
+    rangeLabel = 'วันนี้';
+  } else if (range === '7d') {
+    fromTs = now - 7 * 24 * 3_600_000;
+    toTs = now;
+    rangeLabel = '7 วันล่าสุด';
+  } else if (range === '30d') {
+    fromTs = now - 30 * 24 * 3_600_000;
+    toTs = now;
+    rangeLabel = '30 วันล่าสุด';
+  } else if (range === 'custom' && typeof options?.fromTs === 'number' && Number.isFinite(options.fromTs)) {
+    fromTs = options.fromTs;
+    toTs =
+      typeof options?.toTs === 'number' && Number.isFinite(options.toTs)
+        ? Math.max(options.fromTs, options.toTs)
+        : now;
+    const fmt = (t: number) =>
+      new Date(t).toLocaleDateString('th-TH', { day: '2-digit', month: 'short', year: '2-digit' });
+    rangeLabel = `${fmt(fromTs)} – ${fmt(toTs)}`;
+  }
+
+  const rooms = (
+    fromTs !== null && toTs !== null
+      ? db.prepare('SELECT * FROM rooms WHERE created_at >= ? AND created_at <= ?').all(fromTs, toTs)
+      : db.prepare('SELECT * FROM rooms').all()
+  ) as any[];
   const categories = listCategories();
   const admins = listAdmins();
+  const settings = getSiteSettings();
+  const slaBreachMs = Math.max(1, settings.slaBreachMinutes) * 60_000;
 
-  const totalCustomers = (db.prepare('SELECT COUNT(*) as c FROM customers').get() as { c: number }).c;
-  const returningCustomers = (
-    db.prepare('SELECT COUNT(*) as c FROM (SELECT customer_id FROM rooms GROUP BY customer_id HAVING COUNT(*) > 1)').get() as {
-      c: number;
-    }
-  ).c;
+  const customerRoomCounts = new Map<string, number>();
+  for (const r of rooms) {
+    customerRoomCounts.set(r.customer_id, (customerRoomCounts.get(r.customer_id) ?? 0) + 1);
+  }
+  const totalCustomers =
+    fromTs !== null
+      ? customerRoomCounts.size
+      : (db.prepare('SELECT COUNT(*) as c FROM customers').get() as { c: number }).c;
+  const returningCustomers =
+    fromTs !== null
+      ? Array.from(customerRoomCounts.values()).filter((c) => c > 1).length
+      : (
+          db
+            .prepare('SELECT COUNT(*) as c FROM (SELECT customer_id FROM rooms GROUP BY customer_id HAVING COUNT(*) > 1)')
+            .get() as { c: number }
+        ).c;
 
   let waitSumMs = 0;
   let waitCount = 0;
   let activeCount = 0;
   let queuedCount = 0;
   let resolvedCount = 0;
+  let csatSum = 0;
+  let csatCount = 0;
+  let slaBreachCount = 0;
+  let slaCheckedCount = 0;
 
   for (const r of rooms) {
     if (r.status === 'active') activeCount++;
@@ -2092,21 +2453,42 @@ export function getAnalyticsSummary(): AnalyticsSummary {
     else if (r.status === 'resolved') resolvedCount++;
 
     if (r.accepted_at && r.created_at && r.accepted_at >= r.created_at) {
-      waitSumMs += r.accepted_at - r.created_at;
+      const waitMs = r.accepted_at - r.created_at;
+      waitSumMs += waitMs;
       waitCount++;
+      slaCheckedCount++;
+      if (waitMs > slaBreachMs) slaBreachCount++;
+    } else if (r.status === 'queued' && r.created_at) {
+      const waitMs = now - r.created_at;
+      slaCheckedCount++;
+      if (waitMs > slaBreachMs) slaBreachCount++;
+    }
+
+    if (typeof r.csat_rating === 'number' && r.csat_rating >= 1 && r.csat_rating <= 5) {
+      csatSum += r.csat_rating;
+      csatCount++;
     }
   }
 
   const avgWaitSeconds = waitCount > 0 ? Math.round(waitSumMs / waitCount / 1000) : 0;
+  const avgCsat = csatCount > 0 ? Math.round((csatSum / csatCount) * 100) / 100 : null;
+  const slaComplianceRate =
+    slaCheckedCount > 0 ? Math.round(((slaCheckedCount - slaBreachCount) / slaCheckedCount) * 100) : 100;
 
   const categoryBreakdown = categories.map((cat) => {
     const catRooms = rooms.filter((r) => r.category_id === cat.id);
     let cWait = 0;
     let cWaitCount = 0;
+    let cCsat = 0;
+    let cCsatCount = 0;
     for (const r of catRooms) {
       if (r.accepted_at && r.accepted_at >= r.created_at) {
         cWait += r.accepted_at - r.created_at;
         cWaitCount++;
+      }
+      if (typeof r.csat_rating === 'number' && r.csat_rating >= 1 && r.csat_rating <= 5) {
+        cCsat += r.csat_rating;
+        cCsatCount++;
       }
     }
     return {
@@ -2118,28 +2500,52 @@ export function getAnalyticsSummary(): AnalyticsSummary {
       active: catRooms.filter((r) => r.status === 'active').length,
       resolved: catRooms.filter((r) => r.status === 'resolved').length,
       avgWaitSeconds: cWaitCount > 0 ? Math.round(cWait / cWaitCount / 1000) : 0,
+      avgCsat: cCsatCount > 0 ? Math.round((cCsat / cCsatCount) * 100) / 100 : null,
     };
   });
 
-  const now = Date.now();
+  // Adaptive trend series: hourly for today/all (12h), daily for 7d/30d/custom (> 48h)
   const hourlyVolume: Array<{ hour: string; count: number }> = [];
-  for (let i = 11; i >= 0; i--) {
-    const bucketStart = now - (i + 1) * 3_600_000;
-    const bucketEnd = now - i * 3_600_000;
-    const d = new Date(bucketEnd);
-    const label = `${String(d.getHours()).padStart(2, '0')}:00`;
-    const count = rooms.filter((r) => r.created_at >= bucketStart && r.created_at < bucketEnd).length;
-    hourlyVolume.push({ hour: label, count });
+  const spanMs = fromTs !== null && toTs !== null ? toTs - fromTs : 0;
+  if (range === '7d' || range === '30d' || (range === 'custom' && spanMs > 48 * 3_600_000)) {
+    const days = range === '7d' ? 7 : range === '30d' ? 14 : Math.min(14, Math.max(2, Math.ceil(spanMs / 86_400_000)));
+    const endMs = toTs ?? now;
+    const startMs = fromTs ?? endMs - days * 86_400_000;
+    const stepMs = Math.max(3_600_000, Math.ceil((endMs - startMs) / days));
+    for (let i = 0; i < days; i++) {
+      const bStart = startMs + i * stepMs;
+      const bEnd = i === days - 1 ? endMs + 1 : startMs + (i + 1) * stepMs;
+      const d = new Date(bStart);
+      const label = `${d.getDate()}/${d.getMonth() + 1}`;
+      const count = rooms.filter((r) => r.created_at >= bStart && r.created_at < bEnd).length;
+      hourlyVolume.push({ hour: label, count });
+    }
+  } else {
+    const endRef = toTs ?? now;
+    for (let i = 11; i >= 0; i--) {
+      const bucketStart = endRef - (i + 1) * 3_600_000;
+      const bucketEnd = endRef - i * 3_600_000;
+      const d = new Date(bucketEnd);
+      const label = `${String(d.getHours()).padStart(2, '0')}:00`;
+      const count = rooms.filter((r) => r.created_at >= bucketStart && r.created_at < bucketEnd).length;
+      hourlyVolume.push({ hour: label, count });
+    }
   }
 
   const agentWorkload = admins.map((adm) => {
     const admRooms = rooms.filter((r) => r.assigned_admin_id === adm.id);
     let aWait = 0;
     let aWaitCount = 0;
+    let aCsat = 0;
+    let aCsatCount = 0;
     for (const r of admRooms) {
       if (r.accepted_at && r.accepted_at >= r.created_at) {
         aWait += r.accepted_at - r.created_at;
         aWaitCount++;
+      }
+      if (typeof r.csat_rating === 'number' && r.csat_rating >= 1 && r.csat_rating <= 5) {
+        aCsat += r.csat_rating;
+        aCsatCount++;
       }
     }
     return {
@@ -2151,10 +2557,16 @@ export function getAnalyticsSummary(): AnalyticsSummary {
       activeChats: admRooms.filter((r) => r.status === 'active').length,
       resolvedChats: admRooms.filter((r) => r.status === 'resolved').length,
       avgWaitSeconds: aWaitCount > 0 ? Math.round(aWait / aWaitCount / 1000) : 0,
+      avgCsat: aCsatCount > 0 ? Math.round((aCsat / aCsatCount) * 100) / 100 : null,
+      csatCount: aCsatCount,
     };
   });
 
   return {
+    range,
+    rangeLabel,
+    fromTs,
+    toTs,
     avgWaitSeconds,
     activeCount,
     queuedCount,
@@ -2162,6 +2574,10 @@ export function getAnalyticsSummary(): AnalyticsSummary {
     totalRooms: rooms.length,
     totalCustomers,
     returningCustomers,
+    avgCsat,
+    csatCount,
+    slaBreachCount,
+    slaComplianceRate,
     categoryBreakdown,
     hourlyVolume,
     agentWorkload,

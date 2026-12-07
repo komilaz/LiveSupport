@@ -1,6 +1,7 @@
 import {
   BarChart3,
   BellRing,
+  BookOpen,
   Code2,
   Inbox,
   MessageSquare,
@@ -21,6 +22,7 @@ import { Button } from './components/ui/button.tsx';
 import { AnalyticsView } from './components/views/AnalyticsView.tsx';
 import { CustomersView } from './components/views/CustomersView.tsx';
 import { EmbedDemoView } from './components/views/EmbedDemoView.tsx';
+import { GuideView } from './components/views/GuideView.tsx';
 import { InboxView } from './components/views/InboxView.tsx';
 import { SettingsView } from './components/views/SettingsView.tsx';
 import { canDo, useLiveDesk } from './hooks/useLiveDesk.ts';
@@ -29,7 +31,7 @@ import { installBrowserAudioUnlock, playQueueChime, unlockBrowserAudio } from '.
 import { cn } from './lib/utils.ts';
 import { DEFAULT_SITE_SETTINGS, type Admin, type SiteSettings } from './shared/types.ts';
 
-type NavTab = 'inbox' | 'customers' | 'analytics' | 'demo' | 'settings';
+type NavTab = 'inbox' | 'customers' | 'analytics' | 'demo' | 'settings' | 'guide';
 
 function AuthenticatedWorkspace({
   token,
@@ -52,6 +54,13 @@ function AuthenticatedWorkspace({
   onSessionRotated: (session: { token: string; admin: Admin }) => void;
   onLogout: () => void;
 }) {
+  const [activeTab, setActiveTab] = useState<NavTab>('inbox');
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [soundMenuOpen, setSoundMenuOpen] = useState(false);
+  const soundMenuRef = useRef<HTMLDivElement | null>(null);
+
   const desk = useLiveDesk({
     token,
     currentAdmin,
@@ -59,14 +68,12 @@ function AuthenticatedWorkspace({
     onSiteSettingsUpdated,
     onAdminUpdated,
     onUnauthorized: onLogout,
+    onOpenRoomFromNotification: (roomId) => {
+      setSelectedRoomId(roomId);
+      setActiveTab('inbox');
+      setMobileChatOpen(true);
+    },
   });
-
-  const [activeTab, setActiveTab] = useState<NavTab>('inbox');
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
-  const [mobileChatOpen, setMobileChatOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
-  const [soundMenuOpen, setSoundMenuOpen] = useState(false);
-  const soundMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!soundMenuOpen) return;
@@ -79,8 +86,8 @@ function AuthenticatedWorkspace({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [soundMenuOpen]);
 
-  const brandName = desk.siteSettings.siteName || 'EdgeDesk';
-  const brandMonogram = brandName.trim().slice(0, 2).toUpperCase() || 'ED';
+  const brandName = desk.siteSettings.siteName || 'ZZChat';
+  const brandMonogram = brandName.trim().slice(0, 2).toUpperCase() || 'ZZ';
 
   const navItems = useMemo(() => {
     const items: Array<{ id: NavTab; label: string; mobileLabel: string; icon: typeof Inbox; breadcrumb: string }> = [
@@ -119,6 +126,13 @@ function AuthenticatedWorkspace({
       mobileLabel: 'ตั้งค่า',
       icon: Settings,
       breadcrumb: 'จัดการบัญชี แบรนด์ FAQ และระบบ',
+    });
+    items.push({
+      id: 'guide',
+      label: 'คู่มือการใช้งาน',
+      mobileLabel: 'คู่มือ',
+      icon: BookOpen,
+      breadcrumb: 'คู่มือการใช้งานระบบหลังบ้าน',
     });
     return items;
   }, [currentAdmin]);
@@ -238,7 +252,7 @@ function AuthenticatedWorkspace({
               <span className="font-mono tabular-nums font-medium text-foreground">{myActiveCount} ห้อง</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>คิวรอรับสาย</span>
+              <span>คิวรอรับแชต</span>
               <span className="font-mono tabular-nums font-medium text-foreground">{queuedCount} คิว</span>
             </div>
             <div className="flex items-center justify-between pt-1 border-t border-border/60">
@@ -296,6 +310,23 @@ function AuthenticatedWorkspace({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Quick Access User Guide Button on Top Bar */}
+            <Button
+              type="button"
+              variant={activeTab === 'guide' ? 'default' : 'outline'}
+              size="icon"
+              className="h-10 w-10 md:h-8 md:w-8"
+              onClick={() => {
+                setActiveTab('guide');
+                setMobileChatOpen(false);
+              }}
+              title="คู่มือการใช้งานระบบหลังบ้าน"
+              aria-label="เปิดคู่มือการใช้งานระบบหลังบ้าน"
+              aria-pressed={activeTab === 'guide'}
+            >
+              <BookOpen className="h-4 w-4" />
+            </Button>
+
             {/* Browser Audio Control & Distinct Sound Tester Popover */}
             <div className="relative" ref={soundMenuRef}>
               <Button
@@ -355,6 +386,29 @@ function AuthenticatedWorkspace({
                       </span>
                       <span className="text-[11px] font-medium text-primary shrink-0">ทดสอบ</span>
                     </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
+                    <div>
+                      <div className="text-xs font-semibold text-foreground">แจ้งเตือนเด้งนอกเบราว์เซอร์</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {desk.desktopNotifPermission === 'unsupported'
+                          ? 'เบราว์เซอร์นี้ไม่รองรับ'
+                          : desk.desktopNotifPermission === 'denied'
+                            ? 'ถูกบล็อกในการตั้งค่าเบราว์เซอร์'
+                            : 'แจ้งเตือนเมื่อพับหน้าต่างหรือสลับแท็บ'}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={desk.desktopNotifEnabled ? 'default' : 'outline'}
+                      className="h-8 px-2.5 text-xs shrink-0"
+                      disabled={desk.desktopNotifPermission === 'unsupported'}
+                      onClick={() => desk.toggleDesktopNotifications()}
+                    >
+                      {desk.desktopNotifEnabled ? 'เปิดอยู่' : 'เปิดใช้'}
+                    </Button>
                   </div>
 
                   <p className="text-[11px] text-muted-foreground leading-relaxed">
@@ -444,6 +498,16 @@ function AuthenticatedWorkspace({
           )}
 
           {activeTab === 'settings' && <SettingsView desk={desk} />}
+
+          {activeTab === 'guide' && (
+            <GuideView
+              desk={desk}
+              onNavigateTab={(tab) => {
+                setActiveTab(tab);
+                setMobileChatOpen(false);
+              }}
+            />
+          )}
         </main>
       </div>
 
@@ -481,7 +545,9 @@ function AuthenticatedWorkspace({
                       </span>
                     )}
                   </div>
-                  <span className="text-[11px] font-medium leading-none">{item.mobileLabel}</span>
+                  <span className="text-[10.5px] font-medium leading-none truncate max-w-full px-0.5">
+                    {item.mobileLabel}
+                  </span>
                 </button>
               );
             })}
@@ -503,8 +569,9 @@ function AuthenticatedWorkspace({
 }
 
 export default function App() {
-  // Keep auth Bearer token strictly in React memory (never localStorage)
+  // Keep auth Bearer token in React memory + automatically restored via HttpOnly cookie on reload
   const [session, setSession] = useState<{ token: string; admin: Admin } | null>(null);
+  const [restoringSession, setRestoringSession] = useState(true);
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
@@ -512,6 +579,28 @@ export default function App() {
     if (saved === 'dark' || saved === 'light') return saved;
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
+
+  // Auto-restore authenticated session from HttpOnly cookie on page refresh
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me', {
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'ZZChat' },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { admin?: Admin; token?: string } | null) => {
+        if (active && data?.admin && data?.token) {
+          setSession({ token: data.token, admin: data.admin });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setRestoringSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Load public branding on boot (for Login screen, tab title, favicon, and CSS colors)
   useEffect(() => {
@@ -554,7 +643,11 @@ export default function App() {
   return (
     <>
       <Toaster position="top-center" theme={theme} richColors />
-      {!session ? (
+      {restoringSession ? (
+        <div className="h-[100dvh] w-screen flex items-center justify-center bg-background text-muted-foreground text-sm">
+          กำลังตรวจสอบสถานะการเข้าสู่ระบบ...
+        </div>
+      ) : !session ? (
         <AuthGate
           theme={theme}
           siteSettings={siteSettings}

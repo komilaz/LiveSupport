@@ -5,8 +5,15 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import type { Admin, AdminPermissions } from './src/shared/types.ts';
-import { hasPermission, neutralizeSpreadsheetCell } from './server/auth.ts';
+import {
+  CUSTOMER_EXPORT_COLUMNS,
+  type Admin,
+  type AdminPermissions,
+  type AnalyticsDateRange,
+  type CustomerDirectoryItem,
+  type CustomerExportField,
+} from './src/shared/types.ts';
+import { getCustomerVisibleAdminName, hasPermission, neutralizeSpreadsheetCell } from './server/auth.ts';
 import {
   acceptRoom,
   canAdminAccessRoom,
@@ -45,9 +52,11 @@ import {
   reorderFaqs,
   resolveRoom,
   revokeSession,
+  sanitizeRoomForCustomer,
   saveMessage,
   setCustomerTags,
   startOrResumeWidgetSession,
+  submitRoomCsat,
   toggleRoomMute,
   toggleRoomPin,
   updateAdmin,
@@ -80,25 +89,51 @@ if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
-const ALLOWED_MIME: Record<string, string> = {
+const IMAGE_MIME: Record<string, string> = {
   'image/jpeg': '.jpg',
   'image/png': '.png',
   'image/webp': '.webp',
   'image/gif': '.gif',
 };
 
+const ALLOWED_MIME: Record<string, string> = {
+  ...IMAGE_MIME,
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/zip': '.zip',
+  'audio/webm': '.webm',
+  'audio/ogg': '.ogg',
+  'audio/mpeg': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/wav': '.wav',
+  'audio/aac': '.aac',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+};
+
+function normalizeMime(raw: string): string {
+  return (raw || '').split(';')[0].trim().toLowerCase();
+}
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
     filename: (_req, file, cb) => {
-      const ext = ALLOWED_MIME[file.mimetype] || '.bin';
+      const ext = ALLOWED_MIME[normalizeMime(file.mimetype)] || '.bin';
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if (ALLOWED_MIME[file.mimetype]) cb(null, true);
-    else cb(new Error('อนุญาตเฉพาะไฟล์รูปภาพ PNG, JPG, WebP หรือ GIF เท่านั้น'));
+    const baseMime = normalizeMime(file.mimetype);
+    if (ALLOWED_MIME[baseMime]) cb(null, true);
+    else cb(new Error('อนุญาตเฉพาะรูปภาพ เอกสาร PDF/Word/Excel/ZIP ไฟล์เสียง หรือวิดีโอ MP4/WebM (สูงสุด 10MB)'));
   },
 });
 
@@ -107,18 +142,91 @@ interface AuthedRequest extends express.Request {
   authToken?: string;
 }
 
-function extractBearerToken(req: express.Request): string | null {
-  const header = req.headers.authorization || '';
-  if (header.startsWith('Bearer ')) {
-    return header.slice(7).trim();
+const SESSION_COOKIE_NAME = 'ed_session';
+const SESSION_MAX_AGE_SEC = 7 * 24 * 60 * 60;
+
+function isHttpsRequest(req: express.Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure || xfProto === 'https');
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const encoded = encodeURIComponent(token);
+  const parts = [`${SESSION_COOKIE_NAME}=${encoded}`, 'Path=/', 'HttpOnly', `Max-Age=${SESSION_MAX_AGE_SEC}`];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractCookieToken(req: express.Request): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === SESSION_COOKIE_NAME) {
+      try {
+        const val = decodeURIComponent(part.slice(idx + 1).trim());
+        return val || null;
+      } catch {
+        return part.slice(idx + 1).trim() || null;
+      }
+    }
   }
   return null;
 }
 
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    return header.slice(7).trim() || null;
+  }
+  return null;
+}
+
+function isSameOriginOrCustomHeader(req: express.Request): boolean {
+  if (req.headers['x-requested-with']) return true;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
 const requireAuth: express.RequestHandler = (req: AuthedRequest, res, next) => {
-  const token = extractBearerToken(req);
+  const bearer = extractBearerToken(req);
+  const cookie = bearer ? null : extractCookieToken(req);
+  const token = bearer || cookie;
+  if (!token) {
+    res.status(401).json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน' });
+    return;
+  }
+  // CSRF check for cookie-only mutating requests
+  const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+  if (!bearer && cookie && isMutating && !isSameOriginOrCustomHeader(req)) {
+    res.status(403).json({ error: 'คำขอไม่ผ่านการตรวจสอบแหล่งที่มา' });
+    return;
+  }
   const admin = getAdminBySessionToken(token);
-  if (!admin || !token) {
+  if (!admin) {
     res.status(401).json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน' });
     return;
   }
@@ -193,14 +301,21 @@ async function startServer() {
     const filename = path.basename(req.params.filename || '');
     const resolved = path.resolve(UPLOADS_DIR, filename);
     if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'ไม่พบไฟล์รูปภาพ' });
+      res.status(404).json({ error: 'ไม่พบไฟล์ที่ร้องขอ' });
       return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const ext = path.extname(filename).toLowerCase();
+    const inlineSafe = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp3', '.wav', '.ogg', '.m4a', '.aac', '.webm', '.mp4', '.pdf']);
+    if (!inlineSafe.has(ext)) {
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     }
     res.sendFile(resolved);
   });
 
   app.options('/api/uploads', widgetCors);
   app.options('/api/widget/session', widgetCors);
+  app.options('/api/widget/rooms/:id/csat', widgetCors);
   app.options('/api/categories', widgetCors);
   app.options('/api/settings/public', widgetCors);
   app.options('/api/faqs/public', widgetCors);
@@ -208,14 +323,28 @@ async function startServer() {
   app.post('/api/uploads', widgetCors, (req, res) => {
     upload.single('file')(req, res, (err: any) => {
       if (err) {
-        res.status(400).json({ error: err.message || 'อัปโหลดรูปไม่สำเร็จ (ขนาดไม่เกิน 5MB)' });
+        res.status(400).json({ error: err.message || 'อัปโหลดไฟล์ไม่สำเร็จ (ขนาดไม่เกิน 10MB)' });
         return;
       }
       if (!req.file) {
         res.status(400).json({ error: 'ไม่พบไฟล์ที่อัปโหลด' });
         return;
       }
-      res.json({ url: `/uploads/${req.file.filename}`, size: req.file.size, mimeType: req.file.mimetype });
+      const baseMime = normalizeMime(req.file.mimetype);
+      let originalName = req.file.originalname || req.file.filename;
+      try {
+        const decoded = Buffer.from(originalName, 'latin1').toString('utf8');
+        if (!decoded.includes('\uFFFD')) originalName = decoded;
+      } catch {
+        // keep original
+      }
+      res.json({
+        url: `/uploads/${req.file.filename}`,
+        size: req.file.size,
+        mimeType: baseMime,
+        originalName: originalName.slice(0, 180),
+        isImage: Boolean(IMAGE_MIME[baseMime]),
+      });
     });
   });
 
@@ -245,6 +374,31 @@ async function startServer() {
     res.json(session);
   });
 
+  app.post('/api/widget/rooms/:id/csat', widgetCors, (req, res) => {
+    const { customerId, rating, comment = '' } = req.body || {};
+    if (typeof customerId !== 'string' || !customerId.trim()) {
+      res.status(400).json({ error: 'ไม่พบข้อมูลลูกค้าสำหรับยืนยันการให้คะแนน' });
+      return;
+    }
+    const result = submitRoomCsat({
+      roomId: req.params.id,
+      customerId: customerId.trim(),
+      rating: Number(rating),
+      comment: typeof comment === 'string' ? comment : '',
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    hub.notifyCsatSubmitted(result.room, Number(rating), typeof comment === 'string' ? comment.trim() : '');
+    res.json({
+      ok: true,
+      rating: result.room.csatRating,
+      comment: result.room.csatComment,
+      room: sanitizeRoomForCustomer(result.room),
+    });
+  });
+
   // Public read-only categories & branding settings for Widget and Login screen
   app.get('/api/categories', widgetCors, (_req, res) => {
     res.json(listCategories());
@@ -258,7 +412,7 @@ async function startServer() {
     res.json(listFaqs(true));
   });
 
-  // Superadmin-only Site Branding, Unified Brand Color & Multi-Image Auto Welcome update
+  // Superadmin-only Site Branding, Business Hours, SLA, Auto-Assign & Multi-Image Auto Welcome update
   app.patch('/api/settings/site', requireAuth, requireSuperadmin, (req, res) => {
     const {
       siteName,
@@ -269,6 +423,10 @@ async function startServer() {
       welcomeMessage,
       welcomeImageUrl,
       welcomeImages,
+      businessHours,
+      slaWarningMinutes,
+      slaBreachMinutes,
+      autoAssignEnabled,
     } = req.body || {};
 
     const result = updateSiteSettings({
@@ -282,6 +440,10 @@ async function startServer() {
       welcomeImages: Array.isArray(welcomeImages)
         ? welcomeImages.filter((u): u is string => typeof u === 'string')
         : undefined,
+      businessHours: businessHours && typeof businessHours === 'object' ? businessHours : undefined,
+      slaWarningMinutes: typeof slaWarningMinutes === 'number' ? slaWarningMinutes : undefined,
+      slaBreachMinutes: typeof slaBreachMinutes === 'number' ? slaBreachMinutes : undefined,
+      autoAssignEnabled: typeof autoAssignEnabled === 'boolean' ? autoAssignEnabled : undefined,
     });
 
     if (!result.ok) {
@@ -293,7 +455,7 @@ async function startServer() {
     res.json(result.siteSettings);
   });
 
-  // --- Authentication Routes (Username & Password) ---
+  // --- Authentication Routes (Username & Password + HttpOnly Cookie Persistence) ---
   app.get('/api/auth/status', (_req, res) => {
     res.json(getAuthStatus());
   });
@@ -305,11 +467,12 @@ async function startServer() {
       res.status(401).json({ error: result.error });
       return;
     }
+    setSessionCookie(req, res, result.token);
     res.json({ token: result.token, admin: result.admin });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ admin: req.admin });
+    res.json({ admin: req.admin, token: req.authToken });
   });
 
   app.patch('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
@@ -334,11 +497,14 @@ async function startServer() {
       res.status(400).json({ error: result.error });
       return;
     }
+    setSessionCookie(req, res, result.token);
     res.json({ token: result.token, admin: result.admin });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authToken) revokeSession(req.authToken);
+  app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+    const token = extractBearerToken(req) || extractCookieToken(req);
+    if (token) revokeSession(token);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -482,45 +648,85 @@ async function startServer() {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const tagId = typeof req.query.tagId === 'string' ? req.query.tagId : 'all';
     const categoryId = typeof req.query.categoryId === 'string' ? req.query.categoryId : 'all';
+
+    const colMap = new Map(CUSTOMER_EXPORT_COLUMNS.map((col) => [col.key, col]));
+    const rawFields = typeof req.query.fields === 'string' ? req.query.fields.trim() : '';
+    let selectedCols = CUSTOMER_EXPORT_COLUMNS.filter((c) => c.defaultSelected);
+    if (rawFields) {
+      const seen = new Set<CustomerExportField>();
+      const picked = [];
+      for (const part of rawFields.split(',')) {
+        const key = part.trim() as CustomerExportField;
+        const col = colMap.get(key);
+        if (col && !seen.has(col.key)) {
+          seen.add(col.key);
+          picked.push(col);
+        }
+      }
+      if (picked.length === 0) {
+        res.status(400).json({ error: 'กรุณาเลือกคอลัมน์อย่างน้อย 1 รายการก่อนส่งออก' });
+        return;
+      }
+      selectedCols = picked;
+    }
+
+    const STATUS_THAI: Record<string, string> = {
+      queued: 'รอรับแชต',
+      active: 'กำลังดูแล',
+      resolved: 'ปิดเคสแล้ว',
+    };
+
+    const getCellValue = (
+      c: CustomerDirectoryItem,
+      key: CustomerExportField,
+      forExcel: boolean
+    ): string | number => {
+      switch (key) {
+        case 'fullName': {
+          const val = c.fullName || `${c.firstName} ${c.lastName}`.trim();
+          return forExcel ? neutralizeSpreadsheetCell(val) : val;
+        }
+        case 'phone':
+          return forExcel ? neutralizeSpreadsheetCell(c.phone) : c.phone;
+        case 'tags': {
+          const val = c.tags.map((t) => t.name).join(forExcel ? ', ' : ' / ');
+          return forExcel ? neutralizeSpreadsheetCell(val) : val;
+        }
+        case 'lastCategoryName':
+          return forExcel ? neutralizeSpreadsheetCell(c.lastCategoryName) : c.lastCategoryName;
+        case 'lastRoomStatus': {
+          const label = c.lastRoomStatus ? STATUS_THAI[c.lastRoomStatus] || c.lastRoomStatus : '-';
+          return label;
+        }
+        case 'totalRooms':
+          return c.totalRooms;
+        case 'totalMessages':
+          return c.totalMessages;
+        case 'createdAt':
+          return formatDateForExport(c.createdAt);
+        case 'lastSeenAt':
+          return formatDateForExport(c.lastSeenAt);
+        case 'id':
+          return forExcel ? neutralizeSpreadsheetCell(c.id) : c.id;
+      }
+    };
+
     const rows = listCustomerDirectory({ q, tagId, categoryId });
     const stamp = new Date().toISOString().slice(0, 10);
 
     if (format === 'csv') {
-      const headers = [
-        'รหัสลูกค้า',
-        'ชื่อ',
-        'นามสกุล',
-        'ชื่อ-นามสกุล',
-        'เบอร์โทรศัพท์',
-        'แท็กสถานะ',
-        'จำนวนรอบแชท',
-        'จำนวนข้อความ',
-        'หมวดหมู่ล่าสุด',
-        'ติดต่อครั้งแรก',
-        'ติดต่อล่าสุด',
-      ];
+      const headers = selectedCols.map((col) => col.label);
       const lines = [headers.map(escapeCsvCell).join(',')];
       for (const c of rows) {
         lines.push(
-          [
-            c.id,
-            c.firstName,
-            c.lastName,
-            c.fullName,
-            c.phone,
-            c.tags.map((t) => t.name).join(' / '),
-            c.totalRooms,
-            c.totalMessages,
-            c.lastCategoryName,
-            formatDateForExport(c.createdAt),
-            formatDateForExport(c.lastSeenAt),
-          ]
+          selectedCols
+            .map((col) => getCellValue(c, col.key, false))
             .map(escapeCsvCell)
             .join(',')
         );
       }
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="edgedesk-customers-${stamp}.csv"`);
+      res.setHeader('Content-Disposition', `attachment; filename="zzchat-customers-${stamp}.csv"`);
       res.send('\uFEFF' + lines.join('\r\n'));
       return;
     }
@@ -528,45 +734,31 @@ async function startServer() {
     // Excel (.xlsx) export using ExcelJS (lazy-loaded to keep server startup fast)
     const { default: ExcelJS } = await import('exceljs');
     const workbook = new ExcelJS.Workbook();
-    workbook.creator = 'EdgeDesk Live Support';
+    workbook.creator = 'ZZChat';
     const sheet = workbook.addWorksheet('รายชื่อลูกค้า');
 
-    sheet.columns = [
-      { header: 'รหัสลูกค้า', key: 'id', width: 18 },
-      { header: 'ชื่อ', key: 'firstName', width: 16 },
-      { header: 'นามสกุล', key: 'lastName', width: 18 },
-      { header: 'ชื่อ-นามสกุล', key: 'fullName', width: 24 },
-      { header: 'เบอร์โทรศัพท์', key: 'phone', width: 18 },
-      { header: 'แท็กสถานะ', key: 'tags', width: 22 },
-      { header: 'จำนวนรอบแชท', key: 'totalRooms', width: 14 },
-      { header: 'จำนวนข้อความ', key: 'totalMessages', width: 14 },
-      { header: 'หมวดหมู่ล่าสุด', key: 'lastCategoryName', width: 20 },
-      { header: 'ติดต่อครั้งแรก', key: 'createdAt', width: 20 },
-      { header: 'ติดต่อล่าสุด', key: 'lastSeenAt', width: 20 },
-    ];
+    sheet.columns = selectedCols.map((col) => ({
+      header: col.label,
+      key: col.key,
+      width: col.excelWidth,
+    }));
 
     sheet.getRow(1).font = { bold: true };
-    sheet.getColumn('phone').numFmt = '@'; // Keep leading zeros intact
+    if (selectedCols.some((col) => col.key === 'phone')) {
+      sheet.getColumn('phone').numFmt = '@'; // Keep leading zeros intact
+    }
 
     for (const c of rows) {
-      sheet.addRow({
-        id: neutralizeSpreadsheetCell(c.id),
-        firstName: neutralizeSpreadsheetCell(c.firstName),
-        lastName: neutralizeSpreadsheetCell(c.lastName),
-        fullName: neutralizeSpreadsheetCell(c.fullName),
-        phone: neutralizeSpreadsheetCell(c.phone),
-        tags: neutralizeSpreadsheetCell(c.tags.map((t) => t.name).join(', ')),
-        totalRooms: c.totalRooms,
-        totalMessages: c.totalMessages,
-        lastCategoryName: neutralizeSpreadsheetCell(c.lastCategoryName),
-        createdAt: formatDateForExport(c.createdAt),
-        lastSeenAt: formatDateForExport(c.lastSeenAt),
-      });
+      const rowObj: Record<string, string | number> = {};
+      for (const col of selectedCols) {
+        rowObj[col.key] = getCellValue(c, col.key, true);
+      }
+      sheet.addRow(rowObj);
     }
 
     const buffer = await workbook.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="edgedesk-customers-${stamp}.xlsx"`);
+    res.setHeader('Content-Disposition', `attachment; filename="zzchat-customers-${stamp}.xlsx"`);
     res.send(Buffer.from(buffer));
   });
 
@@ -579,18 +771,26 @@ async function startServer() {
     res.json(detail);
   });
 
-  // --- Canned Responses ---
+  // --- Canned Responses (Rich with optional image attachment) ---
   app.get('/api/canned-responses', requireAuth, (_req, res) => {
     res.json(listCannedResponses());
   });
 
   app.post('/api/canned-responses', requireAuth, requirePermission('canManageCanned'), (req, res) => {
-    const { shortcut, title, content, categoryId = null } = req.body || {};
-    if (!shortcut?.trim() || !title?.trim() || !content?.trim()) {
-      res.status(400).json({ error: 'กรุณากรอกคีย์ลัด หัวข้อ และข้อความให้ครบถ้วน' });
+    const { shortcut, title, content, categoryId = null, imageUrl = null } = req.body || {};
+    if (!shortcut?.trim() || !title?.trim() || (!content?.trim() && !imageUrl)) {
+      res.status(400).json({ error: 'กรุณากรอกคีย์ลัด หัวข้อ และข้อความหรือรูปภาพให้ครบถ้วน' });
       return;
     }
-    res.status(201).json(createCannedResponse({ shortcut, title, content, categoryId }));
+    res.status(201).json(
+      createCannedResponse({
+        shortcut,
+        title,
+        content: String(content || ''),
+        categoryId,
+        imageUrl: typeof imageUrl === 'string' ? imageUrl : null,
+      })
+    );
   });
 
   app.patch('/api/canned-responses/:id', requireAuth, requirePermission('canManageCanned'), (req, res) => {
@@ -683,7 +883,7 @@ async function startServer() {
     }
     res.json({
       room,
-      messages: getCustomerFullMessages(room.customerId),
+      messages: getCustomerFullMessages(room.customerId, true),
       pastRooms: getCustomerPastRooms(room.customerId),
       handoffLogs: getRoomHandoffLogs(room.id),
     });
@@ -719,21 +919,40 @@ async function startServer() {
     res.json({ mutedRoomIds: getMutedRoomIds(req.admin!.id) });
   });
 
-  // Fallback HTTP message endpoint for Customer Widget (when WS offline)
+  // Fallback HTTP message endpoint for Customer Widget & Admin (when WS offline)
   app.post('/api/rooms/:id/messages', widgetCors, (req: AuthedRequest, res) => {
     const room = getRoomById(req.params.id);
     if (!room) {
       res.status(404).json({ error: 'ไม่พบห้องแชท' });
       return;
     }
-    const { senderType = 'customer', senderId = null, senderName = 'ลูกค้า', content = '', imageUrl = null, clientMessageId } =
-      req.body || {};
-    if (!String(content).trim() && !imageUrl) {
-      res.status(400).json({ error: 'กรุณาระบุข้อความหรือรูปภาพ' });
+    const {
+      senderType = 'customer',
+      senderId = null,
+      senderName = 'ลูกค้า',
+      content = '',
+      imageUrl = null,
+      attachmentUrl = null,
+      attachmentName = null,
+      attachmentMime = null,
+      attachmentSize = null,
+      isInternal = false,
+      mentionedAdminIds = [],
+      clientMessageId,
+    } = req.body || {};
+    if (!String(content).trim() && !imageUrl && !attachmentUrl) {
+      res.status(400).json({ error: 'กรุณาระบุข้อความ รูปภาพ หรือไฟล์แนบ' });
       return;
     }
     if (senderType === 'admin') {
-      const admin = getAdminBySessionToken(extractBearerToken(req));
+      const bearer = extractBearerToken(req);
+      const cookie = bearer ? null : extractCookieToken(req);
+      const token = bearer || cookie;
+      if (!bearer && cookie && !isSameOriginOrCustomHeader(req)) {
+        res.status(403).json({ error: 'คำขอไม่ผ่านการตรวจสอบแหล่งที่มา' });
+        return;
+      }
+      const admin = getAdminBySessionToken(token);
       if (!admin) {
         res.status(401).json({ error: 'กรุณาเข้าสู่ระบบ' });
         return;
@@ -748,12 +967,26 @@ async function startServer() {
         customerId: room.customerId,
         senderType: 'admin',
         senderId: admin.id,
-        senderName: admin.displayName || admin.name,
+        senderName: getCustomerVisibleAdminName(admin),
         content: String(content),
         imageUrl,
+        attachmentUrl,
+        attachmentName,
+        attachmentMime,
+        attachmentSize: typeof attachmentSize === 'number' ? attachmentSize : null,
+        isInternal: Boolean(isInternal),
+        mentionedAdminIds: Array.isArray(mentionedAdminIds) ? mentionedAdminIds : [],
       });
       hub.notifyMessageCreated(saved.message, saved.room);
       res.status(201).json(saved);
+      return;
+    }
+    if (typeof senderId !== 'string' || senderId.trim() !== room.customerId) {
+      res.status(403).json({ error: 'ไม่สามารถยืนยันตัวตนผู้ส่งข้อความได้' });
+      return;
+    }
+    if (room.status === 'resolved') {
+      res.status(400).json({ error: 'เคสนี้ปิดการสนทนาแล้ว กรุณากดเริ่มการสนทนารอบใหม่' });
       return;
     }
     const saved = saveMessage({
@@ -761,10 +994,16 @@ async function startServer() {
       roomId: room.id,
       customerId: room.customerId,
       senderType: 'customer',
-      senderId: senderId || room.customerId,
+      senderId: room.customerId,
       senderName: room.customer?.fullName || String(senderName),
       content: String(content),
       imageUrl,
+      attachmentUrl,
+      attachmentName,
+      attachmentMime,
+      attachmentSize: typeof attachmentSize === 'number' ? attachmentSize : null,
+      isInternal: false,
+      mentionedAdminIds: [],
     });
     hub.notifyMessageCreated(saved.message, saved.room);
     res.status(201).json(saved);
@@ -773,7 +1012,7 @@ async function startServer() {
   app.post('/api/rooms/:id/accept', requireAuth, (req: AuthedRequest, res) => {
     const target = getRoomById(req.params.id);
     if (!target || !canAdminAccessRoom(req.admin!, target)) {
-      res.status(403).json({ error: 'ไม่มีสิทธิ์รับสายในหมวดหมู่นี้' });
+      res.status(403).json({ error: 'ไม่มีสิทธิ์รับแชตในหมวดหมู่นี้' });
       return;
     }
     const result = acceptRoom(req.params.id, req.admin!.id);
@@ -804,8 +1043,7 @@ async function startServer() {
       res.status(404).json({ error: 'ไม่พบห้องแชท' });
       return;
     }
-    hub.notifyMessageCreated(result.systemMessage, result.room);
-    hub.notifyQueueUpdated();
+    hub.notifyHandoff(result);
     res.json(result);
   });
 
@@ -840,9 +1078,164 @@ async function startServer() {
     res.json(room);
   });
 
-  // --- Analytics ---
-  app.get('/api/analytics', requireAuth, requirePermission('canViewAnalytics'), (_req, res) => {
-    res.json(getAnalyticsSummary());
+  // --- Analytics (Date Range Filtering & CSV/Excel Report Export) ---
+  function parseAnalyticsDateParam(raw: unknown, boundary: 'start' | 'end'): number | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) ? num : null;
+    }
+    const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (dateMatch) {
+      const year = Number(dateMatch[1]);
+      const month = Number(dateMatch[2]);
+      const day = Number(dateMatch[3]);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const dt =
+          boundary === 'start'
+            ? new Date(year, month - 1, day, 0, 0, 0, 0)
+            : new Date(year, month - 1, day, 23, 59, 59, 999);
+        if (Number.isFinite(dt.getTime())) return dt.getTime();
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function parseAnalyticsQuery(req: express.Request): { range: AnalyticsDateRange; fromTs: number | null; toTs: number | null } {
+    const rawRange = String(req.query.range || 'all');
+    const range: AnalyticsDateRange =
+      rawRange === 'today' || rawRange === '7d' || rawRange === '30d' || rawRange === 'custom' ? rawRange : 'all';
+    const fromTs = parseAnalyticsDateParam(req.query.from, 'start');
+    const toTs = parseAnalyticsDateParam(req.query.to, 'end');
+    return {
+      range,
+      fromTs,
+      toTs,
+    };
+  }
+
+  app.get('/api/analytics', requireAuth, requirePermission('canViewAnalytics'), (req, res) => {
+    res.json(getAnalyticsSummary(parseAnalyticsQuery(req)));
+  });
+
+  app.get('/api/analytics/export', requireAuth, requirePermission('canViewAnalytics'), async (req, res) => {
+    const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
+    const summary = getAnalyticsSummary(parseAnalyticsQuery(req));
+    const stamp = new Date().toISOString().slice(0, 10);
+
+    if (format === 'csv') {
+      const lines: string[] = [];
+      lines.push(['รายงานสถิติซัพพอร์ต', summary.rangeLabel].map(escapeCsvCell).join(','));
+      lines.push('');
+      lines.push(['ตัวชี้วัดภาพรวม', 'ค่า'].map(escapeCsvCell).join(','));
+      lines.push(['เวลารอรับแชตเฉลี่ย (วินาที)', summary.avgWaitSeconds].map(escapeCsvCell).join(','));
+      lines.push(['ห้องแชททั้งหมด', summary.totalRooms].map(escapeCsvCell).join(','));
+      lines.push(['กำลังสนทนา', summary.activeCount].map(escapeCsvCell).join(','));
+      lines.push(['รอรับแชต', summary.queuedCount].map(escapeCsvCell).join(','));
+      lines.push(['ปิดเคสแล้ว', summary.resolvedCount].map(escapeCsvCell).join(','));
+      lines.push(['คะแนนความพึงพอใจเฉลี่ย', summary.avgCsat ?? '-'].map(escapeCsvCell).join(','));
+      lines.push(['จำนวนผู้ประเมินความพึงพอใจ', summary.csatCount].map(escapeCsvCell).join(','));
+      lines.push(['อัตราตอบกลับทันเวลา (%)', `${summary.slaComplianceRate}%`].map(escapeCsvCell).join(','));
+      lines.push(['จำนวนเคสที่ตอบช้ากว่ากำหนด', summary.slaBreachCount].map(escapeCsvCell).join(','));
+      lines.push('');
+      lines.push(['รายละเอียดรายหมวดหมู่'].map(escapeCsvCell).join(','));
+      lines.push(['หมวดหมู่', 'ทั้งหมด', 'รอคิว', 'กำลังคุย', 'ปิดแล้ว', 'รอเฉลี่ย (วินาที)', 'คะแนนความพึงพอใจเฉลี่ย'].map(escapeCsvCell).join(','));
+      for (const c of summary.categoryBreakdown) {
+        lines.push([c.categoryName, c.total, c.queued, c.active, c.resolved, c.avgWaitSeconds, c.avgCsat ?? '-'].map(escapeCsvCell).join(','));
+      }
+      lines.push('');
+      lines.push(['ผลงานเจ้าหน้าที่ซัพพอร์ต'].map(escapeCsvCell).join(','));
+      lines.push(['ชื่อ', 'นามแฝง', 'ตำแหน่ง', 'กำลังดูแล', 'ปิดเคสแล้ว', 'รอเฉลี่ย (วินาที)', 'คะแนนความพึงพอใจเฉลี่ย', 'จำนวนรีวิว'].map(escapeCsvCell).join(','));
+      for (const a of summary.agentWorkload) {
+        lines.push([a.name, a.displayName, a.role, a.activeChats, a.resolvedChats, a.avgWaitSeconds, a.avgCsat ?? '-', a.csatCount].map(escapeCsvCell).join(','));
+      }
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="zzchat-analytics-${stamp}.csv"`);
+      res.send('\uFEFF' + lines.join('\r\n'));
+      return;
+    }
+
+    const { default: ExcelJS } = await import('exceljs');
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'ZZChat';
+
+    const kpiSheet = workbook.addWorksheet('ภาพรวมสถิติ');
+    kpiSheet.columns = [
+      { header: 'ตัวชี้วัด', key: 'metric', width: 32 },
+      { header: 'ค่า', key: 'value', width: 22 },
+    ];
+    kpiSheet.getRow(1).font = { bold: true };
+    kpiSheet.addRows([
+      { metric: 'ช่วงเวลาที่รายงาน', value: neutralizeSpreadsheetCell(summary.rangeLabel) },
+      { metric: 'เวลารอรับแชตเฉลี่ย (วินาที)', value: summary.avgWaitSeconds },
+      { metric: 'ห้องแชททั้งหมด', value: summary.totalRooms },
+      { metric: 'กำลังสนทนา', value: summary.activeCount },
+      { metric: 'คิวรอรับแชต', value: summary.queuedCount },
+      { metric: 'ปิดเคสสำเร็จแล้ว', value: summary.resolvedCount },
+      { metric: 'ลูกค้าทั้งหมด', value: summary.totalCustomers },
+      { metric: 'ลูกค้ากลับมาทักซ้ำ', value: summary.returningCustomers },
+      { metric: 'คะแนนความพึงพอใจเฉลี่ย', value: summary.avgCsat ?? '-' },
+      { metric: 'จำนวนการประเมินความพึงพอใจ', value: summary.csatCount },
+      { metric: 'อัตราตอบกลับทันเวลา (%)', value: `${summary.slaComplianceRate}%` },
+      { metric: 'จำนวนเคสที่ตอบช้ากว่ากำหนด', value: summary.slaBreachCount },
+    ]);
+
+    const catSheet = workbook.addWorksheet('แยกตามหมวดหมู่');
+    catSheet.columns = [
+      { header: 'หมวดหมู่', key: 'categoryName', width: 24 },
+      { header: 'ทั้งหมด', key: 'total', width: 12 },
+      { header: 'รอคิว', key: 'queued', width: 12 },
+      { header: 'กำลังคุย', key: 'active', width: 12 },
+      { header: 'ปิดแล้ว', key: 'resolved', width: 12 },
+      { header: 'รอเฉลี่ย (วินาที)', key: 'avgWaitSeconds', width: 18 },
+      { header: 'คะแนนความพึงพอใจเฉลี่ย', key: 'avgCsat', width: 22 },
+    ];
+    catSheet.getRow(1).font = { bold: true };
+    for (const c of summary.categoryBreakdown) {
+      catSheet.addRow({
+        categoryName: neutralizeSpreadsheetCell(c.categoryName),
+        total: c.total,
+        queued: c.queued,
+        active: c.active,
+        resolved: c.resolved,
+        avgWaitSeconds: c.avgWaitSeconds,
+        avgCsat: c.avgCsat ?? '-',
+      });
+    }
+
+    const agentSheet = workbook.addWorksheet('ภาระงานเจ้าหน้าที่');
+    agentSheet.columns = [
+      { header: 'ชื่อเจ้าหน้าที่', key: 'name', width: 22 },
+      { header: 'ชื่อนามแฝง', key: 'displayName', width: 20 },
+      { header: 'ตำแหน่ง', key: 'role', width: 22 },
+      { header: 'กำลังดูแล', key: 'activeChats', width: 12 },
+      { header: 'ปิดเคสแล้ว', key: 'resolvedChats', width: 12 },
+      { header: 'รอเฉลี่ย (วินาที)', key: 'avgWaitSeconds', width: 18 },
+      { header: 'คะแนนความพึงพอใจเฉลี่ย', key: 'avgCsat', width: 22 },
+      { header: 'จำนวนรีวิว', key: 'csatCount', width: 12 },
+    ];
+    agentSheet.getRow(1).font = { bold: true };
+    for (const a of summary.agentWorkload) {
+      agentSheet.addRow({
+        name: neutralizeSpreadsheetCell(a.name),
+        displayName: neutralizeSpreadsheetCell(a.displayName),
+        role: neutralizeSpreadsheetCell(a.role),
+        activeChats: a.activeChats,
+        resolvedChats: a.resolvedChats,
+        avgWaitSeconds: a.avgWaitSeconds,
+        avgCsat: a.avgCsat ?? '-',
+        csatCount: a.csatCount,
+      });
+    }
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="zzchat-analytics-${stamp}.xlsx"`);
+    res.send(Buffer.from(buffer));
   });
 
   // --- Standalone Customer Demo Page ---
@@ -912,16 +1305,16 @@ async function startServer() {
     <section class="hero">
       <h1>หน้าเว็บจำลองลูกค้าที่ฝังสคริปต์ Widget จริง</h1>
       <p>กดปุ่มด้านล่างหรือปุ่มแชทมุมขวาล่างเพื่อทดสอบข้อความต้อนรับ/โปรโมชั่น ส่งข้อความและรูปภาพเข้าหลังบ้านแอดมิน พร้อมสีแบรนด์และโลโก้ล่าสุด</p>
-      <button class="btn" onclick="window.EdgeDeskWidget && window.EdgeDeskWidget.open()">เปิดหน้าต่างแชทซัพพอร์ต</button>
+      <button class="btn" onclick="window.ZZChatWidget && window.ZZChatWidget.open()">เปิดหน้าต่างแชทซัพพอร์ต</button>
     </section>
     <div class="grid">
       <div class="card"><h3>ทดสอบประวัติลูกค้าเดิม</h3><p>ลองกรอกชื่อ <strong>สมชาย ใจดี</strong> หรือเบอร์ <strong>081-234-5678</strong> เพื่อดูประวัติการคุยเก่าแสดงต่อเนื่องทันที</p></div>
       <div class="card"><h3>ทดสอบข้อความต้อนรับและเสียง</h3><p>กรอกชื่อใหม่และเริ่มแชทเพื่อดูข้อความต้อนรับ/รูปโปรโมชั่นอัตโนมัติ พร้อมเสียงกริ่งเข้าหลังบ้านแอดมินทันที</p></div>
     </div>
   </main>
-  <script>window.__EDGEDESK_BOOTSTRAP__ = ${bootstrapJson};</script>
+  <script>window.__ZZCHAT_BOOTSTRAP__ = ${bootstrapJson};</script>
   <script src="/widget.js" data-theme="${theme}" data-title="${safeTitle}"></script>
-  ${autoOpen ? `<script>window.addEventListener('load', function(){ if (window.EdgeDeskWidget) window.EdgeDeskWidget.open(); });</script>` : ''}
+  ${autoOpen ? `<script>window.addEventListener('load', function(){ if (window.ZZChatWidget) window.ZZChatWidget.open(); });</script>` : ''}
 </body>
 </html>`);
   });
@@ -947,7 +1340,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`EdgeDesk Live Support running on http://0.0.0.0:${PORT}`);
+    console.log(`ZZChat running on http://0.0.0.0:${PORT}`);
   });
 }
 

@@ -173,7 +173,7 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
     void persistOrder(next);
   };
 
-  const brandName = desk.siteSettings.siteName || 'EdgeDesk';
+  const brandName = desk.siteSettings.siteName || 'ZZChat';
 
   return (
     <div className="space-y-4">

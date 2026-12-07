@@ -38,11 +38,15 @@ export interface LiveDeskState {
   faqs: FaqItem[];
   soundEnabled: boolean;
   setSoundEnabled: (v: boolean) => void;
+  desktopNotifEnabled: boolean;
+  desktopNotifPermission: NotificationPermission | 'unsupported';
+  toggleDesktopNotifications: () => Promise<void>;
+  slaBreachedRoomIds: string[];
   typingByRoom: Record<string, string | null>;
   messagesByCustomer: Record<string, ChatMessage[]>;
   handoffLogsByRoom: Record<string, HandoffLog[]>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
-  sendWs: (event: WsClientEvent) => void;
+  sendWs: (event: WsClientEvent) => boolean;
   loadRoomDetail: (roomId: string) => Promise<{
     room: Room;
     messages: ChatMessage[];
@@ -68,8 +72,17 @@ export function useLiveDesk(params: {
   onSiteSettingsUpdated?: (settings: SiteSettings) => void;
   onAdminUpdated: (admin: Admin) => void;
   onUnauthorized: () => void;
+  onOpenRoomFromNotification?: (roomId: string) => void;
 }): LiveDeskState {
-  const { token, currentAdmin, initialSiteSettings, onSiteSettingsUpdated, onAdminUpdated, onUnauthorized } = params;
+  const {
+    token,
+    currentAdmin,
+    initialSiteSettings,
+    onSiteSettingsUpdated,
+    onAdminUpdated,
+    onUnauthorized,
+    onOpenRoomFromNotification,
+  } = params;
 
   const [connected, setConnected] = useState(false);
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -82,21 +95,43 @@ export function useLiveDesk(params: {
   const [cannedResponses, setCannedResponses] = useState<CannedResponse[]>([]);
   const [faqs, setFaqs] = useState<FaqItem[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [desktopNotifPermission, setDesktopNotifPermission] = useState<NotificationPermission | 'unsupported'>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  });
+  const [desktopNotifEnabled, setDesktopNotifEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    try {
+      return localStorage.getItem('edgedesk_desktop_notif') === '1' && Notification.permission === 'granted';
+    } catch {
+      return false;
+    }
+  });
+  const [slaBreachedRoomIds, setSlaBreachedRoomIds] = useState<string[]>([]);
   const [typingByRoom, setTypingByRoom] = useState<Record<string, string | null>>({});
   const [messagesByCustomer, setMessagesByCustomer] = useState<Record<string, ChatMessage[]>>({});
   const [handoffLogsByRoom, setHandoffLogsByRoom] = useState<Record<string, HandoffLog[]>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const soundRef = useRef(soundEnabled);
+  const desktopNotifRef = useRef(desktopNotifEnabled);
   const mutedRoomIdsRef = useRef<string[]>(mutedRoomIds);
   const adminRef = useRef(currentAdmin);
+  const siteSettingsRef = useRef(siteSettings);
+  const roomsRef = useRef<Room[]>(rooms);
+  const slaAlertedRef = useRef<Set<string>>(new Set());
   const onAdminUpdatedRef = useRef(onAdminUpdated);
   const onUnauthorizedRef = useRef(onUnauthorized);
   const onSiteSettingsUpdatedRef = useRef(onSiteSettingsUpdated);
+  const onOpenRoomNotifRef = useRef(onOpenRoomFromNotification);
 
   useEffect(() => {
     soundRef.current = soundEnabled;
   }, [soundEnabled]);
+
+  useEffect(() => {
+    desktopNotifRef.current = desktopNotifEnabled;
+  }, [desktopNotifEnabled]);
 
   useEffect(() => {
     mutedRoomIdsRef.current = mutedRoomIds;
@@ -105,6 +140,14 @@ export function useLiveDesk(params: {
   useEffect(() => {
     adminRef.current = currentAdmin;
   }, [currentAdmin]);
+
+  useEffect(() => {
+    siteSettingsRef.current = siteSettings;
+  }, [siteSettings]);
+
+  useEffect(() => {
+    roomsRef.current = rooms;
+  }, [rooms]);
 
   useEffect(() => {
     onAdminUpdatedRef.current = onAdminUpdated;
@@ -119,10 +162,117 @@ export function useLiveDesk(params: {
   }, [onSiteSettingsUpdated]);
 
   useEffect(() => {
+    onOpenRoomNotifRef.current = onOpenRoomFromNotification;
+  }, [onOpenRoomFromNotification]);
+
+  useEffect(() => {
     if (initialSiteSettings) {
       setSiteSettings(initialSiteSettings);
     }
   }, [initialSiteSettings]);
+
+  const fireDesktopNotification = useCallback((title: string, body: string, roomId?: string) => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (!desktopNotifRef.current || Notification.permission !== 'granted') return;
+    if (!document.hidden && document.hasFocus()) return;
+    try {
+      const n = new Notification(title, {
+        body,
+        icon: siteSettingsRef.current.logoUrl || undefined,
+        tag: roomId ? `zzchat-${roomId}` : 'zzchat-alert',
+      });
+      n.onclick = () => {
+        window.focus();
+        if (roomId) onOpenRoomNotifRef.current?.(roomId);
+        n.close();
+      };
+    } catch {
+      // ignore if blocked by iframe/browser policy
+    }
+  }, []);
+
+  const toggleDesktopNotifications = useCallback(async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      toast.error('เบราว์เซอร์นี้ไม่รองรับการแจ้งเตือนนอกหน้าต่าง');
+      return;
+    }
+    if (desktopNotifEnabled) {
+      setDesktopNotifEnabled(false);
+      try {
+        localStorage.setItem('edgedesk_desktop_notif', '0');
+      } catch {
+        // ignore
+      }
+      toast('ปิดการแจ้งเตือนบนเดสก์ท็อปแล้ว');
+      return;
+    }
+    let perm: NotificationPermission = Notification.permission;
+    if (perm === 'default') {
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = 'denied';
+      }
+    }
+    setDesktopNotifPermission(perm);
+    if (perm === 'granted') {
+      setDesktopNotifEnabled(true);
+      try {
+        localStorage.setItem('edgedesk_desktop_notif', '1');
+      } catch {
+        // ignore
+      }
+      toast.success('เปิดการแจ้งเตือนบนเดสก์ท็อปเรียบร้อยแล้ว');
+      try {
+        new Notification(siteSettingsRef.current.siteName || 'ZZChat', {
+          body: 'เปิดการแจ้งเตือนเด้งนอกเบราว์เซอร์เรียบร้อยแล้ว',
+        });
+      } catch {
+        // ignore
+      }
+    } else {
+      toast.error('เบราว์เซอร์ไม่อนุญาตการแจ้งเตือน กรุณาอนุญาตในการตั้งค่าเว็บไซต์');
+    }
+  }, [desktopNotifEnabled]);
+
+  // SLA Breach Escalation Monitor (runs every 10 seconds)
+  useEffect(() => {
+    const checkSla = () => {
+      const now = Date.now();
+      const breachMs = Math.max(1, siteSettingsRef.current.slaBreachMinutes || 5) * 60_000;
+      const breached: string[] = [];
+      for (const r of roomsRef.current) {
+        if (r.status === 'queued' && now - r.createdAt >= breachMs) {
+          breached.push(r.id);
+          if (!slaAlertedRef.current.has(r.id)) {
+            slaAlertedRef.current.add(r.id);
+            const customerName = r.customer?.fullName || 'ลูกค้าในคิว';
+            if (soundRef.current && !mutedRoomIdsRef.current.includes(r.id)) {
+              playQueueChime('queue');
+            }
+            toast.warning(`ลูกค้ารอนานเกินกำหนด (${siteSettingsRef.current.slaBreachMinutes} นาที): ${customerName}`);
+            fireDesktopNotification(
+              `ลูกค้ารอนานเกินกำหนด`,
+              `${customerName} รอรับแชตเกิน ${siteSettingsRef.current.slaBreachMinutes} นาทีแล้ว`,
+              r.id
+            );
+          }
+        }
+      }
+      // Clean up resolved/accepted rooms from alerted set
+      const activeQueued = new Set(roomsRef.current.filter((r) => r.status === 'queued').map((r) => r.id));
+      for (const alertedId of Array.from(slaAlertedRef.current)) {
+        if (!activeQueued.has(alertedId)) slaAlertedRef.current.delete(alertedId);
+      }
+      setSlaBreachedRoomIds((prev) =>
+        prev.length === breached.length && prev.every((id, i) => id === breached[i]) ? prev : breached
+      );
+    };
+
+    checkSla();
+    const timer = setInterval(checkSla, 10_000);
+    return () => clearInterval(timer);
+  }, [rooms, siteSettings.slaBreachMinutes, fireDesktopNotification]);
 
   const applySettingsUpdate = useCallback((next: SiteSettings) => {
     setSiteSettings(next);
@@ -132,8 +282,9 @@ export function useLiveDesk(params: {
   const authFetch = useCallback(
     async (url: string, init: RequestInit = {}) => {
       const headers = new Headers(init.headers || {});
-      headers.set('Authorization', `Bearer ${token}`);
-      const res = await fetch(url, { ...init, headers });
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      headers.set('X-Requested-With', 'ZZChat');
+      const res = await fetch(url, { ...init, headers, credentials: 'same-origin' });
       if (res.status === 401) {
         onUnauthorizedRef.current();
       }
@@ -274,10 +425,12 @@ export function useLiveDesk(params: {
     [authFetch]
   );
 
-  const sendWs = useCallback((event: WsClientEvent) => {
+  const sendWs = useCallback((event: WsClientEvent): boolean => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(event));
+      return true;
     }
+    return false;
   }, []);
 
   useEffect(() => {
@@ -333,11 +486,11 @@ export function useLiveDesk(params: {
                 if (soundRef.current && !mutedRoomIdsRef.current.includes(event.newQueuedRoomId)) {
                   playQueueChime('queue');
                 }
-                toast.info(
-                  target?.customer
-                    ? `คิวใหม่: ${target.customer.fullName} (${target.category?.name ?? 'ทั่วไป'})`
-                    : 'มีลูกค้าเข้าคิวใหม่'
-                );
+                const label = target?.customer
+                  ? `คิวใหม่: ${target.customer.fullName} (${target.category?.name ?? 'ทั่วไป'})`
+                  : 'มีลูกค้าเข้าคิวใหม่';
+                toast.info(label);
+                fireDesktopNotification(siteSettingsRef.current.siteName || 'ZZChat', label, event.newQueuedRoomId);
               }
               break;
 
@@ -369,13 +522,41 @@ export function useLiveDesk(params: {
                 if (list.some((m) => m.id === event.message.id)) return prev;
                 return { ...prev, [event.message.customerId]: [...list, event.message] };
               });
-              if (
-                event.message.senderType === 'customer' &&
-                soundRef.current &&
-                !mutedRoomIdsRef.current.includes(event.room.id)
-              ) {
-                playQueueChime('message');
+              if (event.message.senderType === 'customer' && !mutedRoomIdsRef.current.includes(event.room.id)) {
+                if (soundRef.current) {
+                  playQueueChime('message');
+                }
+                fireDesktopNotification(
+                  `ข้อความใหม่จาก ${event.message.senderName}`,
+                  event.message.content || (event.message.imageUrl ? '[ส่งรูปภาพ]' : '[ส่งไฟล์แนบ]'),
+                  event.room.id
+                );
               }
+              break;
+
+            case 'admin:mentioned':
+              if (soundRef.current) {
+                playQueueChime('handoff');
+              }
+              toast.info(`${event.fromAdminName} แท็กคุณในโน้ตภายใน: ${event.content.slice(0, 60)}`);
+              fireDesktopNotification(
+                `${event.fromAdminName} แท็กคุณในโน้ตภายใน`,
+                event.content.slice(0, 120),
+                event.roomId
+              );
+              break;
+
+            case 'room:csat_submitted':
+              setRooms((prev) =>
+                prev.map((r) =>
+                  r.id === event.room.id
+                    ? { ...event.room, isPinned: r.isPinned, isMuted: mutedRoomIdsRef.current.includes(event.room.id) }
+                    : r
+                )
+              );
+              toast.success(
+                `ลูกค้า ${event.room.customer?.fullName ?? ''} ให้คะแนนความพึงพอใจ ${event.rating}/5 ดาว`
+              );
               break;
 
             case 'room:handoff_notice':
@@ -399,7 +580,13 @@ export function useLiveDesk(params: {
                 if (soundRef.current && !mutedRoomIdsRef.current.includes(event.roomId)) {
                   playQueueChime('handoff');
                 }
-                toast.info(`ได้รับโอนสายจาก ${event.handoff.fromAdminName ?? 'เจ้าหน้าที่'}`);
+                const handoffText = `ได้รับโอนแชตจาก ${event.handoff.fromAdminName ?? 'เจ้าหน้าที่'}`;
+                toast.info(handoffText);
+                fireDesktopNotification(
+                  handoffText,
+                  event.handoff.note || event.room.customer?.fullName || 'คลิกเพื่อเปิดห้องแชท',
+                  event.roomId
+                );
               }
               break;
 
@@ -482,6 +669,7 @@ export function useLiveDesk(params: {
     refreshFaqs,
     refreshTags,
     applySettingsUpdate,
+    fireDesktopNotification,
   ]);
 
   return {
@@ -499,6 +687,10 @@ export function useLiveDesk(params: {
     faqs,
     soundEnabled,
     setSoundEnabled,
+    desktopNotifEnabled,
+    desktopNotifPermission,
+    toggleDesktopNotifications,
+    slaBreachedRoomIds,
     typingByRoom,
     messagesByCustomer,
     handoffLogsByRoom,

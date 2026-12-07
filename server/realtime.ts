@@ -38,13 +38,32 @@ interface CustomerSocketMeta {
 
 type SocketMeta = AdminSocketMeta | CustomerSocketMeta;
 
+function parseCookieToken(cookieHeader: string | undefined): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === 'ed_session') {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
 export class RealtimeHub {
   private wss: WebSocketServer;
   private clients = new Map<WebSocket, SocketMeta>();
+  private cookieTokens = new WeakMap<WebSocket, string | null>();
 
   constructor(httpServer: HttpServer) {
     this.wss = new WebSocketServer({ server: httpServer, path: '/ws' });
-    this.wss.on('connection', (ws) => {
+    this.wss.on('connection', (ws, req) => {
+      this.cookieTokens.set(ws, parseCookieToken(req.headers.cookie));
       ws.on('message', (raw) => {
         try {
           const event = JSON.parse(String(raw)) as WsClientEvent;
@@ -177,15 +196,40 @@ export class RealtimeHub {
   }
 
   public notifyMessageCreated(message: ChatMessage, room: Room): void {
+    const isInternal = Boolean(message.isInternal);
+    const mentionedSet = new Set(isInternal && Array.isArray(message.mentionedAdminIds) ? message.mentionedAdminIds : []);
+
     for (const [ws, meta] of this.clients.entries()) {
       if (meta.role === 'admin') {
         const admin = getAdminById(meta.adminId);
         if (admin && canAdminAccessRoom(admin, room)) {
           const withPin = getRoomById(room.id, admin.id) || room;
           this.send(ws, { type: 'message:created', message, room: withPin });
+          if (mentionedSet.has(admin.id) && message.senderId !== admin.id) {
+            this.send(ws, {
+              type: 'admin:mentioned',
+              roomId: room.id,
+              fromAdminName: message.senderName,
+              content: message.content,
+              room: withPin,
+            });
+          }
         }
-      } else if (meta.role === 'customer' && meta.roomId === room.id) {
+      } else if (!isInternal && meta.role === 'customer' && meta.roomId === room.id) {
         this.send(ws, { type: 'message:created', message, room: sanitizeRoomForCustomer(room) });
+      }
+    }
+  }
+
+  public notifyCsatSubmitted(room: Room, rating: number, comment: string): void {
+    this.broadcastRoomUpdated(room);
+    for (const [ws, meta] of this.clients.entries()) {
+      if (meta.role === 'admin') {
+        const admin = getAdminById(meta.adminId);
+        if (admin && canAdminAccessRoom(admin, room)) {
+          const withPin = getRoomById(room.id, admin.id) || room;
+          this.send(ws, { type: 'room:csat_submitted', room: withPin, rating, comment });
+        }
       }
     }
   }
@@ -204,12 +248,13 @@ export class RealtimeHub {
       }
 
       case 'admin:subscribe': {
-        const admin = getAdminBySessionToken(event.token);
+        const resolvedToken = event.token || this.cookieTokens.get(ws) || '';
+        const admin = getAdminBySessionToken(resolvedToken);
         if (!admin) {
           this.send(ws, { type: 'error', message: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่' });
           return;
         }
-        this.clients.set(ws, { role: 'admin', adminId: admin.id, token: event.token });
+        this.clients.set(ws, { role: 'admin', adminId: admin.id, token: resolvedToken });
         this.send(ws, {
           type: 'init:admin',
           rooms: listRooms('all', admin),
@@ -235,7 +280,7 @@ export class RealtimeHub {
         this.send(ws, {
           type: 'init:customer',
           room: safeRoom,
-          messages: getCustomerFullMessages(room.customerId),
+          messages: getCustomerFullMessages(room.customerId, false),
           queuePosition: safeRoom.queuePosition,
           siteSettings: getSiteSettings(),
           faqs: listFaqs(true),
@@ -246,7 +291,8 @@ export class RealtimeHub {
       case 'message:send': {
         const content = (event.content || '').trim();
         const imageUrl = event.imageUrl ?? null;
-        if (!content && !imageUrl) return;
+        const attachmentUrl = event.attachmentUrl ?? null;
+        if (!content && !imageUrl && !attachmentUrl) return;
         const room = getRoomById(event.roomId);
         if (!room) return;
 
@@ -265,6 +311,12 @@ export class RealtimeHub {
             senderName: getCustomerVisibleAdminName(admin),
             content,
             imageUrl,
+            attachmentUrl,
+            attachmentName: event.attachmentName ?? null,
+            attachmentMime: event.attachmentMime ?? null,
+            attachmentSize: event.attachmentSize ?? null,
+            isInternal: Boolean(event.isInternal),
+            mentionedAdminIds: Array.isArray(event.mentionedAdminIds) ? event.mentionedAdminIds : [],
           });
           this.notifyMessageCreated(saved.message, saved.room);
           return;
@@ -272,6 +324,10 @@ export class RealtimeHub {
 
         const meta = this.clients.get(ws);
         if (!meta || meta.role !== 'customer' || meta.roomId !== room.id) return;
+        if (room.status === 'resolved') {
+          this.send(ws, { type: 'error', message: 'เคสนี้ปิดการสนทนาแล้ว กรุณากดเริ่มการสนทนารอบใหม่' });
+          return;
+        }
         const saved = saveMessage({
           id: event.clientMessageId,
           roomId: room.id,
@@ -281,6 +337,12 @@ export class RealtimeHub {
           senderName: room.customer?.fullName || event.senderName || 'ลูกค้า',
           content,
           imageUrl,
+          attachmentUrl,
+          attachmentName: event.attachmentName ?? null,
+          attachmentMime: event.attachmentMime ?? null,
+          attachmentSize: event.attachmentSize ?? null,
+          isInternal: false,
+          mentionedAdminIds: [],
         });
         this.notifyMessageCreated(saved.message, saved.room);
         return;
@@ -288,8 +350,10 @@ export class RealtimeHub {
 
       case 'typing:update': {
         if (event.senderType === 'customer') {
+          const senderMeta = this.clients.get(ws);
+          if (!senderMeta || senderMeta.role !== 'customer' || senderMeta.roomId !== event.roomId) return;
           const room = getRoomById(event.roomId);
-          if (!room) return;
+          if (!room || room.status === 'resolved') return;
           for (const [clientWs, meta] of this.clients.entries()) {
             if (meta.role === 'admin') {
               const recipient = getAdminById(meta.adminId);
@@ -298,8 +362,8 @@ export class RealtimeHub {
                   type: 'typing:state',
                   roomId: event.roomId,
                   senderType: 'customer',
-                  senderName: event.senderName,
-                  isTyping: event.isTyping,
+                  senderName: room.customer?.fullName || 'ลูกค้า',
+                  isTyping: Boolean(event.isTyping),
                 });
               }
             }
@@ -313,7 +377,7 @@ export class RealtimeHub {
             roomId: event.roomId,
             senderType: 'admin',
             senderName: getCustomerVisibleAdminName(admin),
-            isTyping: event.isTyping,
+            isTyping: Boolean(event.isTyping),
           });
         }
         return;
@@ -324,7 +388,7 @@ export class RealtimeHub {
         if (!admin) return;
         const targetRoom = getRoomById(event.roomId);
         if (!targetRoom || !canAdminAccessRoom(admin, targetRoom)) {
-          this.send(ws, { type: 'error', message: 'ไม่มีสิทธิ์รับสายในหมวดหมู่นี้' });
+          this.send(ws, { type: 'error', message: 'ไม่มีสิทธิ์รับแชตในหมวดหมู่นี้' });
           return;
         }
         const result = acceptRoom(event.roomId, admin.id);
@@ -338,7 +402,7 @@ export class RealtimeHub {
       case 'room:handoff': {
         const admin = this.getAuthedAdmin(ws);
         if (!admin || !hasPermission(admin, 'canTransferChat')) {
-          this.send(ws, { type: 'error', message: 'บัญชีของคุณไม่มีสิทธิ์โอนสายแชท' });
+          this.send(ws, { type: 'error', message: 'บัญชีของคุณไม่มีสิทธิ์โอนแชต' });
           return;
         }
         const targetRoom = getRoomById(event.roomId);
@@ -354,29 +418,7 @@ export class RealtimeHub {
           note: event.note || '',
         });
         if (!result) return;
-        for (const [clientWs, meta] of this.clients.entries()) {
-          if (meta.role === 'admin') {
-            const recipient = getAdminById(meta.adminId);
-            if (recipient && canAdminAccessRoom(recipient, result.room)) {
-              const withPin = getRoomById(result.room.id, recipient.id) || result.room;
-              this.send(clientWs, {
-                type: 'room:handoff_notice',
-                roomId: result.room.id,
-                handoff: result.handoff,
-                room: withPin,
-                systemMessage: result.systemMessage,
-              });
-            }
-          }
-        }
-        this.broadcastCustomerRoom(result.room.id, {
-          type: 'room:handoff_notice',
-          roomId: result.room.id,
-          handoff: result.handoff,
-          room: sanitizeRoomForCustomer(result.room),
-          systemMessage: result.systemMessage,
-        });
-        this.notifyQueueUpdated();
+        this.notifyHandoff(result);
         return;
       }
 
@@ -408,5 +450,39 @@ export class RealtimeHub {
         return;
       }
     }
+  }
+
+  public notifyHandoff(result: NonNullable<ReturnType<typeof handoffRoom>>) {
+    for (const [clientWs, meta] of this.clients.entries()) {
+      if (meta.role === 'admin') {
+        const recipient = getAdminById(meta.adminId);
+        if (recipient && canAdminAccessRoom(recipient, result.room)) {
+          const withPin = getRoomById(result.room.id, recipient.id) || result.room;
+          this.send(clientWs, {
+            type: 'room:handoff_notice',
+            roomId: result.room.id,
+            handoff: result.handoff,
+            room: withPin,
+            systemMessage: result.systemMessage,
+          });
+        }
+      }
+    }
+    const fromAdmin = result.handoff.fromAdminId ? getAdminById(result.handoff.fromAdminId) : null;
+    const toAdmin = result.handoff.toAdminId ? getAdminById(result.handoff.toAdminId) : null;
+    const customerSafeHandoff = {
+      ...result.handoff,
+      fromAdminName: fromAdmin ? getCustomerVisibleAdminName(fromAdmin) : result.handoff.fromAdminName,
+      toAdminName: toAdmin ? getCustomerVisibleAdminName(toAdmin) : result.handoff.toAdminName,
+      note: '',
+    };
+    this.broadcastCustomerRoom(result.room.id, {
+      type: 'room:handoff_notice',
+      roomId: result.room.id,
+      handoff: customerSafeHandoff,
+      room: sanitizeRoomForCustomer(result.room),
+      systemMessage: result.systemMessage,
+    });
+    this.notifyQueueUpdated();
   }
 }

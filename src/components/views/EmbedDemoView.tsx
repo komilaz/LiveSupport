@@ -1,17 +1,21 @@
 import {
   Check,
   ChevronRight,
+  Clock,
   Code2,
   Columns2,
   Copy,
+  Download,
   ExternalLink,
+  FileText,
   HelpCircle,
-  ImagePlus,
   Maximize2,
   MessageSquare,
   Moon,
+  Paperclip,
   RotateCcw,
   Send,
+  Star,
   Sun,
   X,
 } from 'lucide-react';
@@ -22,6 +26,7 @@ import { getContrastForeground, normalizeHexColor } from '../../lib/branding.ts'
 import { cn, formatDate, formatTime } from '../../lib/utils.ts';
 import {
   DEFAULT_SITE_SETTINGS,
+  isWithinBusinessHours,
   type ChatMessage,
   type Customer,
   type FaqItem,
@@ -31,6 +36,13 @@ import {
 import { Button } from '../ui/button.tsx';
 import { Input, Select, Textarea } from '../ui/input.tsx';
 import { InboxView } from './InboxView.tsx';
+
+function formatFileSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 interface EmbedDemoViewProps {
   desk: LiveDeskState;
@@ -97,6 +109,10 @@ function LiveCustomerChatTester({
   const [uploading, setUploading] = useState(false);
   const [typingText, setTypingText] = useState('');
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [csatHover, setCsatHover] = useState<number>(0);
+  const [csatSelected, setCsatSelected] = useState<number>(0);
+  const [csatComment, setCsatComment] = useState('');
+  const [csatSubmitting, setCsatSubmitting] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -104,6 +120,10 @@ function LiveCustomerChatTester({
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeFaqs = useMemo(() => desk.faqs.filter((f) => f.isActive), [desk.faqs]);
+  const isOutsideHours = useMemo(
+    () => !isWithinBusinessHours(desk.siteSettings.businessHours),
+    [desk.siteSettings.businessHours]
+  );
 
   useEffect(() => {
     if (room?.id) {
@@ -154,8 +174,10 @@ function LiveCustomerChatTester({
             setMessages(Array.isArray(event.messages) ? event.messages : []);
           } else if (event.type === 'room:updated') {
             if (event.room.id === room.id) setRoom(event.room);
+          } else if (event.type === 'room:csat_submitted') {
+            if (event.room.id === room.id) setRoom(event.room);
           } else if (event.type === 'message:created') {
-            if (event.message.customerId === customer.id) {
+            if (event.message.customerId === customer.id && !event.message.isInternal) {
               setMessages((prev) =>
                 prev.some((m) => m.id === event.message.id) ? prev : [...prev, event.message]
               );
@@ -258,10 +280,19 @@ function LiveCustomerChatTester({
     startSession(firstName, lastName, phone, categoryId, false);
   };
 
-  const handleSendMessage = async (contentOverride?: string, imageUrl?: string | null) => {
+  const handleSendMessage = async (
+    contentOverride?: string,
+    imageUrl?: string | null,
+    attachment?: {
+      attachmentUrl: string;
+      attachmentName: string;
+      attachmentMime: string;
+      attachmentSize: number;
+    } | null
+  ) => {
     if (!room || !customer) return;
     const text = (contentOverride ?? draft).trim();
-    if (!text && !imageUrl) return;
+    if (!text && !imageUrl && !attachment) return;
     const clientMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     if (contentOverride === undefined) {
@@ -279,6 +310,10 @@ function LiveCustomerChatTester({
           senderName: customer.fullName,
           content: text,
           imageUrl: imageUrl ?? null,
+          attachmentUrl: attachment?.attachmentUrl ?? null,
+          attachmentName: attachment?.attachmentName ?? null,
+          attachmentMime: attachment?.attachmentMime ?? null,
+          attachmentSize: attachment?.attachmentSize ?? null,
           clientMessageId,
         })
       );
@@ -301,6 +336,10 @@ function LiveCustomerChatTester({
           senderName: customer.fullName,
           content: text,
           imageUrl: imageUrl ?? null,
+          attachmentUrl: attachment?.attachmentUrl ?? null,
+          attachmentName: attachment?.attachmentName ?? null,
+          attachmentMime: attachment?.attachmentMime ?? null,
+          attachmentSize: attachment?.attachmentSize ?? null,
           clientMessageId,
         }),
       });
@@ -315,19 +354,64 @@ function LiveCustomerChatTester({
     }
   };
 
-  const handleUploadImage = async (file: File) => {
+  const handleUploadFile = async (file: File) => {
     setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', file);
       const res = await fetch('/api/uploads', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'อัปโหลดรูปไม่สำเร็จ');
-      await handleSendMessage('', data.url);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'อัปโหลดไฟล์ไม่สำเร็จ');
+      if (data.isImage) {
+        await handleSendMessage('', data.url, null);
+      } else {
+        await handleSendMessage('', null, {
+          attachmentUrl: data.url,
+          attachmentName: data.originalName || file.name,
+          attachmentMime: data.mimeType || file.type || 'application/octet-stream',
+          attachmentSize: data.size || file.size,
+        });
+      }
     } catch (err: any) {
-      toast.error(err.message || 'อัปโหลดรูปไม่สำเร็จ');
+      toast.error(err.message || 'อัปโหลดไฟล์ไม่สำเร็จ');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleSubmitCsat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!room || !customer || csatSelected < 1 || csatSubmitting) return;
+    setCsatSubmitting(true);
+    try {
+      const res = await fetch(`/api/widget/rooms/${encodeURIComponent(room.id)}/csat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerId: customer.id,
+          rating: csatSelected,
+          comment: csatComment.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'ส่งคะแนนประเมินไม่สำเร็จ');
+        return;
+      }
+      if (data.room) {
+        setRoom(data.room);
+      } else {
+        setRoom((prev) =>
+          prev
+            ? { ...prev, csatRating: csatSelected, csatComment: csatComment.trim() }
+            : prev
+        );
+      }
+      toast.success('ขอบคุณสำหรับการประเมินความพึงพอใจครับ');
+    } catch {
+      toast.error('ส่งคะแนนประเมินไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
+    } finally {
+      setCsatSubmitting(false);
     }
   };
 
@@ -335,7 +419,7 @@ function LiveCustomerChatTester({
     if (!room) return;
     const now = Date.now();
     const uid = Math.random().toString(36).slice(2, 7);
-    const brandName = desk.siteSettings.siteName || 'EdgeDesk';
+    const brandName = desk.siteSettings.siteName || 'ZZChat';
     const nextEntries: LocalFaqTimelineItem[] = [
       {
         id: `local_faq_q_${now}_${uid}`,
@@ -378,6 +462,9 @@ function LiveCustomerChatTester({
     setTypingText('');
     setErrorText('');
     setDraft('');
+    setCsatSelected(0);
+    setCsatHover(0);
+    setCsatComment('');
   };
 
   type MergedEntry =
@@ -420,7 +507,7 @@ function LiveCustomerChatTester({
   const statusSub = !room
     ? 'ทีมซัพพอร์ตพร้อมดูแลแบบ Real-time'
     : room.status === 'queued'
-      ? `กำลังรอเจ้าหน้าที่รับสาย · คิวที่ #${room.queuePosition ?? 1}`
+      ? `กำลังรอเจ้าหน้าที่รับแชต · คิวที่ #${room.queuePosition ?? 1}`
       : room.status === 'active'
         ? room.assignedAdmin
           ? `ดูแลโดย ${room.assignedAdmin.displayName || ('name' in room.assignedAdmin ? room.assignedAdmin.name : 'เจ้าหน้าที่')}`
@@ -494,6 +581,20 @@ function LiveCustomerChatTester({
           )}
         >
           <form onSubmit={handleSubmitForm} className="max-w-md mx-auto space-y-3.5">
+            {isOutsideHours && (
+              <div
+                className={cn(
+                  'rounded-lg border px-3 py-2.5 text-xs flex items-start gap-2',
+                  isDark
+                    ? 'bg-amber-950/40 border-amber-800/60 text-amber-200'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                )}
+              >
+                <Clock className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>ขณะนี้อยู่นอกเวลาทำการ คุณสามารถฝากข้อความและเบอร์ติดต่อกลับไว้ได้ทันที</span>
+              </div>
+            )}
+
             <p className={cn('text-xs leading-relaxed', isDark ? 'text-slate-400' : 'text-slate-600')}>
               กรอกข้อมูลด้านล่างเพื่อเริ่มแชทกับเจ้าหน้าที่ หากเคยติดต่อมาก่อนระบบจะโหลดประวัติแชทเดิมให้อัตโนมัติ
             </p>
@@ -641,6 +742,20 @@ function LiveCustomerChatTester({
             )}
           </div>
 
+          {isOutsideHours && (
+            <div
+              className={cn(
+                'px-4 py-2 border-b text-[11.5px] flex items-center gap-1.5 shrink-0',
+                isDark
+                  ? 'bg-amber-950/35 border-amber-800/50 text-amber-200'
+                  : 'bg-amber-50 border-amber-200/80 text-amber-900'
+              )}
+            >
+              <Clock className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="truncate">อยู่นอกเวลาทำการ · ฝากข้อความไว้ได้ทันที ทีมงานจะรีบติดต่อกลับ</span>
+            </div>
+          )}
+
           {/* Messages */}
           <div
             className={cn(
@@ -776,6 +891,53 @@ function LiveCustomerChatTester({
                                   )}
                                 />
                               )}
+                              {entry.msg.attachmentUrl && (
+                                entry.msg.attachmentMime?.startsWith('audio/') ? (
+                                  <div
+                                    className={cn(
+                                      'rounded-xl border px-2 py-1.5',
+                                      isDark ? 'bg-[#1a2234] border-[#1f2937]' : 'bg-white border-slate-200'
+                                    )}
+                                  >
+                                    <audio controls src={entry.msg.attachmentUrl} className="w-52 max-w-full h-8" />
+                                  </div>
+                                ) : entry.msg.attachmentMime?.startsWith('video/') ? (
+                                  <video
+                                    controls
+                                    src={entry.msg.attachmentUrl}
+                                    className={cn(
+                                      'max-w-[230px] max-h-[190px] rounded-xl border bg-black',
+                                      isDark ? 'border-[#1f2937]' : 'border-slate-200'
+                                    )}
+                                  />
+                                ) : (
+                                  <a
+                                    href={entry.msg.attachmentUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    download={entry.msg.attachmentName || undefined}
+                                    className={cn(
+                                      'inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs transition-colors max-w-full',
+                                      isDark
+                                        ? 'bg-[#1a2234] border-[#1f2937] text-slate-100 hover:bg-slate-800'
+                                        : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                                    )}
+                                  >
+                                    <FileText className="h-4 w-4 shrink-0" style={{ color: primaryHex }} />
+                                    <div className="min-w-0">
+                                      <div className="font-medium truncate max-w-[160px]">
+                                        {entry.msg.attachmentName || 'ไฟล์แนบ'}
+                                      </div>
+                                      {entry.msg.attachmentSize ? (
+                                        <div className="text-[10.5px] opacity-70 font-mono tabular-nums">
+                                          {formatFileSize(entry.msg.attachmentSize)}
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                    <Download className="h-3.5 w-3.5 opacity-60 shrink-0" />
+                                  </a>
+                                )
+                              )}
                             </div>
                           )
                         ) : (
@@ -886,17 +1048,94 @@ function LiveCustomerChatTester({
             </div>
           )}
 
-          {/* Composer or Resolved Reopen */}
+          {/* Composer or Resolved CSAT + Reopen */}
           {room.status === 'resolved' ? (
             <div
               className={cn(
-                'p-3.5 border-t space-y-2 shrink-0',
+                'p-3.5 border-t space-y-2.5 shrink-0',
                 isDark ? 'bg-[#111622] border-[#1f2937]' : 'bg-white border-slate-200'
               )}
             >
-              <div className="text-xs text-center text-slate-400">
-                เคสนี้ปิดการสนทนาแล้ว คุณสามารถเปิดเคสใหม่พร้อมเก็บประวัติเดิมไว้ได้
-              </div>
+              {/* Post-Resolution CSAT Card */}
+              {room.csatRating != null ? (
+                <div
+                  className={cn(
+                    'rounded-xl border p-3 text-center space-y-1',
+                    isDark ? 'bg-[#161d2d] border-[#1f2937]' : 'bg-slate-50 border-slate-200'
+                  )}
+                >
+                  <div className="text-xs font-semibold">ขอบคุณสำหรับคะแนนประเมินครับ</div>
+                  <div className="flex items-center justify-center gap-1">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <Star
+                        key={star}
+                        className={cn(
+                          'h-4 w-4',
+                          star <= (room.csatRating || 0) ? 'fill-amber-400 text-amber-500' : 'text-slate-400/40'
+                        )}
+                      />
+                    ))}
+                    <span className="ml-1 font-mono tabular-nums text-xs font-semibold">{room.csatRating}.0 / 5</span>
+                  </div>
+                  {room.csatComment && <div className="text-[11px] opacity-75">“{room.csatComment}”</div>}
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSubmitCsat}
+                  className={cn(
+                    'rounded-xl border p-3 space-y-2',
+                    isDark ? 'bg-[#161d2d] border-[#1f2937]' : 'bg-slate-50 border-slate-200'
+                  )}
+                >
+                  <div className="text-xs font-semibold text-center">ประเมินความพึงพอใจในการบริการ</div>
+                  <div className="flex items-center justify-center gap-1.5">
+                    {[1, 2, 3, 4, 5].map((star) => {
+                      const active = star <= (csatHover || csatSelected);
+                      return (
+                        <button
+                          key={star}
+                          type="button"
+                          onMouseEnter={() => setCsatHover(star)}
+                          onMouseLeave={() => setCsatHover(0)}
+                          onClick={() => setCsatSelected(star)}
+                          className="h-9 w-9 inline-flex items-center justify-center rounded-lg cursor-pointer transition-transform hover:scale-110"
+                          aria-label={`ให้คะแนน ${star} ดาว`}
+                        >
+                          <Star
+                            className={cn(
+                              'h-5 w-5 transition-colors',
+                              active ? 'fill-amber-400 text-amber-500' : 'text-slate-400/50'
+                            )}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {csatSelected > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        value={csatComment}
+                        onChange={(e) => setCsatComment(e.target.value)}
+                        maxLength={500}
+                        placeholder="ข้อเสนอแนะเพิ่มเติม (ไม่บังคับ)"
+                        className={cn(
+                          'h-9 text-xs',
+                          isDark ? 'bg-[#0b0f17] border-[#1f2937] text-white' : 'bg-white border-slate-200 text-slate-900'
+                        )}
+                      />
+                      <button
+                        type="submit"
+                        disabled={csatSubmitting}
+                        className="h-9 px-3 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                        style={{ backgroundColor: primaryHex, color: primaryFg }}
+                      >
+                        {csatSubmitting ? '...' : 'ส่งคะแนน'}
+                      </button>
+                    </div>
+                  )}
+                </form>
+              )}
+
               <div className="flex items-center gap-2">
                 {activeFaqs.length > 0 && (
                   <button
@@ -954,12 +1193,12 @@ function LiveCustomerChatTester({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*,video/mp4,video/webm"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (file) {
-                    handleUploadImage(file);
+                    handleUploadFile(file);
                     e.target.value = '';
                   }
                 }}
@@ -968,7 +1207,7 @@ function LiveCustomerChatTester({
                 type="button"
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
-                title="แนบรูปภาพ"
+                title="แนบรูปภาพ หรือไฟล์เอกสาร (PDF, Word, Excel)"
                 className={cn(
                   'h-10 w-10 rounded-lg border inline-flex items-center justify-center shrink-0 cursor-pointer',
                   isDark
@@ -976,7 +1215,7 @@ function LiveCustomerChatTester({
                     : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
                 )}
               >
-                <ImagePlus className="h-4 w-4" />
+                <Paperclip className="h-4 w-4" />
               </button>
               <Textarea
                 value={draft}
@@ -1016,7 +1255,7 @@ function LiveCustomerChatTester({
                   }
                 }}
                 rows={1}
-                placeholder={uploading ? 'กำลังอัปโหลดรูป...' : 'พิมพ์ข้อความ...'}
+                placeholder={uploading ? 'กำลังอัปโหลดไฟล์...' : 'พิมพ์ข้อความ...'}
                 className={cn(
                   'min-h-[40px] max-h-24 resize-none py-2 text-sm',
                   isDark ? 'bg-[#0b0f17] border-[#1f2937] text-white placeholder:text-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900'
@@ -1059,7 +1298,7 @@ function LiveCustomerChatTester({
 }
 
 export function EmbedDemoView({ desk, appTheme, selectedRoomId, onSelectRoom }: EmbedDemoViewProps) {
-  const defaultTitle = `${desk.siteSettings.siteName || 'EdgeDesk'} Support`;
+  const defaultTitle = `${desk.siteSettings.siteName || 'ZZChat'} Support`;
   const [widgetTheme, setWidgetTheme] = useState<'light' | 'dark'>(appTheme);
   const [widgetTitle, setWidgetTitle] = useState(defaultTitle);
   const [titleEdited, setTitleEdited] = useState(false);
@@ -1069,7 +1308,7 @@ export function EmbedDemoView({ desk, appTheme, selectedRoomId, onSelectRoom }: 
 
   useEffect(() => {
     if (!titleEdited) {
-      setWidgetTitle(`${desk.siteSettings.siteName || 'EdgeDesk'} Support`);
+      setWidgetTitle(`${desk.siteSettings.siteName || 'ZZChat'} Support`);
     }
   }, [desk.siteSettings.siteName, titleEdited]);
 

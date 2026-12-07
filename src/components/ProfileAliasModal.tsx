@@ -191,10 +191,10 @@ export function ProfileAliasModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">สถานะการรับสาย</label>
+              <label className="text-xs font-medium text-foreground">สถานะการรับแชต</label>
               <Select value={status} onChange={(e) => setStatus(e.target.value as AdminStatus)} className="h-11 sm:h-10">
-                <option value="online">พร้อมรับสาย (Online)</option>
-                <option value="busy">ติดสาย (Busy)</option>
+                <option value="online">พร้อมรับแชต (Online)</option>
+                <option value="busy">ติดแชต (Busy)</option>
                 <option value="offline">ออฟไลน์ (Offline)</option>
               </Select>
             </div>

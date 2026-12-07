@@ -55,6 +55,55 @@ export interface Tag {
   createdAt: number;
 }
 
+export interface BusinessDaySchedule {
+  day: number; // 0 = Sun .. 6 = Sat
+  enabled: boolean;
+  start: string; // HH:MM
+  end: string; // HH:MM
+}
+
+export interface BusinessHoursConfig {
+  enabled: boolean;
+  timezoneOffsetMinutes: number; // e.g. 420 for UTC+7 (Bangkok)
+  offlineMessage: string;
+  schedule: BusinessDaySchedule[];
+}
+
+export const DEFAULT_BUSINESS_HOURS: BusinessHoursConfig = {
+  enabled: false,
+  timezoneOffsetMinutes: 420,
+  offlineMessage:
+    'ขณะนี้อยู่นอกเวลาทำการของทีมซัพพอร์ตครับ คุณสามารถฝากข้อความหรือเบอร์ติดต่อกลับไว้ในแชทนี้ได้เลย เจ้าหน้าที่จะรีบติดต่อกลับทันทีเมื่อเปิดทำการครับ',
+  schedule: [
+    { day: 0, enabled: false, start: '09:00', end: '18:00' },
+    { day: 1, enabled: true, start: '09:00', end: '18:00' },
+    { day: 2, enabled: true, start: '09:00', end: '18:00' },
+    { day: 3, enabled: true, start: '09:00', end: '18:00' },
+    { day: 4, enabled: true, start: '09:00', end: '18:00' },
+    { day: 5, enabled: true, start: '09:00', end: '18:00' },
+    { day: 6, enabled: true, start: '10:00', end: '16:00' },
+  ],
+};
+
+export function isWithinBusinessHours(config: BusinessHoursConfig | undefined | null, nowMs = Date.now()): boolean {
+  if (!config || !config.enabled) return true;
+  const offsetMs = (Number.isFinite(config.timezoneOffsetMinutes) ? config.timezoneOffsetMinutes : 420) * 60_000;
+  const shifted = new Date(nowMs + offsetMs);
+  const day = shifted.getUTCDay();
+  const minutesNow = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+  const dayRule = config.schedule?.find((d) => d.day === day);
+  if (!dayRule || !dayRule.enabled) return false;
+  const parseMin = (hhmm: string, fallback: number) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || '');
+    if (!m) return fallback;
+    return Number(m[1]) * 60 + Number(m[2]);
+  };
+  const startMin = parseMin(dayRule.start, 540);
+  const endMin = parseMin(dayRule.end, 1080);
+  if (endMin <= startMin) return minutesNow >= startMin || minutesNow < endMin;
+  return minutesNow >= startMin && minutesNow < endMin;
+}
+
 export interface SiteSettings {
   siteName: string;
   logoUrl: string | null;
@@ -64,11 +113,15 @@ export interface SiteSettings {
   welcomeMessage: string;
   welcomeImageUrl: string | null;
   welcomeImages: string[];
+  businessHours: BusinessHoursConfig;
+  slaWarningMinutes: number;
+  slaBreachMinutes: number;
+  autoAssignEnabled: boolean;
   updatedAt: number;
 }
 
 export const DEFAULT_SITE_SETTINGS: SiteSettings = {
-  siteName: 'EdgeDesk',
+  siteName: 'ZZChat',
   logoUrl: null,
   primaryColor: '#4F46E5',
   secondaryColor: '#4F46E5',
@@ -77,6 +130,10 @@ export const DEFAULT_SITE_SETTINGS: SiteSettings = {
     'สวัสดีครับ ยินดีต้อนรับสู่ทีมซัพพอร์ต สามารถพิมพ์คำถามหรือส่งรูปภาพเข้ามาได้เลยครับ เจ้าหน้าที่จะรีบดูแลให้ทันที',
   welcomeImageUrl: null,
   welcomeImages: [],
+  businessHours: DEFAULT_BUSINESS_HOURS,
+  slaWarningMinutes: 2,
+  slaBreachMinutes: 5,
+  autoAssignEnabled: false,
   updatedAt: 0,
 };
 
@@ -124,6 +181,39 @@ export interface CustomerDirectoryItem extends Customer {
   lastMessagePreview: string;
 }
 
+export type CustomerExportField =
+  | 'fullName'
+  | 'phone'
+  | 'tags'
+  | 'lastCategoryName'
+  | 'lastRoomStatus'
+  | 'totalRooms'
+  | 'totalMessages'
+  | 'createdAt'
+  | 'lastSeenAt'
+  | 'id';
+
+export interface CustomerExportColumnDef {
+  key: CustomerExportField;
+  label: string;
+  description: string;
+  excelWidth: number;
+  defaultSelected: boolean;
+}
+
+export const CUSTOMER_EXPORT_COLUMNS: CustomerExportColumnDef[] = [
+  { key: 'fullName', label: 'ชื่อ-นามสกุล', description: 'รวมชื่อและนามสกุลใน 1 คอลัมน์', excelWidth: 26, defaultSelected: true },
+  { key: 'phone', label: 'เบอร์โทรศัพท์', description: 'คงเลข 0 ด้านหน้าครบถ้วน', excelWidth: 18, defaultSelected: true },
+  { key: 'tags', label: 'แท็กสถานะ', description: 'แท็กทั้งหมดของลูกค้า', excelWidth: 22, defaultSelected: true },
+  { key: 'lastCategoryName', label: 'หมวดหมู่ล่าสุด', description: 'หัวข้อแชตล่าสุดที่ติดต่อ', excelWidth: 20, defaultSelected: true },
+  { key: 'lastRoomStatus', label: 'สถานะแชตล่าสุด', description: 'รอรับแชต / กำลังดูแล / ปิดเคสแล้ว', excelWidth: 16, defaultSelected: true },
+  { key: 'totalRooms', label: 'จำนวนรอบแชท', description: 'จำนวนครั้งที่เคยเปิดแชต', excelWidth: 14, defaultSelected: true },
+  { key: 'totalMessages', label: 'จำนวนข้อความ', description: 'จำนวนข้อความสะสมทั้งหมด', excelWidth: 14, defaultSelected: true },
+  { key: 'createdAt', label: 'ติดต่อครั้งแรก', description: 'วันเวลาที่ทักเข้ามาครั้งแรก', excelWidth: 20, defaultSelected: true },
+  { key: 'lastSeenAt', label: 'ติดต่อล่าสุด', description: 'วันเวลาที่ติดต่อครั้งล่าสุด', excelWidth: 20, defaultSelected: true },
+  { key: 'id', label: 'รหัสลูกค้า', description: 'รหัสอ้างอิงภายในระบบ', excelWidth: 18, defaultSelected: false },
+];
+
 export interface Room {
   id: string;
   customerId: string;
@@ -137,6 +227,9 @@ export interface Room {
   lastMessageAt: number;
   lastMessagePreview: string;
   unreadByAdmin: number;
+  csatRating?: number | null;
+  csatComment?: string | null;
+  csatAt?: number | null;
   isPinned?: boolean;
   isMuted?: boolean;
   // Joined view fields
@@ -154,6 +247,12 @@ export interface ChatMessage {
   senderName: string;
   content: string;
   imageUrl: string | null;
+  attachmentUrl?: string | null;
+  attachmentName?: string | null;
+  attachmentMime?: string | null;
+  attachmentSize?: number | null;
+  isInternal?: boolean;
+  mentionedAdminIds?: string[];
   createdAt: number;
   roomCategoryName?: string;
   roomCreatedAt?: number;
@@ -165,6 +264,7 @@ export interface CannedResponse {
   title: string;
   content: string;
   categoryId: string | null;
+  imageUrl: string | null;
   createdAt: number;
 }
 
@@ -194,7 +294,13 @@ export interface HandoffLog {
   createdAt: number;
 }
 
+export type AnalyticsDateRange = 'today' | '7d' | '30d' | 'all' | 'custom';
+
 export interface AnalyticsSummary {
+  range: AnalyticsDateRange;
+  rangeLabel: string;
+  fromTs: number | null;
+  toTs: number | null;
   avgWaitSeconds: number;
   activeCount: number;
   queuedCount: number;
@@ -202,6 +308,10 @@ export interface AnalyticsSummary {
   totalRooms: number;
   totalCustomers: number;
   returningCustomers: number;
+  avgCsat: number | null;
+  csatCount: number;
+  slaBreachCount: number;
+  slaComplianceRate: number;
   categoryBreakdown: Array<{
     categoryId: string;
     categoryName: string;
@@ -211,6 +321,7 @@ export interface AnalyticsSummary {
     active: number;
     resolved: number;
     avgWaitSeconds: number;
+    avgCsat: number | null;
   }>;
   hourlyVolume: Array<{
     hour: string;
@@ -225,6 +336,8 @@ export interface AnalyticsSummary {
     activeChats: number;
     resolvedChats: number;
     avgWaitSeconds: number;
+    avgCsat: number | null;
+    csatCount: number;
   }>;
 }
 
@@ -264,6 +377,12 @@ export type WsClientEvent =
       senderName: string;
       content: string;
       imageUrl?: string | null;
+      attachmentUrl?: string | null;
+      attachmentName?: string | null;
+      attachmentMime?: string | null;
+      attachmentSize?: number | null;
+      isInternal?: boolean;
+      mentionedAdminIds?: string[];
       clientMessageId?: string;
     }
   | { type: 'typing:update'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
@@ -296,6 +415,8 @@ export type WsServerEvent =
   | { type: 'room:updated'; room: Room }
   | { type: 'queue:updated'; rooms: Room[]; newQueuedRoomId?: string }
   | { type: 'message:created'; message: ChatMessage; room: Room }
+  | { type: 'admin:mentioned'; roomId: string; fromAdminName: string; content: string; room: Room }
+  | { type: 'room:csat_submitted'; room: Room; rating: number; comment: string }
   | { type: 'typing:state'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
   | { type: 'room:handoff_notice'; roomId: string; handoff: HandoffLog; room: Room; systemMessage: ChatMessage }
   | { type: 'admins:updated'; admins: Admin[] }
