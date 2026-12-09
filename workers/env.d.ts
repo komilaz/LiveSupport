@@ -19,6 +19,17 @@ export type LineQueueJob =
       recipients: string[];
       messages: Array<Record<string, unknown>>;
       requestOrigin: string;
+    }
+  | {
+      kind: 'line_mark_read';
+      lineChannelId: string;
+      markAsReadToken: string;
+    }
+  | {
+      kind: 'line_loading_animation';
+      lineChannelId: string;
+      lineUserId: string;
+      loadingSeconds?: number;
     };
 
 declare global {

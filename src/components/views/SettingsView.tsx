@@ -57,7 +57,7 @@ const COLOR_PRESETS = ['#4F46E5', '#0284C7', '#16A34A', '#D97706', '#DC2626', '#
 const PERMISSION_ITEMS: Array<{ key: keyof AdminPermissions; label: string; hint: string }> = [
   { key: 'canViewAllCategories', label: 'ดูและรับแชทได้ทุกหมวดหมู่', hint: 'หากปิด จะเห็นเฉพาะหมวดที่ตนรับผิดชอบ' },
   { key: 'canTransferChat', label: 'โอนแชตให้ทีมงาน (Chat Handoff)', hint: 'ส่งต่อห้องแชตให้แอดมินหรือหมวดอื่นได้' },
-  { key: 'canManageTags', label: 'ติดแท็กสถานะลูกค้าและปักหมุดแชท', hint: 'สร้าง/ติดแท็กลูกค้าและปักหมุดแชทสำคัญ' },
+  { key: 'canManageTags', label: 'ติดแท็กสถานะลูกค้า', hint: 'สร้าง/ติด/ถอดแท็กสถานะลูกค้า' },
   { key: 'canManageCanned', label: 'จัดการข้อความตอบกลับด่วน', hint: 'เพิ่ม/แก้ไข/ลบ Canned Responses' },
   { key: 'canViewCustomers', label: 'ดูรายชื่อลูกค้าและประวัติแชทเก่า', hint: 'เข้าหน้า Customer Directory เพื่อดูประวัติรายคน' },
   { key: 'canExportCustomers', label: 'ส่งออกรายชื่อลูกค้า (CSV)', hint: 'ดาวน์โหลดไฟล์ CSV รายชื่อลูกค้าออกจากระบบได้' },
@@ -410,6 +410,9 @@ export function SettingsView({
       if (res.ok) {
         if (!desk.connected) await desk.refreshTags();
         toast.success('ลบแท็กเรียบร้อยแล้ว');
+      } else {
+        const data = await res.json().catch(() => ({}));
+        toast.error(data.error || 'ไม่สามารถลบแท็กได้');
       }
     } catch {
       toast.error('ไม่สามารถลบแท็กได้ กรุณาลองใหม่');
@@ -436,6 +439,10 @@ export function SettingsView({
     if (savingModal || !admName.trim() || !admUsername.trim()) return;
     if (!editingAdmin && admPassword.length < 6) {
       toast.error('กรุณากำหนดรหัสผ่านอย่างน้อย 6 ตัวอักษร');
+      return;
+    }
+    if (admAccountRole === 'admin' && !admPerms.canViewAllCategories && admCats.length === 0) {
+      toast.error('กรุณาเลือกหมวดหมู่ที่รับผิดชอบอย่างน้อย 1 หมวดหมู่ หรือเปิดสิทธิ์ "เข้าถึงแชทได้ทุกหมวดหมู่"');
       return;
     }
     setSavingModal(true);
@@ -725,7 +732,7 @@ export function SettingsView({
                       <div className="text-xs text-primary">นามแฝง: {adm.displayName}</div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => openAdminModal(adm)}>
+                      <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => openAdminModal(adm)} aria-label="แก้ไขสิทธิ์แอดมิน">
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>
                       {adm.id !== desk.currentAdmin.id && (
@@ -1129,7 +1136,12 @@ export function SettingsView({
       {/* Widget Embed Code Snippet (Compact, zero live simulator overhead) */}
       {activeTab === 'widget' && canEmbedWidget && (() => {
         const origin = typeof window !== 'undefined' ? window.location.origin : '';
-        const cleanTitle = (embedTitle.trim() || `${desk.siteSettings.siteName || 'ZZChat'} Support`).replace(/"/g, '&quot;');
+        const cleanTitle = (embedTitle.trim() || `${desk.siteSettings.siteName || 'ZZChat'} Support`)
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/'/g, '&#39;');
         const snippet = `<script src="${origin}/widget.js" data-theme="${embedTheme}" data-title="${cleanTitle}" async></script>`;
         return (
           <div className="rounded-xl border border-border bg-card overflow-hidden">
@@ -1231,7 +1243,7 @@ export function SettingsView({
                   <p className="text-xs text-muted-foreground mt-0.5 pl-5">{cat.description || 'ไม่มีคำอธิบาย'}</p>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCatModal(cat)}>
+                  <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCatModal(cat)} aria-label="แก้ไขหมวดหมู่">
                     <Pencil className="h-3.5 w-3.5" />
                   </Button>
                   <Button
@@ -1324,7 +1336,7 @@ export function SettingsView({
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCannedModal(c)}>
+                    <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCannedModal(c)} aria-label="แก้ไขข้อความด่วน">
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
                     <Button
@@ -1440,7 +1452,7 @@ export function SettingsView({
             </div>
           </div>
 
-          {/* Granular 9 Permissions */}
+          {/* Granular 11 Permissions */}
           {admAccountRole === 'admin' ? (
             <div className="space-y-2 pt-1">
               <label className="text-xs font-semibold text-foreground">กำหนดสิทธิ์รายบุคคล (Granular Permissions)</label>
@@ -1499,6 +1511,8 @@ export function SettingsView({
                 <button
                   key={hex}
                   type="button"
+                  aria-label={`เลือกสีหมวดหมู่ ${hex}`}
+                  aria-pressed={catColor === hex}
                   onClick={() => setCatColor(hex)}
                   className={cn(
                     'h-8 w-8 rounded-md cursor-pointer transition-transform',
@@ -1534,6 +1548,8 @@ export function SettingsView({
                 <button
                   key={hex}
                   type="button"
+                  aria-label={`เลือกสีแท็ก ${hex}`}
+                  aria-pressed={tagColor === hex}
                   onClick={() => setTagColor(hex)}
                   className={cn(
                     'h-8 w-8 rounded-md cursor-pointer transition-transform',

@@ -13,7 +13,6 @@ import {
   type LineBroadcastMode,
   type SiteSettings,
 } from '../src/shared/types.ts';
-import { buildWidgetScript } from './widgetBundle.ts';
 import {
   getCustomerVisibleAdminName,
   getWidgetSigningSecret,
@@ -28,6 +27,7 @@ import {
   canAdminAccessRoom,
   changeOwnPassword,
   cleanupExpiredSessions,
+  cleanupStuckLineBroadcasts,
   createAdmin,
   createCannedResponse,
   createCategory,
@@ -72,7 +72,7 @@ import {
   listTags,
   loginAdmin,
   markLineFormTokenUsed,
-  markRoomRead,
+  markRoomReadAndFetchLineToken,
   reorderFaqs,
   resolveRoom,
   resolveRoomByCustomer,
@@ -109,13 +109,13 @@ import {
   decryptChannelSecret,
   deliverAdminMessageToLine,
   executeLineBroadcast,
-  markLineRoomAsReadAsync,
   processLineQueueBatch,
   processLineWebhookEvents,
   refreshLineChannelQuota,
   resolvePublicMediaUrl,
   sendLineContactFormToRoom,
   sendLineLoadingAnimationAsync,
+  sendLineMarkAsReadWithToken,
   sendTestLineBroadcast,
   verifyAndSyncLineChannel,
   type LineWebhookEvent,
@@ -148,22 +148,6 @@ const IMAGE_MIME: Record<string, string> = {
 
 const ALLOWED_MIME: Record<string, string> = {
   ...IMAGE_MIME,
-  'application/pdf': '.pdf',
-  'text/plain': '.txt',
-  'text/csv': '.csv',
-  'application/msword': '.doc',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-  'application/vnd.ms-excel': '.xls',
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-  'application/zip': '.zip',
-  'application/x-zip-compressed': '.zip',
-  'audio/webm': '.webm',
-  'audio/ogg': '.ogg',
-  'audio/mpeg': '.mp3',
-  'audio/mp4': '.m4a',
-  'audio/x-m4a': '.m4a',
-  'audio/wav': '.wav',
-  'audio/aac': '.aac',
 };
 
 // Note: .pdf is intentionally EXCLUDED so PDFs always download as attachment (prevents same-origin PDF XSS)
@@ -317,6 +301,29 @@ function getPublicChatOrigin(env: Env): string {
   } catch {
     return '';
   }
+}
+
+function getPublicMediaOrigin(env: Env): string {
+  const e = env as unknown as Record<string, string | undefined>;
+  const raw = (e.PUBLIC_MEDIA_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function getContrastFgHex(hex: string): string {
+  const m = /^#([0-9a-fA-F]{6})$/.exec((hex || '').trim());
+  if (!m) return '#ffffff';
+  const r = parseInt(m[1].slice(0, 2), 16) / 255;
+  const g = parseInt(m[1].slice(2, 4), 16) / 255;
+  const b = parseInt(m[1].slice(4, 6), 16) / 255;
+  const lin = (v: number) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  return lum > 0.36 ? '#0f172a' : '#ffffff';
 }
 
 function getRequestHostname(c: Context<AppEnv>): string {
@@ -593,12 +600,18 @@ async function parseAnalyticsQuery(
 // --- Hono App & Middlewares ---
 const app = new Hono<AppEnv>();
 
-// Global baseline security headers on all Worker responses
+// Global baseline security headers on all Worker responses (preserves route-specific overrides)
 app.use('*', async (c, next) => {
   await next();
-  c.header('X-Content-Type-Options', 'nosniff');
-  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
-  c.header('Permissions-Policy', 'camera=(), geolocation=()');
+  if (!c.res.headers.has('X-Content-Type-Options')) {
+    c.header('X-Content-Type-Options', 'nosniff');
+  }
+  if (!c.res.headers.has('Referrer-Policy')) {
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  }
+  if (!c.res.headers.has('Permissions-Policy')) {
+    c.header('Permissions-Policy', 'camera=(), geolocation=()');
+  }
 });
 
 const ADMIN_HTML_CSP =
@@ -632,6 +645,7 @@ const widgetCors: MiddlewareHandler<AppEnv> = async (c, next) => {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Customer-Token',
+        'Access-Control-Max-Age': '86400',
       },
     });
   }
@@ -649,6 +663,7 @@ const widgetReadOnlyCors: MiddlewareHandler<AppEnv> = async (c, next) => {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Max-Age': '86400',
       },
     });
   }
@@ -758,20 +773,7 @@ app.get('/ws/widget', (c) => {
   return getHub(c.env).fetch(c.req.raw);
 });
 
-// --- Public Widget & Uploads (R2 + Cloudflare Edge CDN Cache) ---
-let cachedWidgetBundle: { body: string; etag: string; versionHash: string } | null = null;
-
-async function getWidgetBundleWithEtag(): Promise<{ body: string; etag: string; versionHash: string }> {
-  if (cachedWidgetBundle) return cachedWidgetBundle;
-  const body = buildWidgetScript();
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
-  const versionHash = Array.from(new Uint8Array(digest).slice(0, 8))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  cachedWidgetBundle = { body, etag: `"zzw-${versionHash}"`, versionHash };
-  return cachedWidgetBundle;
-}
-
+// --- Public Widget & Uploads (Static Assets + R2 + Cloudflare Edge CDN Cache) ---
 function getEdgeCache(): Cache | null {
   try {
     const c = (caches as unknown as { default?: Cache }).default;
@@ -872,47 +874,24 @@ async function purgePublicApiCache(c: Context<AppEnv>, canonicalPath: string): P
 
 app.use('/widget.js', widgetReadOnlyCors);
 app.get('/widget.js', async (c) => {
-  const bundle = await getWidgetBundleWithEtag();
-  const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
-  if (ifNoneMatch && (ifNoneMatch === bundle.etag || ifNoneMatch === `W/${bundle.etag}`)) {
-    return new Response(null, {
-      status: 304,
-      headers: {
-        ETag: bundle.etag,
-        'Cache-Control': 'public, max-age=900, s-maxage=3600, stale-while-revalidate=86400',
-        'CDN-Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400',
-        'Access-Control-Allow-Origin': '*',
-      },
-    });
+  // Primary path serves dist/widget.js via Cloudflare Static Assets (0 Worker JS bloat & unlimited bandwidth);
+  // keep Worker fallback delegating to ASSETS so direct Worker invocations keep identical headers.
+  const assetReq = new Request(new URL('/widget.js', c.req.url).toString(), c.req.raw);
+  const assetRes = await c.env.ASSETS.fetch(assetReq);
+  const headers = new Headers(assetRes.headers);
+  if (assetRes.ok) {
+    headers.set('Content-Type', 'application/javascript; charset=utf-8');
+    headers.set('Cache-Control', 'public, max-age=900, stale-while-revalidate=86400');
   }
-
-  const reqUrl = new URL(c.req.url);
-  const cacheKey = new Request(`${reqUrl.origin}/widget.js?v=${bundle.versionHash}`, { method: 'GET' });
-  const edgeCache = getEdgeCache();
-  if (edgeCache) {
-    const cached = await edgeCache.match(cacheKey).catch(() => undefined);
-    if (cached) {
-      return cached;
-    }
-  }
-
-  const response = new Response(bundle.body, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/javascript; charset=utf-8',
-      ETag: bundle.etag,
-      'Cache-Control': 'public, max-age=900, s-maxage=3600, stale-while-revalidate=86400',
-      'CDN-Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400',
-      Vary: 'Accept-Encoding',
-      'Access-Control-Allow-Origin': '*',
-      'X-Content-Type-Options': 'nosniff',
-    },
+  headers.set('Access-Control-Allow-Origin', '*');
+  headers.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return new Response(assetRes.status === 304 ? null : assetRes.body, {
+    status: assetRes.status,
+    statusText: assetRes.statusText,
+    headers,
   });
-
-  if (edgeCache) {
-    waitUntilSafe(c, edgeCache.put(cacheKey, response.clone()));
-  }
-  return response;
 });
 
 app.use('/uploads/*', widgetReadOnlyCors);
@@ -1035,6 +1014,7 @@ app.post('/api/uploads', async (c) => {
   }
 
   // Require either an authenticated Admin session OR a valid signed Customer widget token BEFORE formData()
+  let authedAdmin: Admin | null = null;
   let authorized = false;
   let customerRoomId: string | null = null;
   const bearer = extractBearerToken(c);
@@ -1042,8 +1022,8 @@ app.post('/api/uploads', async (c) => {
   const adminToken = bearer || cookie;
   if (adminToken) {
     if (bearer || isSameOriginOrCustomHeader(c)) {
-      const admin = await getCachedAdminByToken(c.env.DB, adminToken);
-      if (admin) authorized = true;
+      authedAdmin = await getCachedAdminByToken(c.env.DB, adminToken);
+      if (authedAdmin) authorized = true;
     }
   }
 
@@ -1096,7 +1076,7 @@ app.post('/api/uploads', async (c) => {
   const ext = ALLOWED_MIME[baseMime];
   if (!ext) {
     return c.json(
-      { error: 'อนุญาตเฉพาะรูปภาพ เอกสาร PDF/Word/Excel/ZIP หรือไฟล์เสียง (สูงสุด 5MB)' },
+      { error: 'อนุญาตเฉพาะรูปภาพ JPG, PNG, WebP หรือ GIF เท่านั้น (สูงสุด 5MB)' },
       400
     );
   }
@@ -1107,22 +1087,32 @@ app.post('/api/uploads', async (c) => {
     return c.json({ error: 'เนื้อหาไฟล์ไม่ตรงกับประเภทไฟล์ที่ระบุ' }, 400);
   }
 
-  const canonicalMime = baseMime === 'application/x-zip-compressed' ? 'application/zip' : baseMime;
+  const canonicalMime = baseMime;
   // Separate R2 prefixes (`branding/` vs `chat/`) so R2 Lifecycle Rules can safely expire chat media without deleting logos/welcome/FAQ assets
   const rawPurpose = formData.get('purpose');
-  const isBrandingUpload = !customerRoomId && typeof rawPurpose === 'string' && rawPurpose.trim() === 'branding';
+  const wantsBranding = !customerRoomId && typeof rawPurpose === 'string' && rawPurpose.trim() === 'branding';
+  const canUploadBranding =
+    Boolean(authedAdmin) &&
+    (authedAdmin!.accountRole === 'superadmin' ||
+      hasPermission(authedAdmin!, 'canManageCanned') ||
+      hasPermission(authedAdmin!, 'canSendLineBroadcast'));
+  if (wantsBranding && !canUploadBranding) {
+    return c.json({ error: 'ไม่มีสิทธิ์อัปโหลดไฟล์ประเภทแบรนด์หรือสื่อถาวร' }, 403);
+  }
+  const isBrandingUpload = wantsBranding && canUploadBranding;
   const prefix = isBrandingUpload ? 'branding' : 'chat';
   const key = `${prefix}/${crypto.randomUUID()}${ext}`;
   // Pass File/Blob directly to R2 without allocating a duplicate ArrayBuffer in Worker memory
   await c.env.UPLOADS.put(key, entry, {
     httpMetadata: {
       contentType: canonicalMime,
+      cacheControl: 'public, max-age=31536000, immutable',
     },
   });
 
   const originalName = (entry.name || key).slice(0, 180);
-  // Serve public branding/FAQ/welcome/broadcast assets directly via R2 Custom Domain (0 Worker Reqs) when configured
-  const publicUrl = isBrandingUpload ? resolvePublicMediaUrl(c.env, key) : `/uploads/${key}`;
+  // Serve both branding and chat images directly via R2 Custom Domain (0 Worker Reqs) when PUBLIC_MEDIA_ORIGIN is configured
+  const publicUrl = resolvePublicMediaUrl(c.env, key);
   return c.json({
     url: publicUrl,
     size: entry.size,
@@ -1199,6 +1189,7 @@ app.get('/api/widget/rooms/:id/messages', async (c) => {
     return c.json({ error: 'ไม่สามารถยืนยันตัวตนเซสชันแชตได้' }, 403);
   }
   const before = Number(c.req.query('before') || '0');
+  const beforeId = (c.req.query('beforeId') || '').trim() || null;
   const limit = Number(c.req.query('limit') || '50');
   if (!Number.isFinite(before) || before <= 0) {
     return c.json({ messages: [], hasMoreMessages: false });
@@ -1206,6 +1197,7 @@ app.get('/api/widget/rooms/:id/messages', async (c) => {
   const page = await getCustomerMessagesSince(getReadDb(c.env.DB), verified.cid, verified.since, {
     limit,
     beforeTs: before,
+    beforeId,
   });
   return c.json(page);
 });
@@ -1235,8 +1227,11 @@ app.post('/api/widget/rooms/:id/messages', async (c) => {
   const content = String(body.content ?? '');
   const imageUrl = typeof body.imageUrl === 'string' ? body.imageUrl : null;
   const attachmentUrl = typeof body.attachmentUrl === 'string' ? body.attachmentUrl : null;
-  if (!content.trim() && !imageUrl && !attachmentUrl) {
-    return c.json({ error: 'กรุณาระบุข้อความ รูปภาพ หรือไฟล์แนบ' }, 400);
+  if (attachmentUrl) {
+    return c.json({ error: 'ระบบรองรับเฉพาะการส่งข้อความและรูปภาพเท่านั้น' }, 400);
+  }
+  if (!content.trim() && !imageUrl) {
+    return c.json({ error: 'กรุณาระบุข้อความหรือรูปภาพ' }, 400);
   }
 
   const saved = await saveMessage(c.env.DB, {
@@ -1248,13 +1243,14 @@ app.post('/api/widget/rooms/:id/messages', async (c) => {
     senderName: room.customer?.fullName || (typeof body.senderName === 'string' ? body.senderName : 'ลูกค้า'),
     content,
     imageUrl,
-    attachmentUrl,
-    attachmentName: typeof body.attachmentName === 'string' ? body.attachmentName : null,
-    attachmentMime: typeof body.attachmentMime === 'string' ? body.attachmentMime : null,
-    attachmentSize: typeof body.attachmentSize === 'number' ? body.attachmentSize : null,
+    attachmentUrl: null,
+    attachmentName: null,
+    attachmentMime: null,
+    attachmentSize: null,
     isInternal: false,
     mentionedAdminIds: [],
     preloadedRoom: room,
+    publicMediaOrigin: getPublicMediaOrigin(c.env),
   });
   runHubAsync(c, () => getHub(c.env).notifyMessageCreated(saved.message, saved.room));
   return c.json({ ...saved, room: sanitizeRoomForCustomer(saved.room) }, 201);
@@ -1525,6 +1521,9 @@ app.post('/api/admins', requireAuth, requireSuperadmin, async (c) => {
 app.patch('/api/admins/:id', requireAuth, requireSuperadmin, async (c) => {
   const body = await readJsonBody(c);
   const targetId = c.req.param('id');
+  if (targetId === c.get('admin').id && body.accountRole === 'admin') {
+    return c.json({ error: 'ไม่สามารถลดระดับบัญชี Superadmin ของตนเองได้' }, 400);
+  }
   const rawPerms = body.permissions && typeof body.permissions === 'object' ? (body.permissions as Record<string, unknown>) : null;
   const safePerms: Partial<AdminPermissions> | undefined = rawPerms
     ? {
@@ -1585,6 +1584,9 @@ app.delete('/api/admins/:id', requireAuth, requireSuperadmin, async (c) => {
   runHubAsync(c, async () => {
     const hub = getHub(c.env);
     await hub.notifyAdminsUpdated();
+    if (result.requeuedRoomIds && result.requeuedRoomIds.length > 0) {
+      await hub.notifyRoomsRequeued(result.requeuedRoomIds);
+    }
   });
   return c.json({ ok: true });
 });
@@ -1741,17 +1743,26 @@ app.get('/api/customers/:id/history', requireAuth, requirePermission('canViewCus
 });
 
 app.get('/api/customers/:id/messages', requireAuth, requirePermission('canViewCustomers'), async (c) => {
+  const admin = c.get('admin');
   const customerId = c.req.param('id');
-  const allowed = await canAdminAccessCustomer(c.env.DB, c.get('admin'), customerId);
+  const allowed = await canAdminAccessCustomer(c.env.DB, admin, customerId);
   if (!allowed) {
     return c.json({ error: 'ไม่มีสิทธิ์เข้าถึงประวัติลูกค้าในหมวดหมู่นี้' }, 403);
   }
   const before = Number(c.req.query('before') || '0');
+  const beforeId = (c.req.query('beforeId') || '').trim() || null;
   const limit = Number(c.req.query('limit') || '50');
   if (!Number.isFinite(before) || before <= 0) {
     return c.json({ messages: [], hasMoreMessages: false });
   }
-  return c.json(await getCustomerMessagesBefore(getReadDb(c.env.DB), customerId, before, { limit, includeInternal: true }));
+  return c.json(
+    await getCustomerMessagesBefore(getReadDb(c.env.DB), customerId, before, {
+      limit,
+      includeInternal: true,
+      beforeId,
+      forAdmin: admin,
+    })
+  );
 });
 
 app.patch('/api/customers/:id', requireAuth, requirePermission('canViewCustomers'), async (c) => {
@@ -1922,16 +1933,22 @@ app.get('/api/rooms/:id/messages', requireAuth, async (c) => {
     return c.json({ error: 'ไม่มีสิทธิ์เข้าถึงห้องแชทในหมวดหมู่นี้' }, 403);
   }
   const before = Number(c.req.query('before') || '0');
+  const beforeId = (c.req.query('beforeId') || '').trim() || null;
   const limit = Number(c.req.query('limit') || '50');
   if (!Number.isFinite(before) || before <= 0) {
     return c.json({ messages: [], hasMoreMessages: false });
   }
   return c.json(
-    await getCustomerMessagesBefore(getReadDb(c.env.DB), room.customerId, before, { limit, includeInternal: true })
+    await getCustomerMessagesBefore(getReadDb(c.env.DB), room.customerId, before, {
+      limit,
+      includeInternal: true,
+      beforeId,
+      forAdmin: admin,
+    })
   );
 });
 
-app.post('/api/rooms/:id/pin', requireAuth, requirePermission('canManageTags'), async (c) => {
+app.post('/api/rooms/:id/pin', requireAuth, async (c) => {
   const admin = c.get('admin');
   const roomId = c.req.param('id');
   const target = await getRoomById(c.env.DB, roomId);
@@ -1982,8 +1999,11 @@ app.post('/api/rooms/:id/messages', async (c) => {
   const mentionedAdminIds = Array.isArray(body.mentionedAdminIds) ? body.mentionedAdminIds.map(String) : [];
   const clientMessageId = typeof body.clientMessageId === 'string' ? body.clientMessageId : undefined;
 
-  if (!content.trim() && !imageUrl && !attachmentUrl) {
-    return c.json({ error: 'กรุณาระบุข้อความ รูปภาพ หรือไฟล์แนบ' }, 400);
+  if (attachmentUrl) {
+    return c.json({ error: 'ระบบรองรับเฉพาะการส่งข้อความและรูปภาพเท่านั้น' }, 400);
+  }
+  if (!content.trim() && !imageUrl) {
+    return c.json({ error: 'กรุณาระบุข้อความหรือรูปภาพ' }, 400);
   }
 
   if (senderType === 'admin') {
@@ -2009,15 +2029,16 @@ app.post('/api/rooms/:id/messages', async (c) => {
       senderName: getCustomerVisibleAdminName(admin),
       content,
       imageUrl,
-      attachmentUrl,
-      attachmentName,
-      attachmentMime,
-      attachmentSize,
+      attachmentUrl: null,
+      attachmentName: null,
+      attachmentMime: null,
+      attachmentSize: null,
       isInternal,
       mentionedAdminIds,
       channelType: room.channelType || 'web',
       skipAdminLookup: true,
       preloadedRoom: room,
+      publicMediaOrigin: getPublicMediaOrigin(c.env),
     });
     if (saved.created && room.channelType === 'line' && !isInternal) {
       // Deliver to LINE on the Stateless Worker first, then emit ONE DO RPC with the final delivery status
@@ -2060,13 +2081,14 @@ app.post('/api/rooms/:id/messages', async (c) => {
     senderName: room.customer?.fullName || senderName,
     content,
     imageUrl,
-    attachmentUrl,
-    attachmentName,
-    attachmentMime,
-    attachmentSize,
+    attachmentUrl: null,
+    attachmentName: null,
+    attachmentMime: null,
+    attachmentSize: null,
     isInternal: false,
     mentionedAdminIds: [],
     preloadedRoom: room,
+    publicMediaOrigin: getPublicMediaOrigin(c.env),
   });
   runHubAsync(c, () => getHub(c.env).notifyMessageCreated(saved.message, saved.room));
   return c.json({ ...saved, room: sanitizeRoomForCustomer(saved.room) }, 201);
@@ -2138,15 +2160,15 @@ app.post('/api/rooms/:id/read', requireAuth, async (c) => {
   if (!target || !canAdminAccessRoom(admin, target)) {
     return c.json({ error: 'ไม่มีสิทธิ์เข้าถึงห้องแชตนี้' }, 403);
   }
-  const room = await markRoomRead(c.env.DB, roomId);
-  if (!room) {
-    return c.json({ error: 'ไม่พบห้องแชต' }, 404);
+  const readRes = await markRoomReadAndFetchLineToken(c.env.DB, roomId);
+  if (target.channelType === 'line' && readRes.markAsReadToken && readRes.lineChannelId) {
+    waitUntilSafe(c, sendLineMarkAsReadWithToken(c.env, readRes.lineChannelId, readRes.markAsReadToken));
   }
-  if (room.channelType === 'line') {
-    waitUntilSafe(c, markLineRoomAsReadAsync(c.env, room.id));
+  const updatedRoom = target.unreadByAdmin > 0 ? { ...target, unreadByAdmin: 0 } : target;
+  if (readRes.changed && target.unreadByAdmin > 0) {
+    runHubAsync(c, () => getHub(c.env).notifyRoomUpdatedToAdmins(updatedRoom));
   }
-  runHubAsync(c, () => getHub(c.env).notifyQueueUpdated(undefined, room));
-  return c.json(room);
+  return c.json(updatedRoom);
 });
 
 // --- Analytics & Export ---
@@ -2344,7 +2366,7 @@ app.post('/api/line/channels', requireAuth, requirePermission('canManageLineChan
   const body = await readJsonBody(c);
   const authMode: LineAuthMode = body.authMode === 'long_lived' ? 'long_lived' : 'stateless';
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  const badgeColor = typeof body.badgeColor === 'string' ? body.badgeColor.trim() : '#06C755';
+  const badgeColor = typeof body.badgeColor === 'string' ? body.badgeColor.trim() : '#058B3E';
   const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
   const channelSecret = typeof body.channelSecret === 'string' ? body.channelSecret.trim() : '';
   const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
@@ -2455,7 +2477,9 @@ app.patch('/api/line/channels/:id', requireAuth, requirePermission('canManageLin
     updatedByAdminId: c.get('admin').id,
   });
   clearStatelessTokenCache(id);
-  runHubAsync(c, () => getHub(c.env).clearCachedLineToken(id));
+  await getHub(c.env)
+    .clearCachedLineToken(id)
+    .catch(() => {});
 
   const shouldVerify = Boolean(body.verify) || Boolean(newSecret) || Boolean(newToken) || Boolean(nextAuthMode) || typeof body.channelId === 'string';
   if (shouldVerify && !body.skipVerify) {
@@ -2493,7 +2517,7 @@ app.post('/api/line/channels/:id/webhook/sync', requireAuth, requirePermission('
 });
 
 // Refresh live quota for a LINE OA channel
-app.get('/api/line/channels/:id/quota', requireAuth, async (c) => {
+app.post('/api/line/channels/:id/quota', requireAuth, async (c) => {
   const admin = c.get('admin');
   if (!hasPermission(admin, 'canManageLineChannel') && !hasPermission(admin, 'canSendLineBroadcast')) {
     return c.json({ error: 'บัญชีของคุณไม่ได้รับสิทธิ์ดูโควต้า LINE OA' }, 403);
@@ -2648,7 +2672,7 @@ app.post('/api/line/broadcast', requireAuth, requirePermission('canSendLineBroad
 // List Broadcast history (filterable by lineChannelId)
 app.get('/api/line/broadcasts', requireAuth, requirePermission('canSendLineBroadcast'), async (c) => {
   const lineChannelId = c.req.query('lineChannelId') || 'all';
-  return c.json(await listLineBroadcasts(c.env.DB, lineChannelId, 50));
+  return c.json(await listLineBroadcasts(getReadDb(c.env.DB), lineChannelId, 50));
 });
 
 // Public Branded Customer Contact Form for LINE customers (/line-form/:token)
@@ -2659,6 +2683,7 @@ app.get('/line-form/:token', async (c) => {
   const settings = await getSiteSettings(getReadDb(c.env.DB));
   const safeBrand = escapeHtml(settings.siteName || 'ZZChat');
   const safePrimary = /^#[0-9a-fA-F]{6}$/.test(settings.primaryColor) ? settings.primaryColor : '#058B3E';
+  const safePrimaryFg = getContrastFgHex(safePrimary);
   const safeLogo = settings.logoUrl ? escapeHtml(settings.logoUrl) : '';
 
   c.header('X-Frame-Options', 'DENY');
@@ -2701,9 +2726,9 @@ app.get('/line-form/:token', async (c) => {
     h1 { font-size: 18px; margin: 0 0 6px; }
     .sub { font-size: 13px; color: #64748b; margin: 0 0 18px; line-height: 1.5; }
     label { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; color: #334155; }
-    input { width: 100%; height: 44px; border: 1px solid #cbd5e1; border-radius: 10px; padding: 0 12px; font-size: 15px; margin-bottom: 14px; font-family: inherit; }
-    input:focus { outline: none; border-color: ${safePrimary}; box-shadow: 0 0 0 3px rgba(6,199,85,0.15); }
-    button { width: 100%; height: 46px; border: none; border-radius: 10px; background: ${safePrimary}; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit; }
+    input { width: 100%; height: 44px; border: 1px solid #cbd5e1; border-radius: 10px; padding: 0 12px; font-size: 16px; margin-bottom: 14px; font-family: inherit; }
+    input:focus { outline: none; border-color: ${safePrimary}; box-shadow: 0 0 0 3px ${safePrimary}26; }
+    button { width: 100%; height: 46px; border: none; border-radius: 10px; background: ${safePrimary}; color: ${safePrimaryFg}; font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .msg { margin-top: 14px; font-size: 13px; border-radius: 10px; padding: 12px; display: none; }
     .msg.ok { display: block; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
@@ -2736,8 +2761,11 @@ app.get('/line-form/:token', async (c) => {
       btn.textContent = 'กำลังบันทึก...';
       statusEl.className = 'msg';
       try {
+        const ac = new AbortController();
+        const tid = setTimeout(() => ac.abort(), 15000);
         const res = await fetch('/api/line/form/${safeToken}', {
           method: 'POST',
+          signal: ac.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             firstName: document.getElementById('firstName').value.trim(),
@@ -2745,13 +2773,14 @@ app.get('/line-form/:token', async (c) => {
             phone: document.getElementById('phone').value.trim(),
           })
         });
+        clearTimeout(tid);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'บันทึกข้อมูลไม่สำเร็จ');
         statusEl.textContent = 'บันทึกข้อมูลเรียบร้อยแล้วครับ สามารถปิดหน้านี้และกลับเข้าแชต LINE ได้เลย';
         statusEl.className = 'msg ok';
         form.style.display = 'none';
       } catch (err) {
-        statusEl.textContent = err.message || 'เกิดข้อผิดพลาด กรุณาลองใหม่';
+        statusEl.textContent = err && err.name === 'AbortError' ? 'การเชื่อมต่อหมดเวลา กรุณาลองใหม่อีกครั้ง' : (err.message || 'เกิดข้อผิดพลาด กรุณาลองใหม่');
         statusEl.className = 'msg err';
         btn.disabled = false;
         btn.textContent = 'ยืนยันส่งข้อมูล';
@@ -2785,11 +2814,6 @@ app.post('/api/line/form/:token', async (c) => {
     return c.json({ error: 'กรุณากรอกเบอร์โทรศัพท์ที่ถูกต้อง' }, 400);
   }
 
-  const marked = await markLineFormTokenUsed(c.env.DB, tokenHash);
-  if (!marked) {
-    return c.json({ error: 'แบบฟอร์มนี้ถูกส่งข้อมูลไปแล้ว' }, 409);
-  }
-
   const updated = await updateCustomerProfile(c.env.DB, verified.cid, {
     firstName,
     lastName,
@@ -2798,6 +2822,11 @@ app.post('/api/line/form/:token', async (c) => {
   });
   if (!updated.ok) {
     return c.json({ error: updated.error }, updated.status);
+  }
+
+  const marked = await markLineFormTokenUsed(c.env.DB, tokenHash);
+  if (!marked) {
+    return c.json({ error: 'แบบฟอร์มนี้ถูกส่งข้อมูลไปแล้ว' }, 409);
   }
 
   const saved = await saveMessage(c.env.DB, {
@@ -2850,6 +2879,7 @@ const handleDemoPage = async (c: Context<AppEnv>) => {
   const safeTitle = escapeHtml(rawTitle);
   const safeSiteName = escapeHtml(settings.siteName);
   const safePrimary = /^#[0-9a-fA-F]{6}$/.test(settings.primaryColor) ? settings.primaryColor : '#4F46E5';
+  const safePrimaryFg = getContrastFgHex(safePrimary);
   const resolvedLogoUrl =
     settings.logoUrl && publicChatOrigin && settings.logoUrl.startsWith('/uploads/')
       ? `${publicChatOrigin}${settings.logoUrl}`
@@ -2863,7 +2893,7 @@ const handleDemoPage = async (c: Context<AppEnv>) => {
   }).replace(/</g, '\\u003c');
 
   const demoCsp = publicChatOrigin
-    ? `default-src 'self'; script-src 'self' 'unsafe-inline' ${publicChatOrigin} https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' ${publicChatOrigin} data: blob: https:; media-src 'self' ${publicChatOrigin} blob:; connect-src 'self' ${publicChatOrigin} https://cloudflareinsights.com ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'`
+    ? `default-src 'self'; script-src 'self' 'unsafe-inline' ${publicChatOrigin} https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' ${publicChatOrigin} data: blob: https:; media-src 'self' ${publicChatOrigin} blob: https:; connect-src 'self' ${publicChatOrigin} https://cloudflareinsights.com ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'`
     : ADMIN_HTML_CSP;
 
   const html = `<!doctype html>
@@ -2881,13 +2911,13 @@ const handleDemoPage = async (c: Context<AppEnv>) => {
     body { font-family: "Plus Jakarta Sans", "IBM Plex Sans Thai", sans-serif; background: ${isDark ? '#0b0f17' : '#f8fafc'}; color: ${isDark ? '#f8fafc' : '#0f172a'}; min-height: 100vh; }
     header { border-bottom: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'}; background: ${isDark ? '#111622' : '#ffffff'}; padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; }
     .brand { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
-    .brand img { width: 22px; height: 22px; border-radius: 6px; object-fit: cover; }
+    .brand img { width: 22px; height: 22px; border-radius: 6px; object-fit: contain; }
     nav { display: flex; gap: 14px; font-size: 12.5px; color: ${isDark ? '#94a3b8' : '#64748b'}; }
     main { max-width: 920px; margin: 18px auto; padding: 0 14px 96px; }
     .hero { padding: 20px; border-radius: 14px; border: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'}; background: ${isDark ? '#111622' : '#ffffff'}; margin-bottom: 14px; }
     .hero h1 { font-size: 18px; font-weight: 700; margin-bottom: 6px; line-height: 1.35; }
     .hero p { font-size: 13px; color: ${isDark ? '#94a3b8' : '#64748b'}; line-height: 1.6; margin-bottom: 14px; }
-    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: ${safePrimary}; color: #fff; border: none; padding: 11px 16px; border-radius: 10px; font-size: 13.5px; font-weight: 600; cursor: pointer; font-family: inherit; width: 100%; max-width: 280px; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: ${safePrimary}; color: ${safePrimaryFg}; border: none; padding: 11px 16px; border-radius: 10px; font-size: 13.5px; font-weight: 600; cursor: pointer; font-family: inherit; width: 100%; max-width: 280px; }
     .btn:hover { filter: brightness(0.92); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
     .card { padding: 16px; border-radius: 12px; border: 1px solid ${isDark ? '#1f2937' : '#e2e8f0'}; background: ${isDark ? '#111622' : '#ffffff'}; }
@@ -2971,18 +3001,20 @@ export default {
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
-      cleanupExpiredSessions(env.DB)
-        .then((deleted) => {
-          console.log(JSON.stringify({ message: 'cron_session_cleanup', deleted }));
-        })
-        .catch((err) => {
-          console.error(
-            JSON.stringify({
-              message: 'cron_session_cleanup_error',
-              error: err instanceof Error ? err.message : String(err),
-            })
-          );
-        })
+      Promise.allSettled([
+        cleanupExpiredSessions(env.DB),
+        cleanupStuckLineBroadcasts(env.DB),
+      ]).then(([sessResult, broadcastResult]) => {
+        const deletedSessions = sessResult.status === 'fulfilled' ? sessResult.value : -1;
+        const timedOutBroadcasts = broadcastResult.status === 'fulfilled' ? broadcastResult.value : -1;
+        console.log(JSON.stringify({ message: 'cron_daily_cleanup', deletedSessions, timedOutBroadcasts }));
+        if (sessResult.status === 'rejected') {
+          console.error(JSON.stringify({ message: 'cron_session_cleanup_error', error: String(sessResult.reason) }));
+        }
+        if (broadcastResult.status === 'rejected') {
+          console.error(JSON.stringify({ message: 'cron_broadcast_cleanup_error', error: String(broadcastResult.reason) }));
+        }
+      })
     );
   },
 } satisfies ExportedHandler<Env>;

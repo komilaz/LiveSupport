@@ -348,6 +348,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   hasMoreMessages = false,
   loadingOlderMessages = false,
   onLoadOlderMessages,
+  scrollContainerRef,
 }: {
   messages: ChatMessage[];
   selectedRoomId: string;
@@ -358,9 +359,10 @@ export const MessageTimeline = memo(function MessageTimeline({
   hasMoreMessages?: boolean;
   loadingOlderMessages?: boolean;
   onLoadOlderMessages?: () => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   return (
-    <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3">
+    <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3">
       {hasMoreMessages && onLoadOlderMessages && (
         <div className="flex justify-center pb-1">
           <button
@@ -707,18 +709,16 @@ export const CustomerContextPane = memo(function CustomerContextPane({
                 </>
               )}
             </Button>
-            {canManageTags && (
-              <Button
-                size="icon"
-                variant={isSelectedPinned ? 'secondary' : 'outline'}
-                onClick={() => onTogglePin(selectedRoom.id)}
-                className="h-8 w-8"
-                title={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
-                aria-label={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
-              >
-                <Pin className={cn('h-3.5 w-3.5', isSelectedPinned && 'text-primary')} />
-              </Button>
-            )}
+            <Button
+              size="icon"
+              variant={isSelectedPinned ? 'secondary' : 'outline'}
+              onClick={() => onTogglePin(selectedRoom.id)}
+              className="h-8 w-8"
+              title={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
+              aria-label={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
+            >
+              <Pin className={cn('h-3.5 w-3.5', isSelectedPinned && 'text-primary')} />
+            </Button>
           </div>
         </div>
 
@@ -737,6 +737,8 @@ export const CustomerContextPane = memo(function CustomerContextPane({
           <dd className="text-right font-mono tabular-nums text-foreground">
             {selectedRoom.acceptedAt ? (
               formatDurationSeconds(Math.round((selectedRoom.acceptedAt - selectedRoom.createdAt) / 1000))
+            ) : selectedRoom.status === 'resolved' ? (
+              <span className="text-muted-foreground">ลูกค้าออกก่อนรับแชต</span>
             ) : (
               <ElapsedWaitTimer
                 createdAt={selectedRoom.createdAt}
@@ -763,7 +765,7 @@ export const CustomerContextPane = memo(function CustomerContextPane({
               แก้ไขชื่อ-เบอร์
             </Button>
           )}
-          {isLine && onSendLineContactForm && (
+          {isLine && selectedRoom.status !== 'resolved' && onSendLineContactForm && (
             <Button
               type="button"
               size="sm"

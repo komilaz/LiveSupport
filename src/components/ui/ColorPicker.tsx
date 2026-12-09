@@ -262,6 +262,8 @@ export function ColorPicker({
                   <button
                     key={swatch.hex}
                     type="button"
+                    aria-label={`${swatch.label} (${swatch.hex})`}
+                    aria-pressed={isSelected}
                     title={`${swatch.label} (${swatch.hex})`}
                     onClick={() => {
                       setHsv(hexToHsv(swatch.hex));

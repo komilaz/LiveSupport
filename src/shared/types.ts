@@ -112,6 +112,8 @@ export interface LineBroadcastRecord {
   estimatedRecipients: number;
   sentRecipients: number;
   failedChunks: number;
+  totalChunks?: number;
+  completedChunks?: number;
   status: LineBroadcastStatus;
   errorMessage: string;
   createdByAdminId: string;
@@ -172,17 +174,34 @@ export function isWithinBusinessHours(config: BusinessHoursConfig | undefined | 
   const shifted = new Date(nowMs + offsetMs);
   const day = shifted.getUTCDay();
   const minutesNow = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
-  const dayRule = config.schedule?.find((d) => d.day === day);
-  if (!dayRule || !dayRule.enabled) return false;
   const parseMin = (hhmm: string, fallback: number) => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || '');
     if (!m) return fallback;
     return Number(m[1]) * 60 + Number(m[2]);
   };
-  const startMin = parseMin(dayRule.start, 540);
-  const endMin = parseMin(dayRule.end, 1080);
-  if (endMin <= startMin) return minutesNow >= startMin || minutesNow < endMin;
-  return minutesNow >= startMin && minutesNow < endMin;
+  const dayRule = config.schedule?.find((d) => d.day === day);
+  if (dayRule && dayRule.enabled) {
+    const startMin = parseMin(dayRule.start, 540);
+    const endMin = parseMin(dayRule.end, 1080);
+    if (endMin === startMin) {
+      return true;
+    } else if (endMin < startMin) {
+      if (minutesNow >= startMin) return true;
+    } else if (minutesNow >= startMin && minutesNow < endMin) {
+      return true;
+    }
+  }
+  // Check yesterday's overnight shift crossing midnight into today (e.g. Sat 22:00-02:00 while Sun is closed)
+  const prevDay = (day + 6) % 7;
+  const prevRule = config.schedule?.find((d) => d.day === prevDay);
+  if (prevRule && prevRule.enabled) {
+    const prevStartMin = parseMin(prevRule.start, 540);
+    const prevEndMin = parseMin(prevRule.end, 1080);
+    if (prevEndMin < prevStartMin && minutesNow < prevEndMin) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export const MAX_WELCOME_BLOCKS = 5;
@@ -473,6 +492,7 @@ export interface AnalyticsSummary {
     hour: string;
     count: number;
   }>;
+  volumeGranularity?: 'hour' | 'day' | 'month';
   agentWorkload: Array<{
     adminId: string;
     name: string;
@@ -577,6 +597,8 @@ export type WsServerEvent =
       faqs: FaqItem[];
     }
   | { type: 'room:updated'; room: Room; isNewQueued?: boolean }
+  | { type: 'room:removed'; roomId: string }
+  | { type: 'queue:position'; roomId: string; queuePosition: number }
   | { type: 'queue:updated'; rooms: Room[]; newQueuedRoomId?: string }
   | { type: 'message:created'; message: ChatMessage; room: Room }
   | { type: 'message:updated'; message: ChatMessage; room: Room }

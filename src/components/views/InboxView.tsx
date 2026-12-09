@@ -17,7 +17,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
 import {
@@ -116,9 +116,18 @@ export function InboxView({
     [controlledMobileChatOpen, onMobileChatOpenChange]
   );
   const [infoDrawerOpen, setInfoDrawerOpen] = useState(false);
+  const [isDesktopLayout, setIsDesktopLayout] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true
+  );
+  const [mentionDismissedDraft, setMentionDismissedDraft] = useState<string | null>(null);
+  const [cannedDismissedDraft, setCannedDismissedDraft] = useState<string | null>(null);
+  const sendingRef = useRef(false);
   const lastScrolledRoomIdRef = useRef<string | null>(null);
+  const lastScrolledLastMsgIdRef = useRef<string | null>(null);
+  const pendingPrependAnchorRef = useRef<{ roomId: string; scrollHeight: number; scrollTop: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const me = desk.currentAdmin;
@@ -129,6 +138,24 @@ export function InboxView({
   const slaBreachMs = Math.max(1, desk.siteSettings.slaBreachMinutes || 5) * 60_000;
   const [cannedActiveIdx, setCannedActiveIdx] = useState(0);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = () => setIsDesktopLayout(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!infoDrawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [infoDrawerOpen]);
 
   useEffect(() => {
     if (!lightboxUrl) return;
@@ -276,12 +303,13 @@ export function InboxView({
     };
   }, [selectedRoomId, isActive, desk.wsInitSeq, desk.loadRoomDetail]);
 
-  // Only emit WS room:mark_read when the selected room actually has unread messages (> 0)
+  // Only emit WS room:mark_read when the selected room actually has unread messages (> 0) AND is actually open (skip auto-selected room on mobile list screen!)
   const selectedRoomUnread = selectedRoom?.unreadByAdmin ?? 0;
   useEffect(() => {
     if (!selectedRoomId || !isActive || selectedRoomUnread <= 0) return;
+    if (!isDesktopLayout && !mobileChatOpen) return;
     desk.sendWs({ type: 'room:mark_read', roomId: selectedRoomId });
-  }, [selectedRoomId, isActive, selectedRoomUnread, desk.sendWs]);
+  }, [selectedRoomId, isActive, selectedRoomUnread, isDesktopLayout, mobileChatOpen, desk.sendWs]);
 
   const messages = useMemo(() => {
     if (!selectedRoom) return [];
@@ -325,13 +353,39 @@ export function InboxView({
     return desk.handoffLogsByRoom[selectedRoom.id] || [];
   }, [desk.handoffLogsByRoom, selectedRoom]);
 
-  // Instant scroll when switching rooms; smooth scroll only for new messages arriving in the same room
-  useEffect(() => {
+  // Instant scroll on room switch; preserve anchor on prepend; smooth-scroll on new tail messages only when near bottom or sent by admin
+  useLayoutEffect(() => {
     if (!selectedRoomId) return;
     const isRoomSwitch = lastScrolledRoomIdRef.current !== selectedRoomId;
-    lastScrolledRoomIdRef.current = selectedRoomId;
-    messagesEndRef.current?.scrollIntoView({ behavior: isRoomSwitch ? 'auto' : 'smooth' });
-  }, [messages.length, selectedRoomId]);
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const lastMsgId = lastMsg?.id ?? null;
+
+    if (isRoomSwitch) {
+      lastScrolledRoomIdRef.current = selectedRoomId;
+      lastScrolledLastMsgIdRef.current = lastMsgId;
+      pendingPrependAnchorRef.current = null;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+
+    const anchor = pendingPrependAnchorRef.current;
+    const container = timelineScrollRef.current;
+    if (anchor && anchor.roomId === selectedRoomId && container) {
+      pendingPrependAnchorRef.current = null;
+      container.scrollTop = Math.max(0, container.scrollHeight - anchor.scrollHeight + anchor.scrollTop);
+      lastScrolledLastMsgIdRef.current = lastMsgId;
+      return;
+    }
+
+    if (lastMsgId && lastMsgId !== lastScrolledLastMsgIdRef.current) {
+      lastScrolledLastMsgIdRef.current = lastMsgId;
+      const isNearBottom =
+        !container || container.scrollHeight - container.scrollTop - container.clientHeight < 200;
+      if (isNearBottom || lastMsg?.senderType === 'admin') {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
+    }
+  }, [messages, selectedRoomId]);
 
   const effectiveInternalMode =
     selectedRoom?.status === 'active' ? composerMode === 'internal' : showInternalOnNonActive;
@@ -364,8 +418,12 @@ export function InboxView({
     });
   }, [desk.admins, mentionMatch]);
 
-  const isCannedPopoverOpen = !effectiveInternalMode && (showCannedMenu || currentDraft.startsWith('/')) && matchingCanned.length > 0;
-  const isMentionPopoverOpen = effectiveInternalMode && matchingMentionAdmins.length > 0;
+  const isCannedPopoverOpen =
+    !effectiveInternalMode &&
+    (showCannedMenu || (currentDraft.startsWith('/') && cannedDismissedDraft !== currentDraft)) &&
+    matchingCanned.length > 0;
+  const isMentionPopoverOpen =
+    effectiveInternalMode && matchingMentionAdmins.length > 0 && mentionDismissedDraft !== currentDraft;
 
   useEffect(() => {
     setCannedActiveIdx(0);
@@ -386,9 +444,22 @@ export function InboxView({
 
   const handleLoadOlderMessages = useCallback(async () => {
     if (!selectedRoom || loadingOlderMessages) return;
+    const container = timelineScrollRef.current;
+    if (container) {
+      pendingPrependAnchorRef.current = {
+        roomId: selectedRoom.id,
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+      };
+    }
     setLoadingOlderMessages(true);
     try {
-      await desk.loadOlderMessages(selectedRoom.id);
+      const ok = await desk.loadOlderMessages(selectedRoom.id);
+      if (!ok) {
+        pendingPrependAnchorRef.current = null;
+      }
+    } catch {
+      pendingPrependAnchorRef.current = null;
     } finally {
       setLoadingOlderMessages(false);
     }
@@ -412,6 +483,14 @@ export function InboxView({
       }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/accept`, { method: 'POST' });
       if (!res.ok) {
+        if (res.status === 409) {
+          const [, detail] = await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId, { force: true })]);
+          if (detail?.room.assignedAdminId === me.id) {
+            setLineTab('mine');
+            toast.success(`รับแชตคุณ ${customerName} เข้า "แชตของฉัน" แล้ว`);
+            return;
+          }
+        }
         const err = await res.json().catch(() => ({}));
         toast.error(err.error || 'รับแชตไม่สำเร็จ กรุณาลองใหม่');
         return;
@@ -442,6 +521,14 @@ export function InboxView({
       }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/resolve`, { method: 'POST' });
       if (!res.ok) {
+        if (res.status === 404 || res.status === 409) {
+          const [, detail] = await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId, { force: true })]);
+          if (detail?.room.status === 'resolved') {
+            setInfoDrawerOpen(false);
+            toast.success('ปิดเคสการสนทนาเรียบร้อยแล้ว');
+            return;
+          }
+        }
         const err = await res.json().catch(() => ({}));
         toast.error(err.error || 'ปิดเคสไม่สำเร็จ กรุณาลองใหม่');
         return;
@@ -522,7 +609,12 @@ export function InboxView({
       const tokens = [adm.displayName, adm.name, adm.username]
         .map((t) => t.trim().toLowerCase())
         .filter(Boolean);
-      if (tokens.some((tok) => lower.includes(`@${tok}`))) {
+      const matched = tokens.some((tok) => {
+        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:^|\\s)@${escaped}(?=\\s|$|[.,!?:;])`, 'i');
+        return re.test(lower);
+      });
+      if (matched) {
         ids.push(adm.id);
       }
     }
@@ -538,15 +630,17 @@ export function InboxView({
       attachmentMime: string;
       attachmentSize: number;
     } | null,
-    targetOverride?: { roomId: string; customerId: string } | null
+    targetOverride?: { roomId: string; customerId: string } | null,
+    isInternalOverride?: boolean
   ) => {
+    if (sendingRef.current) return;
     const roomId = targetOverride?.roomId ?? selectedRoom?.id;
     const customerId = targetOverride?.customerId ?? selectedRoom?.customerId;
     if (!roomId || !customerId) return;
     const text = (contentOverride ?? currentDraft).trim();
     const resolvedImageUrl = imageUrlOverride !== undefined ? imageUrlOverride : currentPendingImage;
     if (!text && !resolvedImageUrl && !attachment) return;
-    const isInternal = effectiveInternalMode;
+    const isInternal = isInternalOverride !== undefined ? isInternalOverride : effectiveInternalMode;
     const mentionedAdminIds = isInternal ? extractMentionedAdminIds(text) : [];
     const clientMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const msgPayload = {
@@ -566,34 +660,44 @@ export function InboxView({
     const targetRoomObj = desk.rooms.find((r) => r.id === roomId);
     const isLineOutbound = targetRoomObj?.channelType === 'line' && !isInternal;
 
-    // Route outbound LINE messages via Stateless Worker REST so Durable Object Hibernation is never blocked by LINE API fetches;
-    // route Web Chat & internal notes via WebSocket 20:1 billing with ack confirmation (0 Worker Reqs + 0.05 DO req).
-    if (!isLineOutbound) {
+    const restoreDraftOnFail = () => {
       if (contentOverride === undefined) {
-        setCurrentDraft('');
-        setCurrentPendingImage(null);
+        if (text) setDraftsByRoom((prev) => ({ ...prev, [roomId]: text }));
+        if (resolvedImageUrl) setPendingImageByRoom((prev) => ({ ...prev, [roomId]: resolvedImageUrl }));
+      }
+    };
+    const clearDraftForTarget = () => {
+      if (contentOverride === undefined) {
+        setDraftsByRoom((prev) => ({ ...prev, [roomId]: '' }));
+        setPendingImageByRoom((prev) => ({ ...prev, [roomId]: null }));
         setShowCannedMenu(false);
+        setCannedDismissedDraft(null);
       }
-      const wsAck = await desk.sendWsAction({
-        type: 'message:send',
-        roomId,
-        customerId,
-        ...msgPayload,
-      });
-      if (wsAck) {
-        if (!wsAck.ok) {
-          if (contentOverride === undefined && text) setCurrentDraft(text);
-          toast.error(wsAck.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
-        }
-        return;
-      }
-      // WS disconnected/timed out -> fall back to REST below
-    } else if (contentOverride === undefined) {
-      setCurrentDraft('');
-      setCurrentPendingImage(null);
-      setShowCannedMenu(false);
-    }
+    };
+
+    sendingRef.current = true;
     try {
+      // Route outbound LINE messages via Stateless Worker REST so Durable Object Hibernation is never blocked by LINE API fetches;
+      // route Web Chat & internal notes via WebSocket 20:1 billing with ack confirmation (0 Worker Reqs + 0.05 DO req).
+      if (!isLineOutbound) {
+        clearDraftForTarget();
+        const wsAck = await desk.sendWsAction({
+          type: 'message:send',
+          roomId,
+          customerId,
+          ...msgPayload,
+        });
+        if (wsAck) {
+          if (!wsAck.ok) {
+            restoreDraftOnFail();
+            toast.error(wsAck.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
+          }
+          return;
+        }
+        // WS disconnected/timed out -> fall back to REST below
+      } else {
+        clearDraftForTarget();
+      }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -601,7 +705,7 @@ export function InboxView({
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        if (contentOverride === undefined && text) setCurrentDraft(text);
+        restoreDraftOnFail();
         toast.error(err.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
         return;
       }
@@ -613,13 +717,16 @@ export function InboxView({
         await Promise.all([desk.loadRoomDetail(roomId, { force: true }), desk.refreshRooms()]);
       }
     } catch {
-      if (contentOverride === undefined && text) setCurrentDraft(text);
+      restoreDraftOnFail();
       toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถส่งข้อความได้');
+    } finally {
+      sendingRef.current = false;
     }
   };
 
   const handleInsertMention = (adm: Admin) => {
     const replaced = currentDraft.replace(/(^|\s)@([^\s@]*)$/, `$1@${adm.displayName} `);
+    setMentionDismissedDraft(null);
     setCurrentDraft(replaced);
   };
 
@@ -627,34 +734,28 @@ export function InboxView({
     const target =
       targetOverride ?? (selectedRoom ? { roomId: selectedRoom.id, customerId: selectedRoom.customerId } : null);
     if (!target) return;
+    const capturedInternal = effectiveInternalMode;
+    const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+    if (!allowedMimes.has(file.type.toLowerCase())) {
+      toast.error('อนุญาตเฉพาะรูปภาพ JPG, PNG, WebP หรือ GIF เท่านั้น');
+      return;
+    }
     setUploading(true);
     try {
       const targetRoomObj = desk.rooms.find((r) => r.id === target.roomId);
-      const isLineImage =
-        targetRoomObj?.channelType === 'line' && file.type.toLowerCase().startsWith('image/');
+      const isLineImage = targetRoomObj?.channelType === 'line';
       const uploadFile = isLineImage ? await prepareImageForLine(file) : file;
+      if (uploadFile.size > 5 * 1024 * 1024) {
+        throw new Error('ขนาดรูปภาพเกินกำหนด (สูงสุด 5MB)');
+      }
       const fd = new FormData();
       fd.append('file', uploadFile);
       const res = await desk.authFetch('/api/uploads', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'อัปโหลดไฟล์ไม่สำเร็จ');
-      if (data.isImage) {
-        await handleSendMessage('', data.url, null, target);
-      } else {
-        await handleSendMessage(
-          '',
-          null,
-          {
-            attachmentUrl: data.url,
-            attachmentName: data.originalName || uploadFile.name,
-            attachmentMime: data.mimeType || uploadFile.type || 'application/octet-stream',
-            attachmentSize: data.size || uploadFile.size,
-          },
-          target
-        );
-      }
+      if (!res.ok) throw new Error(data.error || 'อัปโหลดรูปภาพไม่สำเร็จ');
+      await handleSendMessage('', data.url, null, target, capturedInternal);
     } catch (err: any) {
-      toast.error(err.message || 'อัปโหลดไฟล์ไม่สำเร็จ');
+      toast.error(err.message || 'อัปโหลดรูปภาพไม่สำเร็จ');
     } finally {
       setUploading(false);
     }
@@ -848,10 +949,10 @@ export function InboxView({
       >
         <div className="p-3 border-b border-border space-y-2.5">
           {/* LINE OA Multi-Chat Tabs */}
-          <div className={cn('grid gap-1 p-1 rounded-lg bg-secondary/80', compactMode ? 'grid-cols-2' : 'grid-cols-4')}>
+          <div className={cn('grid gap-0.5 sm:gap-1 p-1 rounded-lg bg-secondary/80', compactMode ? 'grid-cols-2' : 'grid-cols-4')}>
             {[
               { id: 'mine', label: 'ของฉัน', count: counts.mine, alert: counts.mineUnread > 0 },
-              { id: 'queued', label: 'รอรับแชต', count: counts.queued, alert: counts.queued > 0 },
+              { id: 'queued', label: 'รอคิว', fullLabel: 'รอรับแชต', count: counts.queued, alert: counts.queued > 0 },
               { id: 'team', label: 'ทีม', count: counts.team, alert: false },
               { id: 'resolved', label: 'ปิดแล้ว', count: counts.resolved, alert: false },
             ].map((tab) => (
@@ -860,14 +961,21 @@ export function InboxView({
                 type="button"
                 onClick={() => setLineTab(tab.id as LineTab)}
                 className={cn(
-                  'min-h-[36px] md:min-h-[32px] px-1.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap flex items-center justify-center gap-1 cursor-pointer',
+                  'min-h-[36px] md:min-h-[32px] px-1 py-1 rounded-md text-[11px] lg:text-xs font-medium transition-colors whitespace-nowrap flex items-center justify-center gap-0.5 lg:gap-1 cursor-pointer min-w-0',
                   lineTab === tab.id ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
                 )}
               >
-                <span>{tab.label}</span>
+                {tab.fullLabel ? (
+                  <>
+                    <span className="md:hidden lg:inline">{tab.fullLabel}</span>
+                    <span className="hidden md:inline lg:hidden">{tab.label}</span>
+                  </>
+                ) : (
+                  <span>{tab.label}</span>
+                )}
                 <span
                   className={cn(
-                    'font-mono tabular-nums text-[11px]',
+                    'font-mono tabular-nums text-[10.5px] lg:text-[11px]',
                     tab.alert ? 'text-primary font-semibold' : 'opacity-70'
                   )}
                 >
@@ -1136,7 +1244,7 @@ export function InboxView({
                     )}
                   </Button>
 
-                  {canManageTags && !compactMode && (
+                  {!compactMode && (
                     <Button
                       size="icon"
                       variant="ghost"
@@ -1208,6 +1316,7 @@ export function InboxView({
               messages={messages}
               selectedRoomId={selectedRoom.id}
               messagesEndRef={messagesEndRef}
+              scrollContainerRef={timelineScrollRef}
               onOpenLightbox={setLightboxUrl}
               onTagBubble={canEditCustomers ? handleTagBubble : undefined}
               onRetryLineMessage={handleRetryLineMessage}
@@ -1524,7 +1633,7 @@ export function InboxView({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
@@ -1538,6 +1647,8 @@ export function InboxView({
                       <Textarea
                         value={currentDraft}
                         onChange={(e) => {
+                          setMentionDismissedDraft(null);
+                          setCannedDismissedDraft(null);
                           setCurrentDraft(e.target.value);
                         }}
                         onKeyDown={(e) => {
@@ -1560,6 +1671,7 @@ export function InboxView({
                             }
                             if (e.key === 'Escape') {
                               e.preventDefault();
+                              setMentionDismissedDraft(currentDraft);
                               return;
                             }
                           }
@@ -1593,6 +1705,7 @@ export function InboxView({
                             if (e.key === 'Escape') {
                               e.preventDefault();
                               setShowCannedMenu(false);
+                              setCannedDismissedDraft(currentDraft);
                               return;
                             }
                           }
@@ -1604,7 +1717,7 @@ export function InboxView({
                         rows={2}
                         placeholder={
                           uploading
-                            ? 'กำลังอัปโหลดไฟล์...'
+                            ? 'กำลังอัปโหลดรูปภาพ...'
                             : effectiveInternalMode
                               ? 'พิมพ์โน้ตภายในถึงทีมงาน... (พิมพ์ @ เพื่อเรียกเพื่อนร่วมทีม)'
                               : `พิมพ์ข้อความตอบในนาม "${me.displayName}"... (พิมพ์ / เพื่อใช้ตอบด่วน)`
@@ -1619,17 +1732,20 @@ export function InboxView({
                             type="button"
                             disabled={uploading}
                             onClick={() => fileInputRef.current?.click()}
-                            title="แนบรูปภาพ หรือเอกสาร PDF/Word/Excel/ZIP (สูงสุด 5MB)"
+                            title="แนบรูปภาพ JPG, PNG, WebP หรือ GIF (สูงสุด 5MB)"
                             className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-border bg-card hover:bg-secondary text-xs font-medium text-foreground transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                           >
                             <Paperclip className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            <span>แนบรูป/ไฟล์</span>
+                            <span>แนบรูปภาพ</span>
                           </button>
 
                           {!effectiveInternalMode && (
                             <button
                               type="button"
-                              onClick={() => setShowCannedMenu((v) => !v)}
+                              onClick={() => {
+                                setCannedDismissedDraft(null);
+                                setShowCannedMenu((v) => !v);
+                              }}
                               title="เลือกข้อความตอบกลับด่วน หรือพิมพ์ / ในช่องข้อความ"
                               className={cn(
                                 'inline-flex items-center gap-1 sm:gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg border text-[11px] sm:text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
@@ -1717,6 +1833,9 @@ export function InboxView({
           onClick={() => setInfoDrawerOpen(false)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="ข้อมูลลูกค้าและเครื่องมือแชท"
             className="w-full md:w-[360px] max-h-[85vh] md:max-h-full bg-card border-t md:border-t-0 md:border-l border-border rounded-t-3xl md:rounded-none flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
@@ -1751,7 +1870,7 @@ export function InboxView({
                 onOpenHandoff={openHandoffDialog}
                 onOpenResolve={handleOpenResolveFromContext}
                 onToggleTag={handleToggleTag}
-                onOpenEditCustomer={() => openContactEditor()}
+                onOpenEditCustomer={canEditCustomers ? () => openContactEditor() : undefined}
                 onSendLineContactForm={handleSendLineContactForm}
                 sendingLineForm={sendingLineForm}
               />
@@ -1820,7 +1939,7 @@ export function InboxView({
         open={resolveConfirmOpen}
         onClose={() => setResolveConfirmOpen(false)}
         title="ยืนยันปิดเคสการสนทนา"
-        description="เมื่อปิดเคสแล้ว ลูกค้าจะเห็นแบบสอบถามประเมินความพึงพอใจ และไม่สามารถพิมพ์ต่อในรอบเดิมได้"
+        description="เมื่อปิดเคสแล้ว ห้องแชตจะย้ายไปอยู่ในแท็บ &quot;ปิดแล้ว&quot; และลูกค้าสามารถกดเริ่มแชตรอบใหม่ได้หากมีคำถามเพิ่มเติม"
       >
         <div className="space-y-4">
           <p className="text-sm text-foreground">

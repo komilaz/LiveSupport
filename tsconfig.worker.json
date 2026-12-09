@@ -15,7 +15,6 @@
   "include": [
     "worker-configuration.d.ts",
     "workers/**/*.ts",
-    "server/widgetBundle.ts",
     "src/shared/**/*.ts"
   ]
 }

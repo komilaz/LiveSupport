@@ -524,9 +524,11 @@ export function useLiveDesk(params: {
       const cid = room.customerId;
       const existing = messagesByCustomerRef.current[cid] || [];
       if (existing.length === 0) return false;
-      const oldestTs = existing[0].createdAt;
+      const oldest = existing[0];
+      const oldestTs = oldest.createdAt;
+      const oldestId = oldest.id || '';
       const res = await authFetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/messages?before=${encodeURIComponent(String(oldestTs))}&limit=50`
+        `/api/rooms/${encodeURIComponent(roomId)}/messages?before=${encodeURIComponent(String(oldestTs))}${oldestId ? `&beforeId=${encodeURIComponent(oldestId)}` : ''}&limit=50`
       );
       if (!res.ok) return false;
       const data = await safeJson<{ messages?: ChatMessage[]; hasMoreMessages?: boolean }>(res);
@@ -889,15 +891,17 @@ export function useLiveDesk(params: {
               break;
 
             case 'room:handoff_notice':
-              setRooms((prev) =>
-                recomputeQueuePositions(
-                  prev.map((r) =>
-                    r.id === event.room.id
-                      ? { ...event.room, isPinned: r.isPinned, isMuted: mutedRoomIdsRef.current.includes(event.room.id) }
-                      : r
-                  )
-                )
-              );
+              setRooms((prev) => {
+                const exists = prev.some((r) => r.id === event.room.id);
+                const merged: Room = {
+                  ...event.room,
+                  isMuted: mutedRoomIdsRef.current.includes(event.room.id),
+                };
+                const next = exists
+                  ? prev.map((r) => (r.id === event.room.id ? { ...merged, isPinned: r.isPinned } : r))
+                  : [merged, ...prev];
+                return recomputeQueuePositions(next);
+              });
               setMessagesByCustomer((prev) => {
                 const cid = event.systemMessage.customerId;
                 const list = prev[cid] || [];
@@ -920,6 +924,13 @@ export function useLiveDesk(params: {
                   event.roomId
                 );
               }
+              break;
+
+            case 'room:removed':
+              setRooms((prev) => {
+                if (!prev.some((r) => r.id === event.roomId)) return prev;
+                return recomputeQueuePositions(prev.filter((r) => r.id !== event.roomId));
+              });
               break;
 
             case 'admins:updated': {

@@ -521,8 +521,8 @@ await test('POST /api/widget/rooms/:id/csat is permanently removed (returns 404)
   assert.equal(res.status, 404, `Expected 404 after CSAT removal, got ${res.status}`);
 });
 
-// 9. P0-4 R2 Upload & Serve Hardening (Auth required, Magic Bytes, PDF attachment + CSP sandbox, Windows ZIP)
-await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes, PDF attachment + sandbox CSP', async () => {
+// 9. P0-4 & P1-1 R2 Upload & Serve Hardening (Auth required, Magic Bytes, Image-Only Policy, immutable Cache-Control)
+await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes & Image-Only policy', async () => {
   const pngBytes = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
     'base64'
@@ -581,6 +581,7 @@ await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes
   assert.equal(dlImg.headers.get('x-content-type-options'), 'nosniff');
   assert.ok((dlImg.headers.get('content-security-policy') || '').includes('sandbox'));
   assert.ok((dlImg.headers.get('content-type') || '').includes('image/png'));
+  assert.ok((dlImg.headers.get('cache-control') || '').includes('immutable'), 'Immutable cache header missing on chat upload');
   assert.deepEqual(Buffer.from(await dlImg.arrayBuffer()), pngBytes);
 
   // HTTP Range 206 Partial Content (required for iOS/Safari audio & video seeking)
@@ -602,7 +603,7 @@ await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes
   const brandMeta = await upBrand.json();
   assert.ok(brandMeta.url.startsWith('/uploads/branding/'), `Expected /uploads/branding/ prefix, got ${brandMeta.url}`);
 
-  // Valid PDF via Admin Bearer -> MUST be served as Content-Disposition: attachment + sandbox CSP
+  // Non-image uploads (PDF, Audio, ZIP, Video) MUST be rejected with 400 under Image-Only policy
   const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'utf8');
   const fdPdf = new FormData();
   fdPdf.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'receipt.pdf');
@@ -611,16 +612,8 @@ await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes
     headers: { Authorization: `Bearer ${adminToken}` },
     body: fdPdf,
   });
-  assert.equal(upPdf.status, 200);
-  const pdfMeta = await upPdf.json();
-  assert.equal(pdfMeta.isImage, false);
-  const dlPdf = await fetch(`${BASE}${pdfMeta.url}`);
-  assert.equal(dlPdf.status, 200);
-  assert.ok((dlPdf.headers.get('content-disposition') || '').startsWith('attachment'), 'PDF MUST be served as attachment');
-  assert.ok((dlPdf.headers.get('content-security-policy') || '').includes("default-src 'none'"));
-  assert.deepEqual(Buffer.from(await dlPdf.arrayBuffer()), pdfBytes);
+  assert.equal(upPdf.status, 400, `Expected 400 for rejected PDF upload, got ${upPdf.status}`);
 
-  // Audio voice note (valid OggS magic bytes)
   const audioBytes = Buffer.from('OggS\x00\x02test-voice-note-data', 'binary');
   const fdAudio = new FormData();
   fdAudio.append('file', new Blob([audioBytes], { type: 'audio/ogg' }), 'voice.ogg');
@@ -629,13 +622,8 @@ await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes
     headers: { Authorization: `Bearer ${adminToken}` },
     body: fdAudio,
   });
-  assert.equal(upAudio.status, 200);
-  const audioMeta = await upAudio.json();
-  const dlAudio = await fetch(`${BASE}${audioMeta.url}`);
-  assert.equal(dlAudio.status, 200);
-  assert.deepEqual(Buffer.from(await dlAudio.arrayBuffer()), audioBytes);
+  assert.equal(upAudio.status, 400, `Expected 400 for rejected audio upload, got ${upAudio.status}`);
 
-  // Windows ZIP MIME (application/x-zip-compressed) with PK\x03\x04 magic bytes
   const zipBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
   const fdZip = new FormData();
   fdZip.append('file', new Blob([zipBytes], { type: 'application/x-zip-compressed' }), 'bundle.zip');
@@ -644,7 +632,7 @@ await test('POST /api/uploads & GET /uploads/:filename enforce auth, Magic Bytes
     headers: { Authorization: `Bearer ${adminToken}` },
     body: fdZip,
   });
-  assert.equal(upZip.status, 200);
+  assert.equal(upZip.status, 400, `Expected 400 for rejected ZIP upload, got ${upZip.status}`);
 
   // Video upload rejected (keeps shared 10GB free R2 safe)
   const mp4Bytes = Buffer.from('\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom', 'binary');
@@ -673,6 +661,15 @@ await test('GET /api/analytics?range=custom&from=2026-12-01&to=2026-12-07 & CSV/
   assert.ok(typeof data.fromTs === 'number' && typeof data.toTs === 'number' && data.toTs > data.fromTs);
   assert.ok(Array.isArray(data.categoryBreakdown) && data.categoryBreakdown.length >= 4);
   assert.ok(Array.isArray(data.agentWorkload) && data.agentWorkload.length >= 4);
+
+  // Verify range=7d returns daily granularity (P0-6)
+  const res7d = await fetch(`${BASE}/api/analytics?range=7d`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(res7d.status, 200);
+  const data7d = await res7d.json();
+  assert.equal(data7d.volumeGranularity, 'day');
+  assert.equal(data7d.hourlyVolume.length, 7);
 
   // CSV export (check raw bytes for UTF-8 BOM EF BB BF)
   const csvRes = await fetch(`${BASE}/api/analytics/export?format=csv&range=all`, {
@@ -827,6 +824,68 @@ await test('RBAC (FAQ gate + category-scoped customer history), session rotation
     })
   ).json();
   assert.equal(mute2.isMuted, false);
+
+  // Verify Pin works for regular admin WITHOUT canManageTags (P2-10) & empty categoryIds sees 0 rooms/customers (P0-4)
+  const noCatUname = `nocat_${String(Date.now()).slice(-6)}`;
+  const noCatCreate = await (
+    await fetch(`${BASE}/api/admins`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        username: noCatUname,
+        name: 'NoCat Admin',
+        displayName: 'ไม่มีหมวด',
+        role: 'Tester',
+        accountRole: 'admin',
+        password: 'password123',
+        categoryIds: [],
+        permissions: { canViewAllCategories: false, canManageTags: false },
+      }),
+    })
+  ).json();
+  const noCatTok = (
+    await (
+      await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: noCatUname, password: 'password123' }),
+      })
+    ).json()
+  ).token;
+  const emptyRooms = await (await fetch(`${BASE}/api/rooms`, { headers: { Authorization: `Bearer ${noCatTok}` } })).json();
+  const emptyCusts = await (await fetch(`${BASE}/api/customers`, { headers: { Authorization: `Bearer ${noCatTok}` } })).json();
+  assert.equal(emptyRooms.length, 0, 'Admin with categoryIds=[] & !canViewAllCategories must see 0 rooms');
+  assert.equal(emptyCusts.length, 0, 'Admin with categoryIds=[] & !canViewAllCategories must see 0 customers');
+  const patchDeny = await fetch(`${BASE}/api/customers/cust_somchai`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${noCatTok}` },
+    body: JSON.stringify({ firstName: 'ShouldFail', phone: '0812345678' }),
+  });
+  assert.equal(patchDeny.status, 403, `Expected 403 on PATCH /api/customers/:id for zero-category admin, got ${patchDeny.status}`);
+
+  await fetch(`${BASE}/api/admins/${encodeURIComponent(noCatCreate.id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+    body: JSON.stringify({ permissions: { canViewAllCategories: true, canManageTags: false } }),
+  });
+  const canPinTok = (
+    await (
+      await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: noCatUname, password: 'password123' }),
+      })
+    ).json()
+  ).token;
+  const unlockedPin = await fetch(`${BASE}/api/rooms/${encodeURIComponent(freshRoomId)}/pin`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${canPinTok}` },
+  });
+  assert.equal(unlockedPin.status, 200, `Expected Pin unlocked without canManageTags, got ${unlockedPin.status}`);
+  await fetch(`${BASE}/api/admins/${encodeURIComponent(noCatCreate.id)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
 
   // Superadmin Customer full history
   const histRes = await fetch(`${BASE}/api/customers/cust_somchai/history`, {

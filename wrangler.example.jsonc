@@ -71,7 +71,8 @@
       ],
       "vars": {
         "DEMO_HOST": "demo-staging.yourdomain.com",
-        "PUBLIC_CHAT_ORIGIN": "https://staging.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://staging.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-staging.yourdomain.com"
         // Optional Cloudflare Turnstile on Admin Login:
         // "TURNSTILE_SITE_KEY": "REPLACE_WITH_TURNSTILE_SITE_KEY",
         // "TURNSTILE_HOSTNAMES": "staging.yourdomain.com"
@@ -88,6 +89,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -103,7 +109,8 @@
         { "pattern": "chat1.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat1.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat1.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat1.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -117,6 +124,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -132,7 +144,8 @@
         { "pattern": "chat2.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat2.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat2.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat2.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -146,6 +159,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -161,7 +179,8 @@
         { "pattern": "chat3.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat3.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat3.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat3.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -175,6 +194,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -190,7 +214,8 @@
         { "pattern": "chat4.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat4.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat4.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat4.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -204,6 +229,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -219,7 +249,8 @@
         { "pattern": "chat5.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat5.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat5.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat5.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -233,6 +264,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
@@ -248,7 +284,8 @@
         { "pattern": "chat6.yourdomain.com", "custom_domain": true }
       ],
       "vars": {
-        "PUBLIC_CHAT_ORIGIN": "https://chat6.yourdomain.com"
+        "PUBLIC_CHAT_ORIGIN": "https://chat6.yourdomain.com",
+        "PUBLIC_MEDIA_ORIGIN": "https://media-chat6.yourdomain.com"
       },
       "d1_databases": [
         {
@@ -262,6 +299,11 @@
       "durable_objects": {
         "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
       },
+      // Optional Phase C Cloudflare Queue (create per-site isolated queue via `npx wrangler queues create zzchat-<site>-line-queue`):
+      // "queues": {
+      //   "producers": [{ "binding": "LINE_QUEUE", "queue": "zzchat-<site>-line-queue" }],
+      //   "consumers": [{ "queue": "zzchat-<site>-line-queue", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+      // },
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,

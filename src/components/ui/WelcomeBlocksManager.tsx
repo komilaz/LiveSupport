@@ -99,6 +99,8 @@ export function WelcomeBlocksManager({
         onChange(merged);
         toast.success(`เพิ่มรูปภาพ ${added.length} รายการแล้ว (กดบันทึกเพื่อปรับใช้)`);
       }
+    } catch {
+      toast.error('อัปโหลดรูปภาพไม่สำเร็จ กรุณาลองใหม่');
     } finally {
       setUploadingCount(0);
     }

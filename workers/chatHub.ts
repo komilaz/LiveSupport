@@ -36,16 +36,19 @@ import {
   listCategories,
   listFaqs,
   listLineChannels,
-  listOpenRooms,
   listRoomsByCustomer,
   listTags,
-  markRoomReadIfUnread,
+  markRoomReadAndFetchLineToken,
   resolveRoom,
   sanitizeLineChannelForAdmin,
   sanitizeRoomForCustomer,
   saveMessage,
 } from './db.ts';
-import { markLineRoomAsReadAsync, sendLineLoadingAnimationAsync } from './lineService.ts';
+import {
+  sendLineLoadingAnimationAsync,
+  sendLineMarkAsReadWithToken,
+  type DirectLineTokenCache,
+} from './lineService.ts';
 
 const MAX_WS_FRAME_BYTES = 64 * 1024; // 64 KiB max frame size
 const HOT_CACHE_TTL_MS = 5 * 60 * 1000; // 5-min DO SQLite hot read cache (invalidated immediately on mutations)
@@ -57,6 +60,7 @@ interface PendingSocketMeta {
   channel: WsChannel;
   cookieToken: string | null;
   originValid: boolean;
+  expectedRoomId?: string | null;
 }
 
 interface AdminSocketMeta {
@@ -130,6 +134,7 @@ export class ChatHub extends DurableObject<Env> {
             expires_at INTEGER NOT NULL
           )
         `);
+        this.ctx.storage.sql.exec('DELETE FROM kv_cache WHERE expires_at <= ?', Date.now());
       } catch {
         // Ignore if SQLite storage is unavailable in legacy test harness
       }
@@ -172,6 +177,11 @@ export class ChatHub extends DurableObject<Env> {
     } catch {
       // Ignore cache write failure
     }
+  }
+
+  private cacheSetIfMissingOrStale<T>(key: string, value: T, ttlMs = HOT_CACHE_TTL_MS): void {
+    if (this.cacheGet<T>(key) !== null) return;
+    this.cacheSet(key, value, ttlMs);
   }
 
   private cacheDeletePrefix(prefix: string): void {
@@ -240,6 +250,20 @@ export class ChatHub extends DurableObject<Env> {
     return (e.PUBLIC_CHAT_ORIGIN || '').trim().replace(/\/+$/, '');
   }
 
+  private getPublicMediaOrigin(): string {
+    const e = this.env as unknown as Record<string, string | undefined>;
+    return (e.PUBLIC_MEDIA_ORIGIN || '').trim().replace(/\/+$/, '');
+  }
+
+  private getDirectTokenCache(): DirectLineTokenCache {
+    return {
+      getToken: (key: string) => this.cacheGet<string>(`line_tok:${key}`),
+      setToken: (key: string, token: string, ttlMs: number) => {
+        this.cacheSet(`line_tok:${key}`, token, Math.max(30_000, ttlMs));
+      },
+    };
+  }
+
   async fetch(request: Request): Promise<Response> {
     const upgradeHeader = request.headers.get('Upgrade');
     if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
@@ -265,8 +289,10 @@ export class ChatHub extends DurableObject<Env> {
     const cookieToken = channel === 'admin' ? parseCookieToken(request.headers.get('Cookie')) : null;
     const tags: string[] = [channel];
     const roomHint = url.searchParams.get('roomId');
+    let expectedRoomId: string | null = null;
     if (channel === 'widget') {
       if (roomHint && /^[a-zA-Z0-9_-]{4,80}$/.test(roomHint)) {
+        expectedRoomId = roomHint;
         tags.push(`room:${roomHint}`);
       } else {
         tags.push('widget-unindexed');
@@ -274,7 +300,7 @@ export class ChatHub extends DurableObject<Env> {
     }
 
     this.ctx.acceptWebSocket(server, tags);
-    const initialMeta: PendingSocketMeta = { role: 'pending', channel, cookieToken, originValid };
+    const initialMeta: PendingSocketMeta = { role: 'pending', channel, cookieToken, originValid, expectedRoomId };
     server.serializeAttachment(initialMeta);
 
     return new Response(null, { status: 101, webSocket: client });
@@ -478,10 +504,10 @@ export class ChatHub extends DurableObject<Env> {
         ws.serializeAttachment(adminMeta);
 
         const initBundle = await getAdminInitBundle(db, admin, this.getPublicOrigin());
-        // Warm DO SQLite hot cache directly from the single init batch (0 extra D1 queries!)
-        this.cacheSet('admins', initBundle.admins, HOT_CACHE_TTL_MS);
-        this.cacheSet('site_settings', initBundle.siteSettings, HOT_CACHE_TTL_MS);
-        this.cacheSet(
+        // Warm DO SQLite hot cache only when empty or expired (avoids redundant SQLite writes on reconnects)
+        this.cacheSetIfMissingOrStale('admins', initBundle.admins, HOT_CACHE_TTL_MS);
+        this.cacheSetIfMissingOrStale('site_settings', initBundle.siteSettings, HOT_CACHE_TTL_MS);
+        this.cacheSetIfMissingOrStale(
           'public_faqs',
           initBundle.faqs.filter((f) => f.isActive),
           HOT_CACHE_TTL_MS
@@ -506,6 +532,13 @@ export class ChatHub extends DurableObject<Env> {
         const verified = await verifyCustomerSessionToken(secret, event.sessionToken);
         if (!verified || verified.rid !== event.roomId || verified.cid !== event.customerId) {
           this.closeUnauthorized(ws, 'ไม่สามารถยืนยันตัวตนเซสชันแชตได้ กรุณาเริ่มเซสชันใหม่');
+          return;
+        }
+        if (
+          (currentMeta.role === 'pending' && currentMeta.expectedRoomId && currentMeta.expectedRoomId !== event.roomId) ||
+          (currentMeta.role === 'customer' && currentMeta.roomId !== event.roomId)
+        ) {
+          this.closeUnauthorized(ws, 'รหัสห้องแชตไม่ตรงกับการเชื่อมต่อ กรุณาเชื่อมต่อใหม่');
           return;
         }
 
@@ -547,8 +580,12 @@ export class ChatHub extends DurableObject<Env> {
         const content = (event.content || '').trim();
         const imageUrl = event.imageUrl ?? null;
         const attachmentUrl = event.attachmentUrl ?? null;
-        if (!content && !imageUrl && !attachmentUrl) {
-          this.sendAck(ws, event.requestId, { ok: false, error: 'กรุณาระบุข้อความหรือไฟล์แนบ' });
+        if (attachmentUrl) {
+          this.sendAck(ws, event.requestId, { ok: false, error: 'ระบบรองรับเฉพาะการส่งข้อความและรูปภาพเท่านั้น' });
+          return;
+        }
+        if (!content && !imageUrl) {
+          this.sendAck(ws, event.requestId, { ok: false, error: 'กรุณาระบุข้อความหรือรูปภาพ' });
           return;
         }
         const room = await getRoomById(db, event.roomId);
@@ -564,6 +601,10 @@ export class ChatHub extends DurableObject<Env> {
             this.send(ws, { type: 'error', message: 'ไม่มีสิทธิ์ส่งข้อความในห้องแชตนี้' });
             return;
           }
+          if (room.channelType === 'line' && !event.isInternal) {
+            this.sendAck(ws, event.requestId, { ok: false, error: 'ข้อความตอบกลับลูกค้า LINE OA ต้องส่งผ่าน REST API' });
+            return;
+          }
           const saved = await saveMessage(db, {
             id: event.clientMessageId,
             roomId: room.id,
@@ -573,15 +614,16 @@ export class ChatHub extends DurableObject<Env> {
             senderName: getCustomerVisibleAdminName(admin),
             content,
             imageUrl,
-            attachmentUrl,
-            attachmentName: event.attachmentName ?? null,
-            attachmentMime: event.attachmentMime ?? null,
-            attachmentSize: event.attachmentSize ?? null,
+            attachmentUrl: null,
+            attachmentName: null,
+            attachmentMime: null,
+            attachmentSize: null,
             isInternal: Boolean(event.isInternal),
             mentionedAdminIds: Array.isArray(event.mentionedAdminIds) ? event.mentionedAdminIds : [],
             channelType: room.channelType || 'web',
             skipAdminLookup: true,
             preloadedRoom: room,
+            publicMediaOrigin: this.getPublicMediaOrigin(),
           });
           await this.notifyMessageCreated(saved.message, saved.room);
           this.sendAck(ws, event.requestId, { ok: true, room: saved.room, message: saved.message });
@@ -593,6 +635,10 @@ export class ChatHub extends DurableObject<Env> {
           return;
         }
         if (room.status === 'resolved') {
+          this.sendAck(ws, event.requestId, {
+            ok: false,
+            error: 'เคสนี้ปิดการสนทนาแล้ว กรุณากดเริ่มการสนทนารอบใหม่',
+          });
           this.send(ws, {
             type: 'error',
             code: 'ROOM_RESOLVED',
@@ -609,15 +655,21 @@ export class ChatHub extends DurableObject<Env> {
           senderName: room.customer?.fullName || event.senderName || 'ลูกค้า',
           content,
           imageUrl,
-          attachmentUrl,
-          attachmentName: event.attachmentName ?? null,
-          attachmentMime: event.attachmentMime ?? null,
-          attachmentSize: event.attachmentSize ?? null,
+          attachmentUrl: null,
+          attachmentName: null,
+          attachmentMime: null,
+          attachmentSize: null,
           isInternal: false,
           mentionedAdminIds: [],
           preloadedRoom: room,
+          publicMediaOrigin: this.getPublicMediaOrigin(),
         });
         await this.notifyMessageCreated(saved.message, saved.room);
+        this.sendAck(ws, event.requestId, {
+          ok: true,
+          room: sanitizeRoomForCustomer(saved.room),
+          message: saved.message,
+        });
         return;
       }
 
@@ -641,11 +693,28 @@ export class ChatHub extends DurableObject<Env> {
         }
         await this.notifyRoomAction(result.systemMessage, result.room);
         this.sendAck(ws, event.requestId, { ok: true, room: result.room, message: result.systemMessage });
-        // Free 0-quota LINE Loading Animation when admin accepts a LINE chat!
+        // Free 0-quota LINE Loading Animation when admin accepts a LINE chat (offload to Queue when bound so DO hibernates immediately!)
         if (result.room.channelType === 'line' && result.room.lineChannelId && result.room.customer?.lineUserId) {
-          this.ctx.waitUntil(
-            sendLineLoadingAnimationAsync(this.env, result.room.lineChannelId, result.room.customer.lineUserId, 15)
-          );
+          if (this.env.LINE_QUEUE) {
+            this.ctx.waitUntil(
+              this.env.LINE_QUEUE.send({
+                kind: 'line_loading_animation',
+                lineChannelId: result.room.lineChannelId,
+                lineUserId: result.room.customer.lineUserId,
+                loadingSeconds: 15,
+              }).catch(() => {})
+            );
+          } else {
+            this.ctx.waitUntil(
+              sendLineLoadingAnimationAsync(
+                this.env,
+                result.room.lineChannelId,
+                result.room.customer.lineUserId,
+                15,
+                this.getDirectTokenCache()
+              )
+            );
+          }
         }
         return;
       }
@@ -707,13 +776,29 @@ export class ChatHub extends DurableObject<Env> {
         if (!admin) return;
         const targetRoom = await getRoomById(db, event.roomId);
         if (!targetRoom || !canAdminAccessRoom(admin, targetRoom)) return;
-        // Free 0-quota LINE Mark as Read API (fires at most once per customer turn when token is present)
-        if (targetRoom.channelType === 'line') {
-          this.ctx.waitUntil(markLineRoomAsReadAsync(this.env, targetRoom.id));
+        const readRes = await markRoomReadAndFetchLineToken(db, event.roomId);
+        // Free 0-quota LINE Mark as Read API (offload to Queue when bound so DO never self-RPCs or blocks hibernation!)
+        if (targetRoom.channelType === 'line' && readRes.markAsReadToken && readRes.lineChannelId) {
+          if (this.env.LINE_QUEUE) {
+            this.ctx.waitUntil(
+              this.env.LINE_QUEUE.send({
+                kind: 'line_mark_read',
+                lineChannelId: readRes.lineChannelId,
+                markAsReadToken: readRes.markAsReadToken,
+              }).catch(() => {})
+            );
+          } else {
+            this.ctx.waitUntil(
+              sendLineMarkAsReadWithToken(
+                this.env,
+                readRes.lineChannelId,
+                readRes.markAsReadToken,
+                this.getDirectTokenCache()
+              )
+            );
+          }
         }
-        if (targetRoom.unreadByAdmin <= 0) return;
-        const changed = await markRoomReadIfUnread(db, event.roomId);
-        if (changed) {
+        if (readRes.changed && targetRoom.unreadByAdmin > 0) {
           await this.broadcastRoomUpdated({ ...targetRoom, unreadByAdmin: 0 });
         }
         return;
@@ -757,24 +842,25 @@ export class ChatHub extends DurableObject<Env> {
     }
   }
 
-  // Only updates customer sockets whose room is currently `queued` (never spams active customers or scans 150 resolved rooms!)
+  // Lightweight queued position sync (1 index-backed SELECT id query, zero customer/admin joins)
   private async broadcastQueuedCustomersPosition(): Promise<void> {
     const customerSockets = this.getCandidateCustomerSockets();
     if (customerSockets.length === 0) return;
 
-    const openRooms = await listOpenRooms(this.env.DB);
-    const queuedMap = new Map<string, Room>();
-    for (const r of openRooms) {
-      if (r.status === 'queued') {
-        queuedMap.set(r.id, r);
-      }
+    const { results } = await this.env.DB.prepare(
+      "SELECT id FROM rooms WHERE status = 'queued' ORDER BY created_at ASC, id ASC"
+    ).all<{ id: string }>();
+    if (!results || results.length === 0) return;
+
+    const posMap = new Map<string, number>();
+    for (let i = 0; i < results.length; i++) {
+      posMap.set(String(results[i].id), i + 1);
     }
-    if (queuedMap.size === 0) return;
 
     for (const { ws, meta } of customerSockets) {
-      const queuedRoom = queuedMap.get(meta.roomId);
-      if (queuedRoom) {
-        this.send(ws, { type: 'room:updated', room: sanitizeRoomForCustomer(queuedRoom) });
+      const pos = posMap.get(meta.roomId);
+      if (pos !== undefined) {
+        this.send(ws, { type: 'queue:position', roomId: meta.roomId, queuePosition: pos });
       }
     }
   }
@@ -794,6 +880,30 @@ export class ChatHub extends DurableObject<Env> {
         this.closeUnauthorized(ws, 'สิทธิ์หรือรหัสผ่านของคุณถูกเปลี่ยนแปลง กรุณาเข้าสู่ระบบใหม่');
       }
     }
+  }
+
+  async notifyRoomUpdatedToAdmins(room: Room): Promise<void> {
+    const adminSockets = this.getCandidateAdminSockets();
+    if (adminSockets.length === 0) return;
+    const admins = await this.getCachedAdmins();
+    const adminsMap = new Map(admins.map((a) => [a.id, a]));
+    for (const { ws, meta } of adminSockets) {
+      const admin = adminsMap.get(meta.adminId);
+      if (admin && canAdminAccessRoom(admin, room)) {
+        this.send(ws, { type: 'room:updated', room });
+      }
+    }
+  }
+
+  async notifyRoomsRequeued(roomIds: string[]): Promise<void> {
+    if (!roomIds || roomIds.length === 0) return;
+    for (const roomId of roomIds) {
+      const room = await getRoomById(this.env.DB, roomId);
+      if (room) {
+        await this.broadcastRoomUpdated(room, true);
+      }
+    }
+    await this.broadcastQueuedCustomersPosition();
   }
 
   // Delta-only queue update: sends 1 single changed room (~1-2 KB) instead of 150-200 rooms (~200 KB)!
@@ -990,7 +1100,8 @@ export class ChatHub extends DurableObject<Env> {
 
     for (const { ws, meta } of adminSockets) {
       const recipient = adminsMap.get(meta.adminId);
-      if (recipient && canAdminAccessRoom(recipient, result.room)) {
+      if (!recipient) continue;
+      if (canAdminAccessRoom(recipient, result.room)) {
         this.send(ws, {
           type: 'room:handoff_notice',
           roomId: result.room.id,
@@ -998,6 +1109,8 @@ export class ChatHub extends DurableObject<Env> {
           room: result.room,
           systemMessage: result.systemMessage,
         });
+      } else {
+        this.send(ws, { type: 'room:removed', roomId: result.room.id });
       }
     }
 

@@ -32,7 +32,7 @@ export function buildWidgetScript(): string {
   // Store only opaque signed sessionToken (never raw customer PII)
   var STORAGE_KEY = 'zzchat_widget_token_v2';
   var SETTINGS_CACHE_KEY = 'zzchat_widget_settings_v1:' + originUrl;
-  var SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+  var SETTINGS_CACHE_TTL_MS = 10 * 60 * 1000;
   try { localStorage.removeItem('edgedesk_widget_session_v1'); } catch (e) {}
 
   var rawBoot = window.__ZZCHAT_BOOTSTRAP__ || window.__EDGEDESK_BOOTSTRAP__;
@@ -40,7 +40,7 @@ export function buildWidgetScript(): string {
 
   function readCachedSiteSettings() {
     try {
-      var raw = sessionStorage.getItem(SETTINGS_CACHE_KEY);
+      var raw = localStorage.getItem(SETTINGS_CACHE_KEY);
       if (!raw) return null;
       var parsed = JSON.parse(raw);
       if (parsed && typeof parsed.ts === 'number' && Date.now() - parsed.ts < SETTINGS_CACHE_TTL_MS && parsed.data && parsed.data.siteName) {
@@ -53,7 +53,7 @@ export function buildWidgetScript(): string {
   function writeCachedSiteSettings(data) {
     if (!data || typeof data !== 'object' || !data.siteName) return;
     try {
-      sessionStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+      localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
     } catch (e) {}
   }
 
@@ -125,22 +125,62 @@ export function buildWidgetScript(): string {
   var host = document.createElement('div');
   host.id = 'zzchat-widget-host';
   host.style.all = 'initial';
-  if (isMounted) {
-    host.style.display = 'block';
-    host.style.position = 'relative';
-    host.style.width = '100%';
-    host.style.height = '100%';
-    host.style.minHeight = '460px';
-  } else {
-    host.style.display = 'block';
-    host.style.position = 'fixed';
-    host.style.zIndex = '2147483000';
-    host.style.bottom = '20px';
-    host.style.right = '20px';
+  function applyHostContainerStyles(mounted) {
+    if (mounted) {
+      host.style.display = 'block';
+      host.style.position = 'relative';
+      host.style.width = '100%';
+      host.style.height = '100%';
+      host.style.minHeight = '460px';
+      host.style.zIndex = '';
+      host.style.bottom = '';
+      host.style.right = '';
+    } else {
+      host.style.display = 'block';
+      host.style.position = 'fixed';
+      host.style.zIndex = '2147483000';
+      host.style.bottom = '20px';
+      host.style.right = '20px';
+    }
   }
+  applyHostContainerStyles(isMounted);
 
-  var targetContainer = mountedEl || document.body;
-  targetContainer.appendChild(host);
+  function appendHostWhenReady() {
+    var targetContainer = mountedEl || (!mountSelector ? document.body : null);
+    if (targetContainer) {
+      if (!host.parentNode) targetContainer.appendChild(host);
+      return;
+    }
+    var mountNow = function () {
+      if (isDestroyed) return;
+      if (mountSelector && !mountedEl) {
+        mountedEl = document.querySelector(mountSelector);
+        if (mountedEl) {
+          isMounted = true;
+          state.open = true;
+          applyHostContainerStyles(true);
+          if (typeof root !== 'undefined' && root) root.setAttribute('data-mounted', 'true');
+          if (typeof ensurePanelDataLoaded === 'function') ensurePanelDataLoaded();
+          if (typeof syncShellState === 'function') syncShellState();
+        }
+      }
+      var container = mountedEl || document.body;
+      if (container && !host.parentNode) {
+        container.appendChild(host);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', function onDomReady() {
+          document.removeEventListener('DOMContentLoaded', onDomReady);
+          mountNow();
+        });
+      } else {
+        mountNow();
+      }
+    }
+  }
+  appendHostWhenReady();
 
   var shadow = host.attachShadow({ mode: 'open' });
 
@@ -158,7 +198,7 @@ export function buildWidgetScript(): string {
       --ed-bubble-in: #f1f5f9;
       --ed-bubble-in-fg: #0f172a;
       --ed-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(15, 23, 42, 0.06);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", "Leelawadee UI", "Tahoma", sans-serif;
+      font-family: "Plus Jakarta Sans", "IBM Plex Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", "Leelawadee UI", "Tahoma", sans-serif;
     }
 
     .ed-root[data-theme="dark"] {
@@ -180,7 +220,7 @@ export function buildWidgetScript(): string {
 
     .ed-root {
       position: relative;
-      font-family: "Plus Jakarta Sans", "IBM Plex Sans Thai", -apple-system, sans-serif;
+      font-family: inherit;
       color: var(--ed-fg);
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
@@ -201,7 +241,7 @@ export function buildWidgetScript(): string {
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 12px 28px -6px rgba(79, 70, 229, 0.45);
+      box-shadow: 0 12px 28px -6px var(--ed-primary-glow, rgba(79, 70, 229, 0.4));
       transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
       position: relative;
     }
@@ -337,7 +377,7 @@ export function buildWidgetScript(): string {
       width: 30px;
       height: 30px;
       border-radius: 8px;
-      object-fit: cover;
+      object-fit: contain;
       flex-shrink: 0;
       border: 1px solid var(--ed-border);
     }
@@ -430,7 +470,7 @@ export function buildWidgetScript(): string {
     }
     .ed-input:focus, .ed-select:focus {
       border-color: var(--ed-primary);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+      box-shadow: 0 0 0 3px var(--ed-primary-ring, rgba(79, 70, 229, 0.16));
     }
     .ed-error {
       font-size: 12px;
@@ -553,12 +593,6 @@ export function buildWidgetScript(): string {
       margin-top: 4px;
       object-fit: cover;
     }
-    .ed-typing {
-      font-size: 12px;
-      color: var(--ed-muted);
-      padding: 0 14px 8px;
-      min-height: 22px;
-    }
 
     .ed-composer {
       padding: 10px 12px;
@@ -572,8 +606,9 @@ export function buildWidgetScript(): string {
     .ed-textarea {
       flex: 1;
       min-height: 36px;
-      max-height: 96px;
+      max-height: 112px;
       resize: none;
+      overflow-y: auto;
       padding: 8px 10px;
       border-radius: 9px;
       border: 1px solid var(--ed-border);
@@ -616,21 +651,52 @@ export function buildWidgetScript(): string {
       text-align: center;
     }
 
+    .ed-video {
+      max-width: 100%;
+      width: 240px;
+      max-height: 220px;
+      border-radius: 10px;
+      border: 1px solid var(--ed-border);
+      background: #000;
+      display: block;
+    }
+
     .ed-lightbox {
-      position: absolute;
+      position: fixed;
       inset: 0;
-      background: rgba(9, 12, 18, 0.85);
+      background: rgba(9, 12, 18, 0.88);
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 16px;
-      z-index: 20;
+      padding: 20px;
+      z-index: 2147483647;
       cursor: zoom-out;
     }
     .ed-lightbox img {
-      max-width: 100%;
-      max-height: 100%;
+      max-width: min(94vw, 960px);
+      max-height: 90vh;
       border-radius: 10px;
+      object-fit: contain;
+    }
+    .ed-lightbox-close {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 36px;
+      height: 36px;
+      border-radius: 9999px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      background: rgba(15, 23, 42, 0.78);
+      color: #ffffff;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .ed-lightbox-close:hover {
+      background: rgba(15, 23, 42, 0.95);
     }
 
     .ed-faq-card {
@@ -1049,13 +1115,14 @@ export function buildWidgetScript(): string {
   panelEl.appendChild(overlaySlot);
   panelEl.appendChild(errorSlot);
   panelEl.appendChild(footerSlot);
-  panelEl.appendChild(lightboxSlot);
   root.appendChild(panelEl);
+  // Keep lightboxSlot outside panelEl so panelEl's CSS transform never traps position:fixed fullscreen lightbox
+  root.appendChild(lightboxSlot);
 
   // Persistent hidden file input outside panel content so OS file picker is never broken by re-renders
   var persistentFileInput = document.createElement('input');
   persistentFileInput.type = 'file';
-  persistentFileInput.accept = 'image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*';
+  persistentFileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
   persistentFileInput.style.display = 'none';
   persistentFileInput.onchange = function () {
     if (persistentFileInput.files && persistentFileInput.files[0]) {
@@ -1123,14 +1190,32 @@ export function buildWidgetScript(): string {
       var shifted = new Date(Date.now() + offsetMin * 60000);
       var day = shifted.getUTCDay();
       var minutesNow = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+      var parseM = function (str, fb) {
+        var m = /^(\\d{1,2}):(\\d{2})$/.exec(String(str || ''));
+        return m ? (parseInt(m[1], 10) || 0) * 60 + (parseInt(m[2], 10) || 0) : fb;
+      };
       var rule = Array.isArray(bh.schedule) ? bh.schedule.find(function (d) { return d && d.day === day; }) : null;
-      if (!rule || !rule.enabled) return false;
-      var sParts = String(rule.start || '09:00').split(':');
-      var eParts = String(rule.end || '18:00').split(':');
-      var startM = (parseInt(sParts[0], 10) || 0) * 60 + (parseInt(sParts[1], 10) || 0);
-      var endM = (parseInt(eParts[0], 10) || 0) * 60 + (parseInt(eParts[1], 10) || 0);
-      if (endM <= startM) return minutesNow >= startM || minutesNow < endM;
-      return minutesNow >= startM && minutesNow < endM;
+      if (rule && rule.enabled) {
+        var startM = parseM(rule.start, 540);
+        var endM = parseM(rule.end, 1080);
+        if (endM === startM) {
+          return true;
+        } else if (endM < startM) {
+          if (minutesNow >= startM) return true;
+        } else if (minutesNow >= startM && minutesNow < endM) {
+          return true;
+        }
+      }
+      var prevDay = (day + 6) % 7;
+      var prevRule = Array.isArray(bh.schedule) ? bh.schedule.find(function (d) { return d && d.day === prevDay; }) : null;
+      if (prevRule && prevRule.enabled) {
+        var prevStartM = parseM(prevRule.start, 540);
+        var prevEndM = parseM(prevRule.end, 1080);
+        if (prevEndM < prevStartM && minutesNow < prevEndM) {
+          return true;
+        }
+      }
+      return false;
     } catch (e) {
       return true;
     }
@@ -1207,6 +1292,13 @@ export function buildWidgetScript(): string {
     root.style.setProperty('--ed-primary', primary);
     root.style.setProperty('--ed-primary-hover', darkenHex(primary, 0.12));
     root.style.setProperty('--ed-primary-fg', contrastFgForHex(primary));
+    if (isHexColor(primary)) {
+      var pr = parseInt(primary.slice(1, 3), 16);
+      var pg = parseInt(primary.slice(3, 5), 16);
+      var pb = parseInt(primary.slice(5, 7), 16);
+      root.style.setProperty('--ed-primary-glow', 'rgba(' + pr + ', ' + pg + ', ' + pb + ', 0.38)');
+      root.style.setProperty('--ed-primary-ring', 'rgba(' + pr + ', ' + pg + ', ' + pb + ', 0.18)');
+    }
   }
 
   function fetchWithTimeout(url, options, timeoutMs) {
@@ -1361,10 +1453,19 @@ export function buildWidgetScript(): string {
     if (pongTimeout) { clearTimeout(pongTimeout); pongTimeout = null; }
   }
 
+  var pendingWsMsgAcks = {};
+  function clearPendingWsAcks() {
+    Object.keys(pendingWsMsgAcks).forEach(function (reqId) {
+      clearTimeout(pendingWsMsgAcks[reqId].timer);
+      delete pendingWsMsgAcks[reqId];
+    });
+  }
+
   function closeWsSafely() {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
     clearWsHeartbeat();
+    clearPendingWsAcks();
     var old = state.ws;
     state.ws = null;
     state.wsConnected = false;
@@ -1404,7 +1505,7 @@ export function buildWidgetScript(): string {
         clearWsHeartbeat();
         state.ws = null;
         state.wsConnected = false;
-        if (!isDestroyed && state.room && state.sessionToken && ev.code !== 4001) {
+        if (!isDestroyed && state.room && state.room.status !== 'resolved' && state.sessionToken && ev.code !== 4001) {
           var delay = Math.min(20000, 1500 * Math.pow(2, Math.min(reconnectAttempt, 4)));
           reconnectAttempt += 1;
           state.reconnectTimer = setTimeout(connectWs, delay);
@@ -1425,6 +1526,17 @@ export function buildWidgetScript(): string {
   function handleWsEvent(event, ws) {
     if (event.type === 'pong') {
       if (pongTimeout) { clearTimeout(pongTimeout); pongTimeout = null; }
+      return;
+    }
+    if (event.type === 'action:ack' && event.requestId && pendingWsMsgAcks[event.requestId]) {
+      var ackPending = pendingWsMsgAcks[event.requestId];
+      clearTimeout(ackPending.timer);
+      delete pendingWsMsgAcks[event.requestId];
+      if (!event.ok) {
+        ackPending.onFail(event.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
+      } else if (event.message) {
+        if (upsertMessage(event.message)) renderBodySlot(true);
+      }
       return;
     }
     if (event.type === 'init:customer') {
@@ -1463,6 +1575,9 @@ export function buildWidgetScript(): string {
         faqsLoaded = true;
         state.faqs = event.faqs;
       }
+      if (state.room && state.room.status === 'resolved') {
+        closeWsSafely();
+      }
       render(true);
     } else if (event.type === 'settings:updated') {
       if (event.siteSettings) {
@@ -1480,12 +1595,19 @@ export function buildWidgetScript(): string {
         renderOverlaySlot();
         renderFooterSlot();
       }
+    } else if (event.type === 'queue:position') {
+      if (state.room && event.roomId === state.room.id && state.room.status === 'queued') {
+        state.room.queuePosition = event.queuePosition;
+        renderHeaderSlot();
+        renderStatusSlot();
+      }
     } else if (event.type === 'room:updated') {
       if (state.room && event.room && event.room.id === state.room.id) {
         var prevStatus = state.room.status;
         state.room = event.room;
         if (event.room.status === 'resolved') {
           state.confirmEndOpen = false;
+          closeWsSafely();
         }
         if (state.sessionToken && event.room.status) {
           persistSavedSession(state.sessionToken, event.room.status);
@@ -1505,6 +1627,7 @@ export function buildWidgetScript(): string {
           state.room = event.room;
           if (event.room.status === 'resolved') {
             state.confirmEndOpen = false;
+            closeWsSafely();
           }
           if (state.sessionToken && event.room.status) {
             persistSavedSession(state.sessionToken, event.room.status);
@@ -1749,7 +1872,9 @@ export function buildWidgetScript(): string {
 
   function loadOlderCustomerMessages() {
     if (!state.room || !state.sessionToken || state.loadingOlderMessages || !state.hasMoreMessages) return;
-    var oldestTs = state.messages.length > 0 ? state.messages[0].createdAt : 0;
+    var oldestMsg = state.messages.length > 0 ? state.messages[0] : null;
+    var oldestTs = oldestMsg ? oldestMsg.createdAt : 0;
+    var oldestId = oldestMsg && oldestMsg.id ? oldestMsg.id : '';
     if (!oldestTs) return;
     state.loadingOlderMessages = true;
     var btn = bodySlot.querySelector('.ed-load-older-btn');
@@ -1760,26 +1885,44 @@ export function buildWidgetScript(): string {
     var headers = {};
     if (state.sessionToken) headers['X-Customer-Token'] = state.sessionToken;
     fetchWithTimeout(
-      apiBase + '/api/widget/rooms/' + encodeURIComponent(state.room.id) + '/messages?before=' + encodeURIComponent(String(oldestTs)) + '&limit=50',
+      apiBase + '/api/widget/rooms/' + encodeURIComponent(state.room.id) + '/messages?before=' + encodeURIComponent(String(oldestTs)) + (oldestId ? '&beforeId=' + encodeURIComponent(oldestId) : '') + '&limit=50',
       { method: 'GET', headers: headers },
       10000
     )
-      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (r) {
+        if (!r.ok) throw new Error('โหลดข้อความก่อนหน้าไม่สำเร็จ');
+        return r.json();
+      })
       .then(function (data) {
-        if (isDestroyed || !data || !Array.isArray(data.messages)) return;
+        if (isDestroyed || !data || !Array.isArray(data.messages)) {
+          throw new Error('ข้อมูลไม่ถูกต้อง');
+        }
         var seen = {};
         state.messages.forEach(function (m) { if (m && m.id) seen[m.id] = true; });
         var prepended = data.messages.filter(function (m) { return m && m.id && !seen[m.id]; });
         state.messages = prepended.concat(state.messages);
         state.hasMoreMessages = !!data.hasMoreMessages;
-        // Force full redraw when prepending older messages
+        state.loadingOlderMessages = false;
+        // Force full redraw when prepending older messages while preserving scroll anchor
         var existingList = bodySlot.querySelector('.ed-messages');
         if (existingList) existingList.removeAttribute('data-room-id');
+        state._preserveScrollOnPrepend = true;
         renderBodySlot(false);
+        state._preserveScrollOnPrepend = false;
       })
-      .catch(function () {})
+      .catch(function () {
+        if (isDestroyed) return;
+        var b = bodySlot.querySelector('.ed-load-older-btn');
+        if (b) {
+          b.disabled = false;
+          b.textContent = 'โหลดข้อความก่อนหน้า';
+        }
+        state.errorText = 'ไม่สามารถโหลดข้อความก่อนหน้าได้ กรุณาลองใหม่';
+        renderErrorSlot();
+      })
       .finally(function () {
         state.loadingOlderMessages = false;
+        state._preserveScrollOnPrepend = false;
       });
   }
 
@@ -1803,13 +1946,7 @@ export function buildWidgetScript(): string {
       clientMessageId: clientId,
       sessionToken: state.sessionToken
     };
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify(Object.assign({
-        type: 'message:send',
-        roomId: state.room.id,
-        customerId: state.customer.id
-      }, payload)));
-    } else {
+    var sendViaRest = function () {
       var headers = { 'Content-Type': 'application/json' };
       if (state.sessionToken) headers['X-Customer-Token'] = state.sessionToken;
       fetchWithTimeout(apiBase + '/api/widget/rooms/' + encodeURIComponent(state.room.id) + '/messages', {
@@ -1826,7 +1963,11 @@ export function buildWidgetScript(): string {
             if (trimmed && !state.chatDraft) {
               state.chatDraft = trimmed;
               var ta = footerSlot.querySelector('.ed-textarea');
-              if (ta && !ta.value) ta.value = trimmed;
+              if (ta && !ta.value) {
+                ta.value = trimmed;
+                ta.style.height = 'auto';
+                ta.style.height = Math.min(112, ta.scrollHeight) + 'px';
+              }
             }
             state.errorText = (res.data && res.data.error) || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่';
             renderErrorSlot();
@@ -1842,16 +1983,64 @@ export function buildWidgetScript(): string {
           if (trimmed && !state.chatDraft) {
             state.chatDraft = trimmed;
             var ta = footerSlot.querySelector('.ed-textarea');
-            if (ta && !ta.value) ta.value = trimmed;
+            if (ta && !ta.value) {
+              ta.value = trimmed;
+              ta.style.height = 'auto';
+              ta.style.height = Math.min(112, ta.scrollHeight) + 'px';
+            }
           }
           state.errorText = 'ไม่สามารถส่งข้อความได้ กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ต';
           renderErrorSlot();
         });
+    };
+
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      var reqId = 'wreq_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      pendingWsMsgAcks[reqId] = {
+        timer: setTimeout(function () {
+          delete pendingWsMsgAcks[reqId];
+          sendViaRest();
+        }, 5000),
+        onFail: function (errMsg) {
+          if (trimmed && !state.chatDraft) {
+            state.chatDraft = trimmed;
+            var ta = footerSlot.querySelector('.ed-textarea');
+            if (ta && !ta.value) ta.value = trimmed;
+          }
+          state.errorText = errMsg || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่';
+          renderErrorSlot();
+        }
+      };
+      try {
+        state.ws.send(JSON.stringify(Object.assign({
+          type: 'message:send',
+          roomId: state.room.id,
+          customerId: state.customer.id,
+          requestId: reqId
+        }, payload)));
+      } catch (e) {
+        clearTimeout(pendingWsMsgAcks[reqId].timer);
+        delete pendingWsMsgAcks[reqId];
+        sendViaRest();
+      }
+    } else {
+      sendViaRest();
     }
   }
 
   function uploadFile(file) {
     if (!file || !state.sessionToken) return;
+    var allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+    if (allowedTypes.indexOf((file.type || '').toLowerCase()) === -1) {
+      state.errorText = 'อนุญาตเฉพาะไฟล์รูปภาพ JPG, PNG, WebP หรือ GIF เท่านั้น';
+      renderErrorSlot();
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      state.errorText = 'ขนาดรูปภาพเกินกำหนด (สูงสุด 5MB)';
+      renderErrorSlot();
+      return;
+    }
     state.uploading = true;
     state.errorText = '';
     renderErrorSlot();
@@ -1867,7 +2056,7 @@ export function buildWidgetScript(): string {
       .then(function (r) {
         if (!r.ok) {
           return r.json().catch(function () { return {}; }).then(function (d) {
-            throw new Error((d && d.error) || 'อัปโหลดไฟล์ไม่สำเร็จ');
+            throw new Error((d && d.error) || 'อัปโหลดรูปภาพไม่สำเร็จ');
           });
         }
         return r.json();
@@ -1877,24 +2066,13 @@ export function buildWidgetScript(): string {
         state.uploading = false;
         renderFooterSlot();
         if (data && data.url) {
-          // Keep safe relative /uploads/<key> path for customer message validation
-          var safePath = data.url;
-          if (data.isImage) {
-            sendTextMessage('', safePath, null);
-          } else {
-            sendTextMessage('', null, {
-              attachmentUrl: safePath,
-              attachmentName: data.originalName || file.name,
-              attachmentMime: data.mimeType || file.type || 'application/octet-stream',
-              attachmentSize: data.size || file.size
-            });
-          }
+          sendTextMessage('', data.url, null);
         }
       })
       .catch(function (err) {
         if (isDestroyed) return;
         state.uploading = false;
-        state.errorText = (err && err.message) || 'อัปโหลดไฟล์ไม่สำเร็จ';
+        state.errorText = (err && err.message) || 'อัปโหลดรูปภาพไม่สำเร็จ';
         renderErrorSlot();
         renderFooterSlot();
       });
@@ -2222,9 +2400,21 @@ export function buildWidgetScript(): string {
     lb.setAttribute('role', 'dialog');
     lb.setAttribute('aria-modal', 'true');
     lb.setAttribute('aria-label', 'ภาพขยาย');
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'ed-lightbox-close';
+    closeBtn.setAttribute('aria-label', 'ปิดภาพขยาย');
+    closeBtn.textContent = '×';
+    closeBtn.onclick = function (e) {
+      e.stopPropagation();
+      state.lightboxUrl = null;
+      renderLightboxSlot();
+    };
     var lbImg = document.createElement('img');
     lbImg.src = state.lightboxUrl;
     lbImg.alt = 'ภาพขยาย';
+    lbImg.onclick = function (e) { e.stopPropagation(); };
+    lb.appendChild(closeBtn);
     lb.appendChild(lbImg);
     lb.onclick = function () {
       state.lightboxUrl = null;
@@ -2236,6 +2426,7 @@ export function buildWidgetScript(): string {
   function renderBodySlot(scrollToBottom) {
     var prevMsgList = bodySlot.querySelector('.ed-messages');
     var prevScrollTop = prevMsgList ? prevMsgList.scrollTop : null;
+    var prevScrollHeight = prevMsgList ? prevMsgList.scrollHeight : null;
 
     if (!state.room) {
       bodySlot.innerHTML = '';
@@ -2764,6 +2955,8 @@ export function buildWidgetScript(): string {
       requestAnimationFrame(function () {
         msgList.scrollTop = msgList.scrollHeight;
       });
+    } else if (state._preserveScrollOnPrepend && prevScrollHeight !== null) {
+      msgList.scrollTop = Math.max(0, msgList.scrollHeight - prevScrollHeight + (prevScrollTop || 0));
     } else if (prevScrollTop !== null) {
       msgList.scrollTop = prevScrollTop;
     }
@@ -2851,8 +3044,8 @@ export function buildWidgetScript(): string {
       var imgBtn = document.createElement('button');
       imgBtn.type = 'button';
       imgBtn.className = 'ed-icon-btn';
-      imgBtn.title = 'แนบรูปภาพ หรือไฟล์เอกสาร';
-      imgBtn.setAttribute('aria-label', 'แนบรูปภาพ หรือไฟล์เอกสาร');
+      imgBtn.title = 'แนบรูปภาพ (JPG, PNG, WebP, GIF สูงสุด 5MB)';
+      imgBtn.setAttribute('aria-label', 'แนบรูปภาพ');
       imgBtn.disabled = state.uploading;
       imgBtn.appendChild(svgEl('M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48', 16));
       imgBtn.onclick = function () { persistentFileInput.click(); };
@@ -2860,11 +3053,17 @@ export function buildWidgetScript(): string {
       var textarea = document.createElement('textarea');
       textarea.className = 'ed-textarea';
       textarea.rows = 1;
-      textarea.placeholder = state.uploading ? 'กำลังอัปโหลดไฟล์...' : 'พิมพ์ข้อความ...';
+      textarea.placeholder = state.uploading ? 'กำลังอัปโหลดรูปภาพ...' : 'พิมพ์ข้อความ...';
       textarea.value = state.chatDraft || '';
+      var autoResizeTextarea = function () {
+        textarea.style.height = 'auto';
+        textarea.style.height = Math.min(112, Math.max(36, textarea.scrollHeight)) + 'px';
+      };
       textarea.oninput = function () {
         state.chatDraft = textarea.value;
+        autoResizeTextarea();
       };
+      requestAnimationFrame(autoResizeTextarea);
       textarea.onkeydown = function (e) {
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
@@ -2872,6 +3071,7 @@ export function buildWidgetScript(): string {
           if (val.trim()) {
             textarea.value = '';
             state.chatDraft = '';
+            autoResizeTextarea();
             sendTextMessage(val, null);
           }
         }
@@ -2886,6 +3086,7 @@ export function buildWidgetScript(): string {
         if (val.trim()) {
           textarea.value = '';
           state.chatDraft = '';
+          autoResizeTextarea();
           sendTextMessage(val, null);
         }
       };
@@ -2969,19 +3170,36 @@ export function buildWidgetScript(): string {
     destroy: function () {
       isDestroyed = true;
       window.removeEventListener('keydown', handleWindowKeyDown);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleWidgetWakeup);
+      }
+      window.removeEventListener('online', handleWidgetWakeup);
       closeWsSafely();
       if (host && host.parentNode) host.parentNode.removeChild(host);
     }
   };
+  function handleWidgetWakeup() {
+    if (isDestroyed) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!state.room || state.room.status === 'resolved' || !state.customer || !state.sessionToken) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      connectWs();
+    } else {
+      try { state.ws.send('{"type":"ping"}'); } catch (e) { connectWs(); }
+    }
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleWidgetWakeup);
+  }
+  window.addEventListener('online', handleWidgetWakeup);
   window.ZZChatWidget = publicApi;
   window.EdgeDeskWidget = publicApi;
 
   render(false);
-  if (!hasBootSettings && !cachedSiteSettings) {
-    fetchPublicSettings();
-  }
   if (state.open) {
     ensurePanelDataLoaded();
+  } else if (!hasBootSettings && !cachedSiteSettings) {
+    fetchPublicSettings();
   }
   tryResumeSavedSession();
 })();

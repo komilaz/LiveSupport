@@ -152,7 +152,11 @@ function validateIsolation(config, targetSites) {
   const seenBuckets = new Map();
   const seenRoutes = new Map();
   const seenPublicOrigins = new Map();
+  const seenMediaOrigins = new Map();
   const seenDemoHosts = new Map();
+  const seenQueueProducers = new Map();
+  const seenQueueConsumers = new Map();
+  const seenTurnstileHostnames = new Map();
 
   // Cross-check ALL envs in config so no two environments can ever share a resource
   for (const [envName, envCfg] of allEnvEntries) {
@@ -256,6 +260,59 @@ function validateIsolation(config, targetSites) {
         );
       } else {
         seenDemoHosts.set(demoHost, envName);
+      }
+    }
+
+    const mediaOrigin = String(envCfg?.vars?.PUBLIC_MEDIA_ORIGIN || '').trim().toLowerCase().replace(/\/+$/, '');
+    if (mediaOrigin) {
+      if (!mediaOrigin.startsWith('https://')) {
+        errors.push(`${prefix} vars.PUBLIC_MEDIA_ORIGIN must start with "https://" (got "${mediaOrigin}").`);
+      } else if (seenMediaOrigins.has(mediaOrigin)) {
+        errors.push(
+          `${prefix} CRITICAL: Duplicate vars.PUBLIC_MEDIA_ORIGIN "${mediaOrigin}" (conflicts with env.${seenMediaOrigins.get(mediaOrigin)}).`
+        );
+      } else {
+        seenMediaOrigins.set(mediaOrigin, envName);
+      }
+    }
+
+    const turnstileHosts = String(envCfg?.vars?.TURNSTILE_HOSTNAMES || '')
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    for (const th of turnstileHosts) {
+      if (seenTurnstileHostnames.has(th)) {
+        errors.push(
+          `${prefix} CRITICAL: Duplicate TURNSTILE_HOSTNAMES entry "${th}" (conflicts with env.${seenTurnstileHostnames.get(th)}).`
+        );
+      } else {
+        seenTurnstileHostnames.set(th, envName);
+      }
+    }
+
+    const producers = Array.isArray(envCfg?.queues?.producers) ? envCfg.queues.producers : [];
+    for (const p of producers) {
+      const qName = String(p?.queue || '').trim().toLowerCase();
+      if (!qName) continue;
+      if (seenQueueProducers.has(qName)) {
+        errors.push(
+          `${prefix} CRITICAL: Duplicate queue producer "${qName}" (conflicts with env.${seenQueueProducers.get(qName)}).`
+        );
+      } else {
+        seenQueueProducers.set(qName, envName);
+      }
+    }
+
+    const consumers = Array.isArray(envCfg?.queues?.consumers) ? envCfg.queues.consumers : [];
+    for (const c of consumers) {
+      const qName = String(c?.queue || '').trim().toLowerCase();
+      if (!qName) continue;
+      if (seenQueueConsumers.has(qName)) {
+        errors.push(
+          `${prefix} CRITICAL: Duplicate queue consumer "${qName}" (conflicts with env.${seenQueueConsumers.get(qName)}).`
+        );
+      } else {
+        seenQueueConsumers.set(qName, envName);
       }
     }
 

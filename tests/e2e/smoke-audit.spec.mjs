@@ -187,14 +187,14 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       await expect(acceptBtn).toBeVisible({ timeout: 10_000 });
       await acceptBtn.click();
 
-      await expect(page.getByRole('button', { name: /แนบรูป\/ไฟล์/ }).first()).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByRole('button', { name: /แนบรูปภาพ/ }).first()).toBeVisible({ timeout: 10_000 });
       await expect(page.getByRole('button', { name: /ตอบด่วน/ }).first()).toBeVisible();
       await expect(page.getByRole('button', { name: /^ส่ง$/ }).first()).toBeVisible();
 
       // Verify single-row composer toolbar & clean 2-row LINE header on narrow 360px mobile viewport
       await page.setViewportSize({ width: 360, height: 800 });
       await page.waitForTimeout(200);
-      const attachBox = await page.getByRole('button', { name: /แนบรูป\/ไฟล์/ }).first().boundingBox();
+      const attachBox = await page.getByRole('button', { name: /แนบรูปภาพ/ }).first().boundingBox();
       const sendBox = await page.getByRole('button', { name: /^ส่ง$/ }).first().boundingBox();
       expect(attachBox && sendBox).toBeTruthy();
       expect(Math.abs(sendBox.y - attachBox.y)).toBeLessThanOrEqual(2);
@@ -264,7 +264,7 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
-        body: `<!doctype html><html><body><script src="${LOCAL_URL}/widget.js"></script></body></html>`,
+        body: `<!doctype html><html><head><script src="${LOCAL_URL}/widget.js"></script></head><body><h1>Embed Host Head Test</h1></body></html>`,
       })
     );
     page.on('request', listener);
@@ -278,7 +278,7 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       const injectedGoogleFonts = await page.locator('#zzchat-widget-fonts').count();
       expect(injectedGoogleFonts).toBe(0);
 
-      // Second pageview within 5 min: sessionStorage cache hits -> 0 public API requests at all!
+      // Second pageview within 10 min: localStorage cache hits -> 0 public API requests at all!
       passiveApiCalls.length = 0;
       await page.goto(embedUrl, { waitUntil: 'networkidle' });
       await expect(launcher).toBeVisible({ timeout: 10_000 });

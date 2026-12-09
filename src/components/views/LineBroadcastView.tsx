@@ -77,6 +77,7 @@ export function LineBroadcastView({
   const [history, setHistory] = useState<LineBroadcastRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const historyAbortRef = useRef<AbortController | null>(null);
   const lastHistoryFetchRef = useRef<{ filter: string; at: number }>({ filter: '', at: 0 });
 
   // Reset test recipient whenever selected LINE OA changes (prevents sending test to user ID from previous OA!)
@@ -88,6 +89,7 @@ export function LineBroadcastView({
   useEffect(() => {
     return () => {
       previewAbortRef.current?.abort();
+      historyAbortRef.current?.abort();
     };
   }, []);
 
@@ -114,10 +116,14 @@ export function LineBroadcastView({
     ) {
       return;
     }
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
     setLoadingHistory(true);
     try {
       const qs = historyFilterChannelId !== 'all' ? `?lineChannelId=${encodeURIComponent(historyFilterChannelId)}` : '';
-      const res = await desk.authFetch(`/api/line/broadcasts${qs}`);
+      const res = await desk.authFetch(`/api/line/broadcasts${qs}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       if (res.ok) {
         const data = (await res.json()) as LineBroadcastRecord[];
         if (Array.isArray(data)) {
@@ -125,10 +131,13 @@ export function LineBroadcastView({
           lastHistoryFetchRef.current = { filter: historyFilterChannelId, at: Date.now() };
         }
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       toast.error('ไม่สามารถโหลดประวัติการส่งบรอดแคสต์ได้');
     } finally {
-      setLoadingHistory(false);
+      if (!controller.signal.aborted) {
+        setLoadingHistory(false);
+      }
     }
   }, [desk.authFetch, historyFilterChannelId]);
 
@@ -314,11 +323,17 @@ export function LineBroadcastView({
       setConfirmOpen(false);
       setBlocks([{ id: `lbb_t_${Date.now()}`, type: 'text', content: '' }]);
       await Promise.all([loadHistory(true), !desk.connected ? desk.refreshLineChannels() : Promise.resolve()]);
-      toast.success(
-        mode === 'broadcast'
-          ? `ส่ง Broadcast ผ่าน "${selectedChannel?.name}" เรียบร้อยแล้ว`
-          : `ส่ง Multicast สำเร็จ ${Number(data.sentRecipients || 0).toLocaleString()} ราย${data.failedChunks ? ` (บางรอบไม่สำเร็จ ${data.failedChunks} รอบ)` : ''}`
-      );
+      if (mode === 'broadcast') {
+        toast.success(`ส่ง Broadcast ผ่าน "${selectedChannel?.name}" เรียบร้อยแล้ว`);
+      } else if (data.queued) {
+        toast.info(
+          `นำเข้าคิวส่ง Multicast จำนวน ${Number(data.sentRecipients || 0).toLocaleString()} รายแล้ว กำลังทยอยส่งเบื้องหลัง...`
+        );
+      } else {
+        toast.success(
+          `ส่ง Multicast สำเร็จ ${Number(data.sentRecipients || 0).toLocaleString()} ราย${data.failedChunks ? ` (บางรอบไม่สำเร็จ ${data.failedChunks} รอบ)` : ''}`
+        );
+      }
     } catch {
       toast.error('การเชื่อมต่อขัดข้อง กรุณาตรวจสอบประวัติการส่งก่อนลองใหม่');
     } finally {
@@ -363,7 +378,7 @@ export function LineBroadcastView({
             ส่งข้อความหรือรูปโปรโมชั่นหาผู้ติดตามทุกคน (Broadcast) หรือเจาะจงตามแท็กลูกค้าใน ZZChat (Multicast แบ่งรอบอัตโนมัติ 500 คน/รอบ)
           </p>
         </div>
-        <Button type="button" size="sm" variant="outline" onClick={() => { void loadHistory(); void desk.refreshLineChannels(); }}>
+        <Button type="button" size="sm" variant="outline" onClick={() => { void loadHistory(true); void desk.refreshLineChannels(); }}>
           <RefreshCw className="h-3.5 w-3.5" />
           อัปเดตข้อมูล
         </Button>
@@ -398,7 +413,10 @@ export function LineBroadcastView({
                       {ch.botPictureUrl ? (
                         <img src={ch.botPictureUrl} alt={ch.name} className="h-full w-full object-cover" referrerPolicy="no-referrer" />
                       ) : (
-                        <span className="text-[10px] font-bold text-white px-1 rounded" style={{ backgroundColor: ch.badgeColor }}>
+                        <span
+                          className="text-[10px] font-bold text-white px-1 rounded"
+                          style={{ backgroundColor: getAccessibleSolidColor(ch.badgeColor || '#058B3E') }}
+                        >
                           LINE
                         </span>
                       )}
@@ -670,7 +688,7 @@ export function LineBroadcastView({
             ) : (
               <span
                 className="h-7 w-7 rounded-full text-[10px] font-bold flex items-center justify-center"
-                style={{ backgroundColor: selectedChannel?.badgeColor || '#06C755' }}
+                style={{ backgroundColor: getAccessibleSolidColor(selectedChannel?.badgeColor || '#058B3E') }}
               >
                 OA
               </span>
@@ -690,7 +708,7 @@ export function LineBroadcastView({
                 <div key={b.id} className="flex items-start gap-2 max-w-[90%]">
                   <div
                     className="h-6 w-6 rounded-full shrink-0 mt-0.5 text-[9px] font-bold text-white flex items-center justify-center"
-                    style={{ backgroundColor: selectedChannel?.badgeColor || '#06C755' }}
+                    style={{ backgroundColor: getAccessibleSolidColor(selectedChannel?.badgeColor || '#058B3E') }}
                   >
                     OA
                   </div>

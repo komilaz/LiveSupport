@@ -132,9 +132,11 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
     if (roomsFingerprint === roomsFingerprintRef.current) return;
     roomsFingerprintRef.current = roomsFingerprint;
     cacheRef.current.clear();
-    if (isActive) {
+    if (!isActive) return;
+    const timer = setTimeout(() => {
       void loadAnalytics({ force: true });
-    }
+    }, 12_000);
+    return () => clearTimeout(timer);
   }, [roomsFingerprint, isActive, loadAnalytics]);
 
   useEffect(() => {
@@ -198,6 +200,20 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
   const maxHourlyCount = Math.max(1, ...data.hourlyVolume.map((h) => h.count));
   const maxChannelTotal = Math.max(1, ...(data.channelBreakdown || []).map((c) => c.total));
   const maxAgentTotal = Math.max(1, ...data.agentWorkload.map((a) => a.activeChats + a.resolvedChats));
+  const volumeGranularity: 'hour' | 'day' | 'month' =
+    data.volumeGranularity || (data.hourlyVolume[0]?.hour.includes(':') ? 'hour' : 'day');
+  const volumeChartTitle =
+    volumeGranularity === 'month'
+      ? 'ปริมาณแชตตามเดือน (รายเดือน)'
+      : volumeGranularity === 'day'
+        ? 'ปริมาณแชตตามวัน (รายวัน)'
+        : 'ปริมาณแชตตามช่วงเวลา (รายชั่วโมง)';
+  const volumeChartSubtitle =
+    volumeGranularity === 'month'
+      ? 'แสดงจำนวนห้องแชตในแต่ละเดือนในช่วงเวลานี้'
+      : volumeGranularity === 'day'
+        ? 'แสดงวันที่ที่มีลูกค้าทักเข้ามามากที่สุดในช่วงเวลานี้'
+        : 'แสดงชั่วโมงที่มีลูกค้าทักเข้ามามากที่สุดในช่วงเวลานี้';
 
   return (
     <div className="space-y-5 pb-8">
@@ -247,6 +263,7 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
             <Calendar className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
             <input
               type="date"
+              aria-label="วันที่เริ่มต้น"
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               className="h-8 rounded-md border border-input bg-[var(--input-bg)] px-2 font-mono text-xs text-foreground"
@@ -254,6 +271,7 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
             <span className="text-muted-foreground">ถึง</span>
             <input
               type="date"
+              aria-label="วันที่สิ้นสุด"
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               className="h-8 rounded-md border border-input bg-[var(--input-bg)] px-2 font-mono text-xs text-foreground"
@@ -328,12 +346,12 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
         </div>
       </div>
 
-      {/* Hourly Volume Distribution (Zero-dependency CSS Bar Sparkline) */}
+      {/* Volume Distribution (Zero-dependency CSS Bar Sparkline) */}
       <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div>
-            <h2 className="text-sm font-semibold text-foreground">ปริมาณแชตตามช่วงเวลา (รายชั่วโมง)</h2>
-            <p className="text-xs text-muted-foreground">แสดงชั่วโมงที่มีลูกค้าทักเข้ามามากที่สุดในช่วงเวลานี้</p>
+            <h2 className="text-sm font-semibold text-foreground">{volumeChartTitle}</h2>
+            <p className="text-xs text-muted-foreground">{volumeChartSubtitle}</p>
           </div>
         </div>
 
@@ -341,14 +359,26 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
           <div className="py-10 text-center text-xs text-muted-foreground">ยังไม่มีข้อมูลช่วงเวลา</div>
         ) : (
           <div className="overflow-x-auto pb-1">
-            <div className="flex items-end gap-1.5 min-w-[460px] h-40 pt-4 px-1">
+            <div
+              className={cn(
+                'flex items-end gap-1.5 h-40 pt-4 px-1',
+                data.hourlyVolume.length > 16 ? 'min-w-[660px]' : 'min-w-[460px]'
+              )}
+            >
               {data.hourlyVolume.map((pt) => {
                 const pct = pt.count > 0 ? Math.max(6, Math.round((pt.count / maxHourlyCount) * 100)) : 3;
+                const tooltipText =
+                  volumeGranularity === 'hour'
+                    ? `${pt.hour} น.: ${pt.count} ห้อง`
+                    : volumeGranularity === 'month'
+                      ? `เดือน ${pt.hour}: ${pt.count} ห้อง`
+                      : `วันที่ ${pt.hour}: ${pt.count} ห้อง`;
+                const xAxisText = volumeGranularity === 'hour' ? pt.hour.slice(0, 2) : pt.hour;
                 return (
                   <div
                     key={pt.hour}
                     className="flex-1 min-w-[16px] h-full flex flex-col items-center justify-end gap-1.5 group"
-                    title={`${pt.hour} น.: ${pt.count} ห้อง`}
+                    title={tooltipText}
                   >
                     <span className="text-[10px] font-mono tabular-nums text-muted-foreground group-hover:text-foreground transition-colors">
                       {pt.count > 0 ? pt.count : ''}
@@ -362,8 +392,8 @@ export function AnalyticsView({ desk, isActive = true }: { desk: LiveDeskState; 
                         style={{ height: `${pct}%` }}
                       />
                     </div>
-                    <span className="text-[9.5px] font-mono tabular-nums text-muted-foreground">
-                      {pt.hour.slice(0, 2)}
+                    <span className="text-[9.5px] font-mono tabular-nums text-muted-foreground whitespace-nowrap">
+                      {xAxisText}
                     </span>
                   </div>
                 );

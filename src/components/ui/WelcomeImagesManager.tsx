@@ -85,6 +85,8 @@ export function WelcomeImagesManager({
         onChange(merged);
         toast.success(`อัปโหลดรูปภาพเพิ่ม ${uploadedUrls.length} รูปแล้ว${uploadToastSuffix}`);
       }
+    } catch {
+      toast.error('อัปโหลดรูปภาพไม่สำเร็จ กรุณาลองใหม่');
     } finally {
       setUploadingCount(0);
     }
@@ -184,7 +186,7 @@ export function WelcomeImagesManager({
                 : 'ลากไฟล์รูปภาพมาวางที่นี่ หรือแตะเพื่อเลือกหลายรูป'}
           </div>
           <div className="text-[11px] text-muted-foreground">
-            รองรับ PNG, JPG, WebP, GIF สูงสุดรูปละ 10 MB (จัดเรียงลำดับส่งได้สูงสุด {maxImages} รูป)
+            รองรับ PNG, JPG, WebP, GIF สูงสุดรูปละ 5 MB (จัดเรียงลำดับส่งได้สูงสุด {maxImages} รูป)
           </div>
         </div>
       </div>

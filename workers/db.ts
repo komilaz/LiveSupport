@@ -83,6 +83,8 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const SAFE_UPLOAD_PATH_RE = /^\/uploads\/(?:(?:chat|line|branding)\/)?[a-zA-Z0-9._-]+$/;
+const SAFE_CUSTOMER_UPLOAD_PATH_RE = /^\/uploads\/chat\/[a-zA-Z0-9._-]+$/;
+const SAFE_CUSTOMER_MEDIA_KEY_RE = /^\/chat\/[a-zA-Z0-9._-]+$/;
 const MAX_RESOLVED_ROOMS_IN_INBOX = 150;
 const MAX_WELCOME_IMAGES = 10;
 const MAX_FAQ_IMAGES = 6;
@@ -105,11 +107,24 @@ export function makeInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
-export function sanitizeCustomerUploadUrl(url: string | null | undefined): string | null {
+export function sanitizeCustomerUploadUrl(
+  url: string | null | undefined,
+  publicMediaOrigin?: string | null
+): string | null {
   if (!url || typeof url !== 'string') return null;
   const trimmed = url.trim();
-  if (!trimmed || trimmed.includes('..')) return null;
-  return SAFE_UPLOAD_PATH_RE.test(trimmed) ? trimmed : null;
+  if (!trimmed || trimmed.startsWith('//') || trimmed.includes('..')) return null;
+  if (SAFE_CUSTOMER_UPLOAD_PATH_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const normalizedOrigin = (publicMediaOrigin || '').trim().replace(/\/+$/, '');
+  if (normalizedOrigin && normalizedOrigin.startsWith('https://') && trimmed.startsWith(normalizedOrigin)) {
+    const rest = trimmed.slice(normalizedOrigin.length);
+    if (SAFE_CUSTOMER_MEDIA_KEY_RE.test(rest)) {
+      return trimmed;
+    }
+  }
+  return null;
 }
 
 export function sanitizeImageUrl(url: string | null | undefined): string | null {
@@ -278,7 +293,7 @@ export function mapLineChannelPublic(
   const botDisplayName = String(row.bot_display_name ?? '').trim();
   const displayLabel = rawName || botDisplayName || 'LINE OA';
   const rawColor = String(row.badge_color ?? '');
-  const badgeColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755';
+  const badgeColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E';
   const authMode: LineAuthMode = row.auth_mode === 'long_lived' ? 'long_lived' : 'stateless';
   const accountType: LineAccountType =
     row.account_type === 'verified' || row.account_type === 'unverified' ? row.account_type : 'unknown';
@@ -693,25 +708,6 @@ export async function getAdminBySessionToken(
   return session ? session.admin : null;
 }
 
-export async function getAdminSessionByTokenHash(
-  db: D1Database,
-  tokenHash: string | null | undefined
-): Promise<{ admin: Admin; expiresAt: number } | null> {
-  if (!tokenHash) return null;
-  const now = Date.now();
-  const row = await db
-    .prepare(
-      `SELECT a.*, s.expires_at AS session_expires_at
-       FROM sessions s
-       JOIN admins a ON a.id = s.admin_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`
-    )
-    .bind(tokenHash, now)
-    .first<Record<string, unknown>>();
-  if (!row) return null;
-  return { admin: mapAdmin(row), expiresAt: Number(row.session_expires_at ?? 0) };
-}
-
 export async function revokeSession(db: D1Database, token: string): Promise<string> {
   const tokenHash = await hashSessionToken(token);
   await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
@@ -734,27 +730,19 @@ export async function cleanupExpiredSessions(db: D1Database): Promise<number> {
 }
 
 export async function isLineFormTokenUsed(db: D1Database, tokenHash: string): Promise<boolean> {
-  try {
-    const row = await db
-      .prepare('SELECT 1 AS ok FROM line_form_submissions WHERE token_hash = ?')
-      .bind(tokenHash)
-      .first();
-    return Boolean(row);
-  } catch {
-    return false;
-  }
+  const row = await db
+    .prepare('SELECT 1 AS ok FROM line_form_submissions WHERE token_hash = ?')
+    .bind(tokenHash)
+    .first();
+  return Boolean(row);
 }
 
 export async function markLineFormTokenUsed(db: D1Database, tokenHash: string, now = Date.now()): Promise<boolean> {
-  try {
-    const res = await db
-      .prepare('INSERT OR IGNORE INTO line_form_submissions (token_hash, submitted_at) VALUES (?, ?)')
-      .bind(tokenHash, now)
-      .run();
-    return (res.meta?.changes ?? 0) > 0;
-  } catch {
-    return true;
-  }
+  const res = await db
+    .prepare('INSERT OR IGNORE INTO line_form_submissions (token_hash, submitted_at) VALUES (?, ?)')
+    .bind(tokenHash, now)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
 }
 
 export async function updateOwnProfile(
@@ -920,13 +908,11 @@ export async function canAdminAccessCustomer(
   admin: Admin,
   customerId: string
 ): Promise<boolean> {
-  const isRestrictedAdmin = !hasPermission(admin, 'canViewAllCategories') && admin.categoryIds.length > 0;
-  if (!isRestrictedAdmin) return true;
+  if (hasPermission(admin, 'canViewAllCategories')) return true;
   const { results: rawRooms } = await db
     .prepare('SELECT id, category_id, assigned_admin_id FROM rooms WHERE customer_id = ?')
     .bind(customerId)
     .all<Record<string, unknown>>();
-  if (rawRooms.length === 0) return true;
   return rawRooms.some((r) => canAdminAccessRawRoom(admin, r));
 }
 
@@ -1469,7 +1455,10 @@ export async function updateAdmin(
   return { ok: true, admin: (await getAdminById(db, id))!, revokedSessions: privilegeChanged };
 }
 
-export async function deleteAdmin(db: D1Database, id: string): Promise<{ ok: boolean; error?: string }> {
+export async function deleteAdmin(
+  db: D1Database,
+  id: string
+): Promise<{ ok: boolean; error?: string; requeuedRoomIds?: string[] }> {
   const existing = await db
     .prepare('SELECT account_role FROM admins WHERE id = ?')
     .bind(id)
@@ -1483,6 +1472,12 @@ export async function deleteAdmin(db: D1Database, id: string): Promise<{ ok: boo
       return { ok: false, error: 'ไม่สามารถลบ Superadmin คนสุดท้ายของระบบได้' };
     }
   }
+  const activeRoomsRes = await db
+    .prepare("SELECT id FROM rooms WHERE assigned_admin_id = ? AND status = 'active'")
+    .bind(id)
+    .all<{ id: string }>();
+  const requeuedRoomIds = activeRoomsRes.results.map((r) => r.id);
+
   await db.batch([
     // Re-queue active rooms assigned to the deleted admin so customers are not stranded
     db
@@ -1492,7 +1487,7 @@ export async function deleteAdmin(db: D1Database, id: string): Promise<{ ok: boo
     db.prepare('DELETE FROM sessions WHERE admin_id = ?').bind(id),
     db.prepare('DELETE FROM admins WHERE id = ?').bind(id),
   ]);
-  return { ok: true };
+  return { ok: true, requeuedRoomIds };
 }
 
 // --- Canned Responses CRUD ---
@@ -1686,7 +1681,7 @@ async function hydrateRooms(
       lineChannelsMap.set(id, {
         id,
         name: label,
-        badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755',
+        badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E',
       });
     }
   }
@@ -1779,6 +1774,8 @@ async function hydrateRooms(
 }
 
 export async function getAdminInitBundle(db: D1Database, admin: Admin, publicOrigin = '') {
+  const scope = buildAdminRoomScopeSql(admin, 'rooms');
+  const scopeAnd = scope.sql === '1=1' ? '' : ` AND ${scope.sql}`;
   const [
     openRoomsRes,
     resolvedRoomsRes,
@@ -1793,16 +1790,18 @@ export async function getAdminInitBundle(db: D1Database, admin: Admin, publicOri
     lineChannelsRes,
     lineFollowerCountsRes,
   ] = await db.batch([
-    db.prepare(
-      `SELECT * FROM rooms
-       WHERE status IN ('queued', 'active')
-       ORDER BY
-         CASE status WHEN 'queued' THEN 0 ELSE 1 END ASC,
-         last_message_at DESC`
-    ),
     db
-      .prepare("SELECT * FROM rooms WHERE status = 'resolved' ORDER BY last_message_at DESC LIMIT ?")
-      .bind(MAX_RESOLVED_ROOMS_IN_INBOX),
+      .prepare(
+        `SELECT * FROM rooms
+         WHERE status IN ('queued', 'active')${scopeAnd}
+         ORDER BY
+           CASE status WHEN 'queued' THEN 0 ELSE 1 END ASC,
+           last_message_at DESC`
+      )
+      .bind(...scope.binds),
+    db
+      .prepare(`SELECT * FROM rooms WHERE status = 'resolved'${scopeAnd} ORDER BY last_message_at DESC LIMIT ?`)
+      .bind(...scope.binds, MAX_RESOLVED_ROOMS_IN_INBOX),
     db.prepare('SELECT * FROM categories ORDER BY created_at ASC'),
     db.prepare('SELECT * FROM admins ORDER BY account_role DESC, created_at ASC'),
     db.prepare('SELECT * FROM tags ORDER BY created_at ASC'),
@@ -1881,27 +1880,25 @@ export async function getDemoBootstrapData(db: D1Queryable) {
   };
 }
 
+function buildAdminRoomScopeSql(admin: Admin, alias: string): { sql: string; binds: string[] } {
+  if (hasPermission(admin, 'canViewAllCategories')) {
+    return { sql: '1=1', binds: [] };
+  }
+  if (admin.categoryIds.length === 0) {
+    return { sql: `${alias}.assigned_admin_id = ?`, binds: [admin.id] };
+  }
+  const ph = admin.categoryIds.map(() => '?').join(', ');
+  return {
+    sql: `(${alias}.assigned_admin_id = ? OR ${alias}.category_id IN (${ph}))`,
+    binds: [admin.id, ...admin.categoryIds],
+  };
+}
+
 export function canAdminAccessRoom(admin: Admin, room: Room): boolean {
   if (hasPermission(admin, 'canViewAllCategories')) return true;
   if (room.assignedAdminId === admin.id) return true;
-  if (admin.categoryIds.length === 0) return true;
+  if (admin.categoryIds.length === 0) return false;
   return admin.categoryIds.includes(room.categoryId);
-}
-
-export async function listOpenRooms(
-  db: D1Database,
-  preloaded?: HydrateRoomsPreloaded
-): Promise<Room[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT * FROM rooms
-       WHERE status IN ('queued', 'active')
-       ORDER BY
-         CASE status WHEN 'queued' THEN 0 ELSE 1 END ASC,
-         last_message_at DESC`
-    )
-    .all<Record<string, unknown>>();
-  return hydrateRooms(db, results, undefined, preloaded);
 }
 
 export async function listRoomsByCustomer(
@@ -1922,26 +1919,30 @@ export async function listRooms(
   forAdmin?: Admin,
   preloaded?: HydrateRoomsPreloaded
 ): Promise<Room[]> {
+  const scope = forAdmin ? buildAdminRoomScopeSql(forAdmin, 'rooms') : { sql: '1=1', binds: [] };
+  const scopeAnd = scope.sql === '1=1' ? '' : ` AND ${scope.sql}`;
   let results: Record<string, unknown>[];
   if (filterStatus && filterStatus !== 'all') {
     const limitSql = filterStatus === 'resolved' ? ` LIMIT ${MAX_RESOLVED_ROOMS_IN_INBOX}` : '';
     const res = await db
-      .prepare(`SELECT * FROM rooms WHERE status = ? ORDER BY last_message_at DESC${limitSql}`)
-      .bind(filterStatus)
+      .prepare(`SELECT * FROM rooms WHERE status = ?${scopeAnd} ORDER BY last_message_at DESC${limitSql}`)
+      .bind(filterStatus, ...scope.binds)
       .all<Record<string, unknown>>();
     results = res.results;
   } else {
     const [openRes, resolvedRes] = await db.batch([
-      db.prepare(
-        `SELECT * FROM rooms
-         WHERE status IN ('queued', 'active')
-         ORDER BY
-           CASE status WHEN 'queued' THEN 0 ELSE 1 END ASC,
-           last_message_at DESC`
-      ),
       db
-        .prepare("SELECT * FROM rooms WHERE status = 'resolved' ORDER BY last_message_at DESC LIMIT ?")
-        .bind(MAX_RESOLVED_ROOMS_IN_INBOX),
+        .prepare(
+          `SELECT * FROM rooms
+           WHERE status IN ('queued', 'active')${scopeAnd}
+           ORDER BY
+             CASE status WHEN 'queued' THEN 0 ELSE 1 END ASC,
+             last_message_at DESC`
+        )
+        .bind(...scope.binds),
+      db
+        .prepare(`SELECT * FROM rooms WHERE status = 'resolved'${scopeAnd} ORDER BY last_message_at DESC LIMIT ?`)
+        .bind(...scope.binds, MAX_RESOLVED_ROOMS_IN_INBOX),
     ]);
     results = [
       ...(openRes.results as Record<string, unknown>[]),
@@ -1979,7 +1980,7 @@ function buildRoomFromBatchResults(
     lineChannelName =
       String(lineChannelRow.name ?? '').trim() || String(lineChannelRow.bot_display_name ?? '').trim() || 'LINE OA';
     const rawColor = String(lineChannelRow.badge_color ?? '');
-    lineChannelColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755';
+    lineChannelColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E';
     lineChannelsMap.set(lineChannelId, { id: lineChannelId, name: lineChannelName, badgeColor: lineChannelColor });
   }
   const customer = custRow ? mapCustomer(custRow, tags, Number(roomCountRow?.c ?? 1), lineChannelsMap) : undefined;
@@ -2085,6 +2086,8 @@ export async function getRoomDetailBundle(
   options?: { limit?: number }
 ) {
   const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
+  const scope = buildAdminRoomScopeSql(admin, 'r');
+  const scopeClause = scope.sql === '1=1' ? '' : ` AND ${scope.sql}`;
   const res = await db.batch([
     db.prepare('SELECT * FROM rooms WHERE id = ?').bind(roomId),
     db.prepare('SELECT * FROM customers WHERE id = (SELECT customer_id FROM rooms WHERE id = ?)').bind(roomId),
@@ -2118,20 +2121,20 @@ export async function getRoomDetailBundle(
          FROM messages m
          JOIN rooms r ON r.id = m.room_id
          LEFT JOIN categories c ON c.id = r.category_id
-         WHERE m.customer_id = (SELECT customer_id FROM rooms WHERE id = ?)
-         ORDER BY m.created_at DESC
+         WHERE m.customer_id = (SELECT customer_id FROM rooms WHERE id = ?)${scopeClause}
+         ORDER BY m.created_at DESC, m.id DESC
          LIMIT ?`
       )
-      .bind(roomId, limit + 1),
+      .bind(roomId, ...scope.binds, limit + 1),
     db
       .prepare(
         `SELECT r.id, r.status, r.created_at, r.resolved_at, COALESCE(c.name, 'ทั่วไป') AS category_name
          FROM rooms r
          LEFT JOIN categories c ON c.id = r.category_id
-         WHERE r.customer_id = (SELECT customer_id FROM rooms WHERE id = ?)
+         WHERE r.customer_id = (SELECT customer_id FROM rooms WHERE id = ?)${scopeClause}
          ORDER BY r.created_at DESC`
       )
-      .bind(roomId),
+      .bind(roomId, ...scope.binds),
     db
       .prepare(
         `SELECT h.*,
@@ -2205,29 +2208,30 @@ export async function getCustomerMessagesSince(
   db: D1Queryable,
   customerId: string,
   sinceTs: number,
-  options?: { limit?: number; beforeTs?: number }
+  options?: { limit?: number; beforeTs?: number; beforeId?: string | null }
 ): Promise<{ messages: ChatMessage[]; hasMoreMessages: boolean }> {
   const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
   const hasBefore = typeof options?.beforeTs === 'number' && Number.isFinite(options.beforeTs) && options.beforeTs > 0;
-  const sql = hasBefore
-    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+  const beforeId = typeof options?.beforeId === 'string' && options.beforeId.trim() ? options.beforeId.trim() : null;
+  const cursorSql = hasBefore
+    ? beforeId
+      ? ' AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))'
+      : ' AND m.created_at < ?'
+    : '';
+  const binds: unknown[] = [customerId, sinceTs];
+  if (hasBefore) {
+    if (beforeId) binds.push(options!.beforeTs!, options!.beforeTs!, beforeId);
+    else binds.push(options!.beforeTs!);
+  }
+  binds.push(limit + 1);
+  const sql = `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ? AND m.created_at >= ? AND m.created_at < ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at DESC
-       LIMIT ?`
-    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
-       FROM messages m
-       JOIN rooms r ON r.id = m.room_id
-       LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ? AND m.created_at >= ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at DESC
+       WHERE m.customer_id = ? AND m.created_at >= ?${cursorSql} AND COALESCE(m.is_internal, 0) = 0
+       ORDER BY m.created_at DESC, m.id DESC
        LIMIT ?`;
-  const stmt = hasBefore
-    ? db.prepare(sql).bind(customerId, sinceTs, options!.beforeTs!, limit + 1)
-    : db.prepare(sql).bind(customerId, sinceTs, limit + 1);
-  const { results } = await stmt.all<Record<string, unknown>>();
+  const { results } = await db.prepare(sql).bind(...binds).all<Record<string, unknown>>();
   const hasMoreMessages = results.length > limit;
   const messages = (hasMoreMessages ? results.slice(0, limit) : results).map(mapMessage).reverse();
   return { messages, hasMoreMessages };
@@ -2237,26 +2241,28 @@ export async function getCustomerMessagesBefore(
   db: D1Queryable,
   customerId: string,
   beforeTs: number,
-  options?: { limit?: number; includeInternal?: boolean }
+  options?: { limit?: number; includeInternal?: boolean; beforeId?: string | null; forAdmin?: Admin }
 ): Promise<{ messages: ChatMessage[]; hasMoreMessages: boolean }> {
   const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
   const includeInternal = options?.includeInternal !== false;
-  const sql = includeInternal
-    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+  const beforeId = typeof options?.beforeId === 'string' && options.beforeId.trim() ? options.beforeId.trim() : null;
+  const cursorSql = beforeId ? '(m.created_at < ? OR (m.created_at = ? AND m.id < ?))' : 'm.created_at < ?';
+  const internalSql = includeInternal ? '' : ' AND COALESCE(m.is_internal, 0) = 0';
+  const scope = options?.forAdmin ? buildAdminRoomScopeSql(options.forAdmin, 'r') : { sql: '1=1', binds: [] };
+  const scopeSql = scope.sql === '1=1' ? '' : ` AND ${scope.sql}`;
+  const binds: unknown[] = [customerId];
+  if (beforeId) binds.push(beforeTs, beforeTs, beforeId);
+  else binds.push(beforeTs);
+  binds.push(...scope.binds, limit + 1);
+
+  const sql = `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ? AND m.created_at < ?
-       ORDER BY m.created_at DESC
-       LIMIT ?`
-    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
-       FROM messages m
-       JOIN rooms r ON r.id = m.room_id
-       LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ? AND m.created_at < ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at DESC
+       WHERE m.customer_id = ? AND ${cursorSql}${internalSql}${scopeSql}
+       ORDER BY m.created_at DESC, m.id DESC
        LIMIT ?`;
-  const { results } = await db.prepare(sql).bind(customerId, beforeTs, limit + 1).all<Record<string, unknown>>();
+  const { results } = await db.prepare(sql).bind(...binds).all<Record<string, unknown>>();
   const hasMoreMessages = results.length > limit;
   const messages = (hasMoreMessages ? results.slice(0, limit) : results).map(mapMessage).reverse();
   return { messages, hasMoreMessages };
@@ -2329,7 +2335,7 @@ function canAdminAccessRawRoom(admin: Admin | undefined, row: Record<string, unk
   if (!admin) return true;
   if (hasPermission(admin, 'canViewAllCategories')) return true;
   if (row.assigned_admin_id && String(row.assigned_admin_id) === admin.id) return true;
-  if (admin.categoryIds.length === 0) return true;
+  if (admin.categoryIds.length === 0) return false;
   return admin.categoryIds.includes(String(row.category_id));
 }
 
@@ -2342,20 +2348,21 @@ export async function listCustomerDirectory(
   const qDigits = normalizePhone(q);
   const limit = Math.max(1, Math.min(5000, Number(filters.limit) || 50));
   const offset = Math.max(0, Number(filters.offset) || 0);
-  const isRestrictedAdmin = Boolean(
-    forAdmin && !hasPermission(forAdmin, 'canViewAllCategories') && forAdmin.categoryIds.length > 0
-  );
+  const isRestrictedAdmin = Boolean(forAdmin && !hasPermission(forAdmin, 'canViewAllCategories'));
 
   // Build SQL WHERE clauses so filtering + pagination happen inside D1 (avoiding full-table scans in Worker memory).
   // Uses INSTR(LOWER(...), ?) > 0 instead of LIKE to avoid D1's 50-byte LIKE pattern crash on Thai text.
   const whereParts: string[] = [];
   const binds: unknown[] = [];
 
-  const adminCatPh = isRestrictedAdmin ? forAdmin!.categoryIds.map(() => '?').join(', ') : '';
-  const buildRoomScopeSql = (alias: string) =>
-    `(${alias}.assigned_admin_id = ? OR ${alias}.category_id IN (${adminCatPh}))`;
+  const adminScope = isRestrictedAdmin && forAdmin ? buildAdminRoomScopeSql(forAdmin, 'r') : null;
+  const buildRoomScopeSql = (alias: string) => {
+    if (!forAdmin || !isRestrictedAdmin) return '1=1';
+    return buildAdminRoomScopeSql(forAdmin, alias).sql;
+  };
   const pushRoomScopeBinds = () => {
-    binds.push(forAdmin!.id, ...forAdmin!.categoryIds);
+    if (!adminScope) return;
+    binds.push(...adminScope.binds);
   };
 
   if (isRestrictedAdmin) {
@@ -2448,7 +2455,7 @@ export async function listCustomerDirectory(
     lineChannelsMap.set(id, {
       id,
       name: label,
-      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755',
+      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E',
     });
   }
 
@@ -2561,9 +2568,9 @@ export async function getCustomerDetailHistory(
   options?: { limit?: number }
 ) {
   const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
-  const isRestrictedAdmin = Boolean(
-    forAdmin && !hasPermission(forAdmin, 'canViewAllCategories') && forAdmin.categoryIds.length > 0
-  );
+  const isRestrictedAdmin = Boolean(forAdmin && !hasPermission(forAdmin, 'canViewAllCategories'));
+  const scope = isRestrictedAdmin && forAdmin ? buildAdminRoomScopeSql(forAdmin, 'r') : { sql: '1=1', binds: [] };
+  const scopeClause = scope.sql === '1=1' ? '' : ` AND ${scope.sql}`;
 
   const [custRes, tagsRes, rawRoomsRes, msgRes, lineChRes] = await db.batch([
     db.prepare('SELECT * FROM customers WHERE id = ?').bind(customerId),
@@ -2591,11 +2598,11 @@ export async function getCustomerDetailHistory(
          FROM messages m
          JOIN rooms r ON r.id = m.room_id
          LEFT JOIN categories c ON c.id = r.category_id
-         WHERE m.customer_id = ?
-         ORDER BY m.created_at DESC
+         WHERE m.customer_id = ?${scopeClause}
+         ORDER BY m.created_at DESC, m.id DESC
          LIMIT ?`
       )
-      .bind(customerId, limit + 1),
+      .bind(customerId, ...scope.binds, limit + 1),
     db
       .prepare(
         'SELECT id, name, bot_display_name, badge_color FROM line_channels WHERE id = (SELECT line_channel_id FROM customers WHERE id = ?)'
@@ -2615,24 +2622,23 @@ export async function getCustomerDetailHistory(
     lineChannelsMap.set(id, {
       id,
       name: label,
-      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755',
+      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E',
     });
   }
 
   const rawRooms = rawRoomsRes.results as Record<string, unknown>[];
   const rawMsgRows = msgRes.results as Record<string, unknown>[];
   const hasMoreMessages = rawMsgRows.length > limit;
-  const allMessages = (hasMoreMessages ? rawMsgRows.slice(0, limit) : rawMsgRows).map(mapMessage).reverse();
+  const messages = (hasMoreMessages ? rawMsgRows.slice(0, limit) : rawMsgRows).map(mapMessage).reverse();
 
   const allowedRawRooms = isRestrictedAdmin
     ? rawRooms.filter((r) => canAdminAccessRawRoom(forAdmin, r))
     : rawRooms;
 
-  if (isRestrictedAdmin && rawRooms.length > 0 && allowedRawRooms.length === 0) {
+  if (isRestrictedAdmin && allowedRawRooms.length === 0) {
     return { forbidden: true as const };
   }
 
-  const allowedRoomIds = new Set(allowedRawRooms.map((r) => String(r.id)));
   const pastRooms = allowedRawRooms.map((r) => ({
     id: String(r.id),
     categoryName: String(r.category_name),
@@ -2640,7 +2646,6 @@ export async function getCustomerDetailHistory(
     createdAt: Number(r.created_at ?? 0),
     resolvedAt: typeof r.resolved_at === 'number' ? r.resolved_at : null,
   }));
-  const messages = isRestrictedAdmin ? allMessages.filter((m) => allowedRoomIds.has(m.roomId)) : allMessages;
 
   return {
     forbidden: false as const,
@@ -2668,15 +2673,13 @@ export async function updateCustomerProfile(
     return { ok: false, status: 404, error: 'ไม่พบข้อมูลลูกค้า' };
   }
 
-  const isRestrictedAdmin = Boolean(
-    forAdmin && !hasPermission(forAdmin, 'canViewAllCategories') && forAdmin.categoryIds.length > 0
-  );
+  const isRestrictedAdmin = Boolean(forAdmin && !hasPermission(forAdmin, 'canViewAllCategories'));
   if (isRestrictedAdmin) {
     const { results: rawRooms } = await db
       .prepare('SELECT id, category_id, assigned_admin_id FROM rooms WHERE customer_id = ?')
       .bind(customerId)
       .all<Record<string, unknown>>();
-    if (rawRooms.length > 0 && !rawRooms.some((r) => canAdminAccessRawRoom(forAdmin, r))) {
+    if (!rawRooms.some((r) => canAdminAccessRawRoom(forAdmin, r))) {
       return { ok: false, status: 403, error: 'ไม่มีสิทธิ์แก้ไขข้อมูลลูกค้าในหมวดหมู่นี้' };
     }
   }
@@ -2748,7 +2751,7 @@ export async function updateCustomerProfile(
     lineChannelsMap.set(id, {
       id,
       name: label,
-      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755',
+      badgeColor: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E',
     });
   }
 
@@ -3140,15 +3143,16 @@ export async function saveMessage(
     skipExternalDedupCheck?: boolean;
     skipCustomerLastSeenUpdate?: boolean;
     preloadedRoom?: Room;
+    publicMediaOrigin?: string;
   }
 ): Promise<{ message: ChatMessage; room: Room; created: boolean }> {
   const isCustomerSender = input.senderType === 'customer';
   const safeImageUrl =
     isCustomerSender && !input.allowExternalImageUrl
-      ? sanitizeCustomerUploadUrl(input.imageUrl)
+      ? sanitizeCustomerUploadUrl(input.imageUrl, input.publicMediaOrigin)
       : sanitizeImageUrl(input.imageUrl);
   const safeAttachmentUrl = isCustomerSender
-    ? sanitizeCustomerUploadUrl(input.attachmentUrl)
+    ? sanitizeCustomerUploadUrl(input.attachmentUrl, input.publicMediaOrigin)
     : sanitizeImageUrl(input.attachmentUrl);
   const safeAttachmentName = input.attachmentName ? String(input.attachmentName).trim().slice(0, 180) : null;
   const safeAttachmentMime = input.attachmentMime ? String(input.attachmentMime).trim().slice(0, 120) : null;
@@ -3432,13 +3436,60 @@ export async function handoffRoom(
   if (!roomRow || roomRow.status === 'resolved') return null;
 
   const nextCategoryId = input.toCategoryId || String(roomRow.category_id);
+  const now = Date.now();
+  // Idempotency guard against WS timeout -> REST fallback duplicate handoffs within 15s
+  const recentDup = await db
+    .prepare(
+      `SELECT h.*, fa.name AS from_admin_name, ta.name AS to_admin_name, fc.name AS from_category_name, tc.name AS to_category_name
+       FROM handoff_logs h
+       LEFT JOIN admins fa ON fa.id = h.from_admin_id
+       LEFT JOIN admins ta ON ta.id = h.to_admin_id
+       LEFT JOIN categories fc ON fc.id = h.from_category_id
+       LEFT JOIN categories tc ON tc.id = h.to_category_id
+       WHERE h.room_id = ?
+         AND COALESCE(h.from_admin_id, '') = ?
+         AND COALESCE(h.to_admin_id, '') = ?
+         AND COALESCE(h.to_category_id, '') = ?
+         AND h.created_at >= ?
+       ORDER BY h.created_at DESC
+       LIMIT 1`
+    )
+    .bind(input.roomId, input.fromAdminId || '', input.toAdminId || '', nextCategoryId, now - 15_000)
+    .first<Record<string, unknown>>();
+  if (recentDup) {
+    const existingRoom = await getRoomById(db, input.roomId);
+    const existingSys = await db
+      .prepare("SELECT * FROM messages WHERE room_id = ? AND sender_type = 'system' ORDER BY created_at DESC LIMIT 1")
+      .bind(input.roomId)
+      .first<Record<string, unknown>>();
+    if (existingRoom && existingSys) {
+      return {
+        room: existingRoom,
+        handoff: {
+          id: String(recentDup.id),
+          roomId: String(recentDup.room_id),
+          fromAdminId: recentDup.from_admin_id ? String(recentDup.from_admin_id) : null,
+          fromAdminName: recentDup.from_admin_name ? String(recentDup.from_admin_name) : null,
+          toAdminId: recentDup.to_admin_id ? String(recentDup.to_admin_id) : null,
+          toAdminName: recentDup.to_admin_name ? String(recentDup.to_admin_name) : null,
+          fromCategoryId: recentDup.from_category_id ? String(recentDup.from_category_id) : null,
+          fromCategoryName: recentDup.from_category_name ? String(recentDup.from_category_name) : null,
+          toCategoryId: recentDup.to_category_id ? String(recentDup.to_category_id) : null,
+          toCategoryName: recentDup.to_category_name ? String(recentDup.to_category_name) : null,
+          note: String(recentDup.note ?? ''),
+          createdAt: Number(recentDup.created_at ?? 0),
+        },
+        systemMessage: mapMessage(existingSys),
+      };
+    }
+  }
+
   const [fromAdmin, toAdmin, toCategory] = await Promise.all([
     getAdminById(db, input.fromAdminId),
     input.toAdminId ? getAdminById(db, input.toAdminId) : Promise.resolve(null),
     db.prepare('SELECT * FROM categories WHERE id = ?').bind(nextCategoryId).first<Record<string, unknown>>(),
   ]);
 
-  const now = Date.now();
   const nextStatus: RoomStatus = toAdmin ? 'active' : 'queued';
   const logId = `ho_${crypto.randomUUID().slice(0, 10)}`;
 
@@ -3577,60 +3628,29 @@ export async function resolveRoomByCustomer(
   return { room: saved.room, systemMessage: saved.message, alreadyResolved: false };
 }
 
-export async function markRoomReadIfUnread(db: D1Database, roomId: string): Promise<boolean> {
-  const result = await db
-    .prepare('UPDATE rooms SET unread_by_admin = 0 WHERE id = ? AND unread_by_admin > 0')
-    .bind(roomId)
-    .run();
-  return (result.meta?.changes ?? 0) > 0;
-}
-
-export async function markRoomReadAndClaimLineToken(
+export async function markRoomReadAndFetchLineToken(
   db: D1Database,
   roomId: string
 ): Promise<{ changed: boolean; markAsReadToken: string | null; lineChannelId: string | null }> {
-  const row = await db
-    .prepare(
-      `UPDATE rooms
-       SET unread_by_admin = 0,
-           line_mark_as_read_token = NULL
-       WHERE id = ? AND (unread_by_admin > 0 OR (line_mark_as_read_token IS NOT NULL AND line_mark_as_read_token != ''))
-       RETURNING line_mark_as_read_token, line_channel_id`
-    )
-    .bind(roomId)
-    .first<{ line_mark_as_read_token: string | null; line_channel_id: string | null }>();
-  if (!row) {
-    return { changed: false, markAsReadToken: null, lineChannelId: null };
-  }
-  // Note: SQLite RETURNING returns the post-update value (NULL); fetch token atomically via SELECT before UPDATE in a batch
-  return { changed: true, markAsReadToken: null, lineChannelId: row.line_channel_id ?? null };
-}
-
-export async function claimRoomMarkAsReadToken(
-  db: D1Database,
-  roomId: string
-): Promise<{ markAsReadToken: string; lineChannelId: string } | null> {
-  const [selectRes] = await db.batch([
+  const [selectRes, updateRes] = await db.batch([
     db
       .prepare(
         "SELECT line_mark_as_read_token, line_channel_id FROM rooms WHERE id = ? AND line_mark_as_read_token IS NOT NULL AND line_mark_as_read_token != ''"
       )
       .bind(roomId),
     db
-      .prepare('UPDATE rooms SET unread_by_admin = 0, line_mark_as_read_token = NULL WHERE id = ?')
+      .prepare(
+        "UPDATE rooms SET unread_by_admin = 0, line_mark_as_read_token = NULL WHERE id = ? AND (unread_by_admin > 0 OR (line_mark_as_read_token IS NOT NULL AND line_mark_as_read_token != ''))"
+      )
       .bind(roomId),
   ]);
+  const changed = (updateRes.meta?.changes ?? 0) > 0;
   const row = selectRes.results[0] as { line_mark_as_read_token?: string; line_channel_id?: string } | undefined;
-  if (!row?.line_mark_as_read_token || !row?.line_channel_id) return null;
   return {
-    markAsReadToken: String(row.line_mark_as_read_token),
-    lineChannelId: String(row.line_channel_id),
+    changed,
+    markAsReadToken: row?.line_mark_as_read_token ? String(row.line_mark_as_read_token) : null,
+    lineChannelId: row?.line_channel_id ? String(row.line_channel_id) : null,
   };
-}
-
-export async function markRoomRead(db: D1Database, roomId: string): Promise<Room | null> {
-  await db.prepare('UPDATE rooms SET unread_by_admin = 0 WHERE id = ? AND unread_by_admin > 0').bind(roomId).run();
-  return getRoomById(db, roomId);
 }
 
 // --- Analytics ---
@@ -3658,18 +3678,27 @@ export async function getAnalyticsSummary(
   let toTs: number | null = null;
   let rangeLabel = 'ทั้งหมด';
 
+  const shiftedNow = new Date(now + tzOffsetMs);
+  const todayMidnightUtc = Date.UTC(
+    shiftedNow.getUTCFullYear(),
+    shiftedNow.getUTCMonth(),
+    shiftedNow.getUTCDate(),
+    0,
+    0,
+    0,
+    0
+  );
+
   if (range === 'today') {
-    const shifted = new Date(now + tzOffsetMs);
-    const startUtc = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate(), 0, 0, 0, 0);
-    fromTs = startUtc - tzOffsetMs;
+    fromTs = todayMidnightUtc - tzOffsetMs;
     toTs = now;
     rangeLabel = 'วันนี้';
   } else if (range === '7d') {
-    fromTs = now - 7 * 24 * 3_600_000;
+    fromTs = todayMidnightUtc - 6 * 86_400_000 - tzOffsetMs;
     toTs = now;
     rangeLabel = '7 วันล่าสุด';
   } else if (range === '30d') {
-    fromTs = now - 30 * 24 * 3_600_000;
+    fromTs = todayMidnightUtc - 29 * 86_400_000 - tzOffsetMs;
     toTs = now;
     rangeLabel = '30 วันล่าสุด';
   } else if (range === 'custom' && typeof options?.fromTs === 'number' && Number.isFinite(options.fromTs)) {
@@ -3692,36 +3721,124 @@ export async function getAnalyticsSummary(
   const whereClause = hasRange ? 'WHERE created_at >= ? AND created_at <= ?' : '';
   const rangeBinds: number[] = hasRange ? [fromTs!, toTs!] : [];
 
-  // Determine bucket parameters for hourly / daily volume SQL GROUP BY
+  // Determine bucket parameters for hourly / daily / monthly volume SQL GROUP BY
   const spanMs = hasRange ? toTs! - fromTs! : 0;
-  const isDailyBuckets = range === '7d' || range === '30d' || (range === 'custom' && spanMs > 48 * 3_600_000);
-  let bucketStartOrigin: number;
-  let bucketStepMs: number;
-  let bucketCount: number;
+  let volumeGranularity: 'hour' | 'day' | 'month' = 'hour';
+  let bucketStartOrigin = todayMidnightUtc - tzOffsetMs;
+  let bucketStepMs = 3_600_000;
+  let bucketCount = 24;
   let bucketLabels: string[] = [];
+  let monthKeys: string[] = [];
 
-  if (isDailyBuckets) {
-    bucketCount = range === '7d' ? 7 : range === '30d' ? 14 : Math.min(14, Math.max(2, Math.ceil(spanMs / 86_400_000)));
-    const endMs = toTs ?? now;
-    bucketStartOrigin = fromTs ?? endMs - bucketCount * 86_400_000;
-    bucketStepMs = Math.max(3_600_000, Math.ceil((endMs - bucketStartOrigin) / bucketCount));
+  if (range === 'all') {
+    const minRow = await db.prepare('SELECT MIN(created_at) AS min_ts FROM rooms').first<{ min_ts: number | null }>();
+    const minTs = typeof minRow?.min_ts === 'number' && minRow.min_ts > 0 ? minRow.min_ts : null;
+    if (!minTs || minTs >= todayMidnightUtc - tzOffsetMs) {
+      volumeGranularity = 'hour';
+      bucketCount = 24;
+      bucketStepMs = 3_600_000;
+      bucketStartOrigin = todayMidnightUtc - tzOffsetMs;
+      for (let i = 0; i < bucketCount; i++) {
+        bucketLabels.push(`${String(i).padStart(2, '0')}:00`);
+      }
+    } else if (now - minTs <= 35 * 86_400_000) {
+      volumeGranularity = 'day';
+      const minShifted = new Date(minTs + tzOffsetMs);
+      const minMidnightUtc = Date.UTC(
+        minShifted.getUTCFullYear(),
+        minShifted.getUTCMonth(),
+        minShifted.getUTCDate(),
+        0,
+        0,
+        0,
+        0
+      );
+      bucketCount = Math.max(2, Math.min(35, Math.round((todayMidnightUtc - minMidnightUtc) / 86_400_000) + 1));
+      bucketStepMs = 86_400_000;
+      bucketStartOrigin = todayMidnightUtc - (bucketCount - 1) * 86_400_000 - tzOffsetMs;
+      for (let i = 0; i < bucketCount; i++) {
+        const d = new Date(bucketStartOrigin + i * 86_400_000 + tzOffsetMs);
+        bucketLabels.push(`${d.getUTCDate()}/${d.getUTCMonth() + 1}`);
+      }
+    } else {
+      volumeGranularity = 'month';
+      const curYear = shiftedNow.getUTCFullYear();
+      const curMonth = shiftedNow.getUTCMonth();
+      const minShifted = new Date(minTs + tzOffsetMs);
+      const totalMonthsSpan =
+        (curYear - minShifted.getUTCFullYear()) * 12 + (curMonth - minShifted.getUTCMonth()) + 1;
+      bucketCount = Math.max(2, Math.min(12, totalMonthsSpan));
+      for (let i = bucketCount - 1; i >= 0; i--) {
+        const d = new Date(Date.UTC(curYear, curMonth - i, 1));
+        const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+        monthKeys.push(ym);
+        bucketLabels.push(`${d.getUTCMonth() + 1}/${String(d.getUTCFullYear()).slice(-2)}`);
+      }
+    }
+  } else if (range === 'today' || (range === 'custom' && spanMs <= 48 * 3_600_000)) {
+    volumeGranularity = 'hour';
+    if (range === 'today') {
+      bucketCount = 24;
+      bucketStepMs = 3_600_000;
+      bucketStartOrigin = todayMidnightUtc - tzOffsetMs;
+      for (let i = 0; i < bucketCount; i++) {
+        bucketLabels.push(`${String(i).padStart(2, '0')}:00`);
+      }
+    } else {
+      bucketStepMs = 3_600_000;
+      bucketCount = Math.max(1, Math.min(48, Math.ceil(Math.max(3_600_000, spanMs) / 3_600_000)));
+      bucketStartOrigin = fromTs!;
+      for (let i = 0; i < bucketCount; i++) {
+        const d = new Date(bucketStartOrigin + i * bucketStepMs + tzOffsetMs);
+        bucketLabels.push(`${String(d.getUTCHours()).padStart(2, '0')}:00`);
+      }
+    }
+  } else {
+    volumeGranularity = 'day';
+    if (range === '7d') {
+      bucketCount = 7;
+      bucketStepMs = 86_400_000;
+      bucketStartOrigin = fromTs!;
+    } else if (range === '30d') {
+      bucketCount = 30;
+      bucketStepMs = 86_400_000;
+      bucketStartOrigin = fromTs!;
+    } else {
+      bucketCount = Math.min(30, Math.max(2, Math.ceil(spanMs / 86_400_000)));
+      bucketStartOrigin = fromTs!;
+      bucketStepMs = Math.max(3_600_000, Math.ceil((toTs! - bucketStartOrigin) / bucketCount));
+    }
     for (let i = 0; i < bucketCount; i++) {
       const bStart = bucketStartOrigin + i * bucketStepMs;
       const d = new Date(bStart + tzOffsetMs);
       bucketLabels.push(`${d.getUTCDate()}/${d.getUTCMonth() + 1}`);
     }
-  } else {
-    bucketCount = 12;
-    const endRef = toTs ?? now;
-    bucketStepMs = 3_600_000;
-    bucketStartOrigin = endRef - bucketCount * bucketStepMs;
-    for (let i = 0; i < bucketCount; i++) {
-      const bEnd = bucketStartOrigin + (i + 1) * bucketStepMs;
-      const d = new Date(bEnd + tzOffsetMs);
-      bucketLabels.push(`${String(d.getUTCHours()).padStart(2, '0')}:00`);
-    }
   }
-  const bucketRangeEnd = bucketStartOrigin + bucketCount * bucketStepMs;
+  const bucketRangeEnd =
+    volumeGranularity === 'day'
+      ? Math.max(toTs ?? now, bucketStartOrigin + bucketCount * bucketStepMs)
+      : bucketStartOrigin + bucketCount * bucketStepMs;
+  const volumeQueryStmt =
+    volumeGranularity === 'month'
+      ? db
+          .prepare(
+            `SELECT
+               strftime('%Y-%m', (created_at + ?) / 1000, 'unixepoch') AS month_key,
+               COUNT(*) AS c
+             FROM rooms
+             GROUP BY month_key`
+          )
+          .bind(tzOffsetMs)
+      : db
+          .prepare(
+            `SELECT
+               CAST((created_at - ?) / ? AS INTEGER) AS bucket_idx,
+               COUNT(*) AS c
+             FROM rooms
+             WHERE created_at >= ? AND created_at <= ?
+             GROUP BY bucket_idx`
+          )
+          .bind(bucketStartOrigin, bucketStepMs, bucketStartOrigin, bucketRangeEnd);
 
   // Execute all metadata + lean SQL GROUP BY aggregations in 1 single D1 batch round-trip
   // (Overall totals are derived from category GROUP BY; customer totals & returning are collapsed into 1 scan; CSAT/SLA scans removed)
@@ -3767,16 +3884,7 @@ export async function getAnalyticsSummary(
       )
       .bind(...rangeBinds),
 
-    db
-      .prepare(
-        `SELECT
-           CAST((created_at - ?) / ? AS INTEGER) AS bucket_idx,
-           COUNT(*) AS c
-         FROM rooms
-         WHERE created_at >= ? AND created_at < ?
-         GROUP BY bucket_idx`
-      )
-      .bind(bucketStartOrigin, bucketStepMs, bucketStartOrigin, bucketRangeEnd + (isDailyBuckets ? 1 : 0)),
+    volumeQueryStmt,
 
     db
       .prepare(
@@ -3861,9 +3969,19 @@ export async function getAnalyticsSummary(
   });
 
   const volMap = new Map<number, number>();
-  for (const r of volumeRows.results) {
-    const idx = Math.max(0, Math.min(bucketCount - 1, Number(r.bucket_idx)));
-    volMap.set(idx, (volMap.get(idx) ?? 0) + Number(r.c));
+  if (volumeGranularity === 'month') {
+    const monthIdxMap = new Map(monthKeys.map((ym, i) => [ym, i]));
+    for (const r of volumeBatchRes.results as Array<{ month_key?: string; c: number }>) {
+      const idx = r.month_key ? monthIdxMap.get(String(r.month_key)) : undefined;
+      if (idx !== undefined) {
+        volMap.set(idx, (volMap.get(idx) ?? 0) + Number(r.c));
+      }
+    }
+  } else {
+    for (const r of volumeRows.results) {
+      const idx = Math.max(0, Math.min(bucketCount - 1, Number(r.bucket_idx)));
+      volMap.set(idx, (volMap.get(idx) ?? 0) + Number(r.c));
+    }
   }
   const hourlyVolume = bucketLabels.map((label, idx) => ({
     hour: label,
@@ -3896,7 +4014,7 @@ export async function getAnalyticsSummary(
     const rawColor = String(ch.badge_color ?? '');
     lineChMetaMap.set(id, {
       label: `LINE · ${label}`,
-      color: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755',
+      color: HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E',
     });
   }
 
@@ -3911,7 +4029,7 @@ export async function getAnalyticsSummary(
       channelType: chType,
       lineChannelId: chId,
       label: chType === 'web' ? 'แชตหน้าเว็บ (Web)' : meta?.label || 'LINE OA',
-      color: chType === 'web' ? '#4F46E5' : meta?.color || '#06C755',
+      color: chType === 'web' ? '#4F46E5' : meta?.color || '#058B3E',
       total: Number(r.total ?? 0),
       queued: Number(r.queued ?? 0),
       active: Number(r.active ?? 0),
@@ -3938,6 +4056,7 @@ export async function getAnalyticsSummary(
     slaComplianceRate,
     categoryBreakdown,
     hourlyVolume,
+    volumeGranularity,
     agentWorkload,
     channelBreakdown,
   };
@@ -4059,7 +4178,7 @@ export async function createLineChannel(
 ): Promise<LineChannelRawRow> {
   const id = `line_ch_${crypto.randomUUID().slice(0, 8)}`;
   const now = Date.now();
-  const safeColor = HEX_COLOR_RE.test(input.badgeColor) ? input.badgeColor.toUpperCase() : '#06C755';
+  const safeColor = HEX_COLOR_RE.test(input.badgeColor) ? input.badgeColor.toUpperCase() : '#058B3E';
   const safeName = input.name.trim().slice(0, 80);
   const safeOrigin = input.publicOrigin.trim().replace(/\/+$/, '');
 
@@ -4340,18 +4459,6 @@ export async function getExistingLineCustomerRow(
     .prepare('SELECT * FROM customers WHERE line_channel_id = ? AND line_user_id = ?')
     .bind(lineChannelId, lineUserId)
     .first<Record<string, unknown>>();
-}
-
-export async function hasExternalMessageInRoom(
-  db: D1Database,
-  roomId: string,
-  externalMessageId: string
-): Promise<boolean> {
-  const row = await db
-    .prepare('SELECT 1 AS ok FROM messages WHERE room_id = ? AND external_message_id = ? LIMIT 1')
-    .bind(roomId, externalMessageId)
-    .first();
-  return Boolean(row);
 }
 
 export async function upsertLineCustomer(
@@ -4787,25 +4894,51 @@ export async function incrementLineBroadcastProgress(
   db: D1Database,
   broadcastId: string,
   sentDelta: number,
-  failedDelta: number,
+  completedChunkDelta: number,
+  failedChunkDelta: number,
   errorMessage?: string
-): Promise<{ sentRecipients: number; failedChunks: number; estimatedRecipients: number } | null> {
+): Promise<{
+  sentRecipients: number;
+  completedChunks: number;
+  failedChunks: number;
+  totalChunks: number;
+  estimatedRecipients: number;
+  status: LineBroadcastStatus;
+} | null> {
   const row = await db
     .prepare(
       `UPDATE line_broadcasts
        SET sent_recipients = sent_recipients + ?,
+           completed_chunks = completed_chunks + ?,
            failed_chunks = failed_chunks + ?,
            error_message = CASE WHEN ? != '' THEN ? ELSE error_message END
        WHERE id = ?
-       RETURNING sent_recipients, failed_chunks, estimated_recipients`
+       RETURNING sent_recipients, completed_chunks, failed_chunks, total_chunks, estimated_recipients, status`
     )
-    .bind(sentDelta, failedDelta, errorMessage || '', (errorMessage || '').slice(0, 500), broadcastId)
-    .first<{ sent_recipients: number; failed_chunks: number; estimated_recipients: number }>();
+    .bind(
+      sentDelta,
+      completedChunkDelta,
+      failedChunkDelta,
+      errorMessage || '',
+      (errorMessage || '').slice(0, 500),
+      broadcastId
+    )
+    .first<{
+      sent_recipients: number;
+      completed_chunks: number;
+      failed_chunks: number;
+      total_chunks: number;
+      estimated_recipients: number;
+      status: string;
+    }>();
   if (!row) return null;
   return {
     sentRecipients: Number(row.sent_recipients ?? 0),
+    completedChunks: Number(row.completed_chunks ?? 0),
     failedChunks: Number(row.failed_chunks ?? 0),
+    totalChunks: Number(row.total_chunks ?? 0),
     estimatedRecipients: Number(row.estimated_recipients ?? 0),
+    status: (row.status as LineBroadcastStatus) || 'sending',
   };
 }
 
@@ -4903,6 +5036,7 @@ export async function createLineBroadcastRecord(
     targetTagIds: string[];
     messages: LineBroadcastBlock[];
     estimatedRecipients: number;
+    totalChunks?: number;
     retryKey: string;
     createdByAdminId: string;
   }
@@ -4913,9 +5047,9 @@ export async function createLineBroadcastRecord(
     .prepare(
       `INSERT INTO line_broadcasts (
         id, line_channel_id, mode, target_tag_ids_json, messages_json,
-        estimated_recipients, sent_recipients, failed_chunks, status, retry_key,
-        error_message, created_by_admin_id, created_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'sending', ?, '', ?, ?, NULL)`
+        estimated_recipients, sent_recipients, failed_chunks, total_chunks, completed_chunks,
+        status, retry_key, error_message, created_by_admin_id, created_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 0, 'sending', ?, '', ?, ?, NULL)`
     )
     .bind(
       id,
@@ -4924,6 +5058,7 @@ export async function createLineBroadcastRecord(
       JSON.stringify(input.targetTagIds),
       JSON.stringify(input.messages),
       input.estimatedRecipients,
+      Math.max(0, Math.round(input.totalChunks ?? 0)),
       input.retryKey,
       input.createdByAdminId,
       now
@@ -4941,18 +5076,25 @@ export async function updateLineBroadcastRecord(
     status: LineBroadcastStatus;
     errorMessage?: string;
     completedAt?: number | null;
+    onlyIfSending?: boolean;
   }
 ): Promise<void> {
+  const sendingGuard = patch.onlyIfSending ? " AND status = 'sending'" : '';
   await db
     .prepare(
       `UPDATE line_broadcasts
-       SET sent_recipients = ?, failed_chunks = ?, status = ?, error_message = ?, completed_at = ?
-       WHERE id = ?`
+       SET sent_recipients = ?,
+           failed_chunks = ?,
+           status = ?,
+           error_message = CASE WHEN ? != '' THEN ? ELSE error_message END,
+           completed_at = ?
+       WHERE id = ?${sendingGuard}`
     )
     .bind(
       patch.sentRecipients,
       patch.failedChunks,
       patch.status,
+      (patch.errorMessage || '').slice(0, 500),
       (patch.errorMessage || '').slice(0, 500),
       patch.completedAt ?? Date.now(),
       id
@@ -4960,8 +5102,24 @@ export async function updateLineBroadcastRecord(
     .run();
 }
 
+export async function cleanupStuckLineBroadcasts(db: D1Database, maxAgeMs = 3_600_000): Promise<number> {
+  const now = Date.now();
+  const cutoff = now - maxAgeMs;
+  const res = await db
+    .prepare(
+      `UPDATE line_broadcasts
+       SET status = CASE WHEN sent_recipients > 0 THEN 'partial_failed' ELSE 'failed' END,
+           completed_at = ?,
+           error_message = CASE WHEN error_message = '' THEN 'ส่งข้อความหมดเวลาในคิว (Timeout)' ELSE error_message END
+       WHERE status = 'sending' AND created_at < ?`
+    )
+    .bind(now, cutoff)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
 export async function listLineBroadcasts(
-  db: D1Database,
+  db: D1Queryable,
   lineChannelId?: string,
   limit = 40
 ): Promise<LineBroadcastRecord[]> {
@@ -5011,7 +5169,7 @@ export async function listLineBroadcasts(
     }
     const chLabel = String(r.ch_name ?? '').trim() || String(r.ch_bot_name ?? '').trim() || 'LINE OA';
     const rawColor = String(r.ch_color ?? '');
-    const chColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#06C755';
+    const chColor = HEX_COLOR_RE.test(rawColor) ? rawColor.toUpperCase() : '#058B3E';
     return {
       id: String(r.id),
       lineChannelId: String(r.line_channel_id),
@@ -5023,6 +5181,8 @@ export async function listLineBroadcasts(
       estimatedRecipients: Number(r.estimated_recipients ?? 0),
       sentRecipients: Number(r.sent_recipients ?? 0),
       failedChunks: Number(r.failed_chunks ?? 0),
+      totalChunks: Number(r.total_chunks ?? 0),
+      completedChunks: Number(r.completed_chunks ?? 0),
       status: (r.status as LineBroadcastStatus) || 'completed',
       errorMessage: String(r.error_message ?? ''),
       createdByAdminId: String(r.created_by_admin_id ?? ''),

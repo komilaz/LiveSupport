@@ -24,6 +24,7 @@ import {
 import React, { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import type { LiveDeskState } from '../../hooks/useLiveDesk.ts';
+import { getAccessibleSolidColor } from '../../lib/branding.ts';
 import { cn, formatDateTime } from '../../lib/utils.ts';
 import type { LineAuthMode, LineChannelPublic, LineConnectionStatus } from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
@@ -136,7 +137,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
   const openEditModal = (ch: LineChannelPublic) => {
     setEditing(ch);
     setName(ch.name || '');
-    setBadgeColor(ch.badgeColor || '#06C755');
+    setBadgeColor(ch.badgeColor || '#058B3E');
     setAuthMode(ch.authMode || 'stateless');
     setChannelId(ch.channelId || '');
     setChannelSecret('');
@@ -165,6 +166,12 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
 
     setSaving(true);
     try {
+      const credentialsChanged =
+        !editing ||
+        Boolean(channelSecret.trim()) ||
+        Boolean(accessToken.trim()) ||
+        authMode !== editing.authMode ||
+        channelId.trim() !== editing.channelId;
       const payload: Record<string, unknown> = {
         name: name.trim(),
         badgeColor,
@@ -174,8 +181,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
         enabled,
         welcomeOnFollow,
         sendOfflineAutoReply,
-        autoSetWebhook: true,
-        verify: true,
+        ...(credentialsChanged ? { autoSetWebhook: true, verify: true } : { skipVerify: true }),
       };
       if (channelSecret.trim()) payload.channelSecret = channelSecret.trim();
       if (accessToken.trim()) payload.accessToken = accessToken.trim();
@@ -198,6 +204,8 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
 
       if (data.ok && data.checks?.webhookActive && data.checks?.webhookEndpointMatches) {
         toast.success('เชื่อมต่อ LINE OA และตั้งค่า Webhook สำเร็จเรียบร้อยแล้ว');
+      } else if (data.ok && data.checks && !data.checks.webhookEndpointMatches) {
+        toast.warning('บันทึกและยืนยันคีย์สำเร็จแล้ว แต่ Webhook URL บน LINE ยังไม่ตรงกับเว็บนี้ กรุณากด "ตั้ง Webhook อัตโนมัติ"');
       } else if (data.ok && data.checks && !data.checks.webhookActive) {
         toast.warning('บันทึกและยืนยันคีย์สำเร็จแล้ว เหลือเปิดสวิตช์ Webhook ใน LINE Official Account Manager แล้วกดทดสอบอีกครั้ง');
       } else if (data.ok) {
@@ -264,7 +272,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
   const handleRefreshQuota = async (ch: LineChannelPublic) => {
     setChannelBusy(ch.id, 'quota');
     try {
-      const res = await desk.authFetch(`/api/line/channels/${encodeURIComponent(ch.id)}/quota`);
+      const res = await desk.authFetch(`/api/line/channels/${encodeURIComponent(ch.id)}/quota`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!desk.connected) await desk.refreshLineChannels();
       if (!res.ok || !data.ok) {
@@ -319,7 +327,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
         <div className="px-4 sm:px-5 py-4 border-b border-border flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-foreground flex items-center gap-2">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#06C755]" />
+              <span className="h-2.5 w-2.5 rounded-full bg-[#058B3E]" />
               <span>เชื่อมต่อ LINE Official Account (รองรับหลายบัญชีแยกสถานะชัดเจน)</span>
             </h2>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -514,7 +522,10 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
                           referrerPolicy="no-referrer"
                         />
                       ) : (
-                        <span className="text-xs font-bold text-white px-1.5 py-0.5 rounded" style={{ backgroundColor: ch.badgeColor }}>
+                        <span
+                          className="text-xs font-bold text-white px-1.5 py-0.5 rounded"
+                          style={{ backgroundColor: getAccessibleSolidColor(ch.badgeColor || '#058B3E') }}
+                        >
                           LINE
                         </span>
                       )}
@@ -536,13 +547,11 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
                           <span className={cn('h-1.5 w-1.5 rounded-full', meta.dotClass)} />
                           {meta.label}
                         </span>
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-secondary text-[10.5px] text-muted-foreground">
-                          {ch.accountType === 'verified'
-                            ? 'บัญชีรับรอง (ดึงผู้ติดตามได้)'
-                            : ch.accountType === 'unverified'
-                              ? 'บัญชีทั่วไป (โล่เทา)'
-                              : 'ยังไม่ตรวจประเภทโล่'}
-                        </span>
+                        {ch.accountType !== 'unknown' && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-secondary text-[10.5px] text-muted-foreground">
+                            {ch.accountType === 'verified' ? 'บัญชีรับรอง (ดึงผู้ติดตามได้)' : 'บัญชีทั่วไป (โล่เทา)'}
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                         {ch.botBasicId && <span className="font-mono text-foreground">{ch.botBasicId}</span>}
@@ -574,6 +583,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
                       onClick={() => handleToggleEnabled(ch)}
                       className="h-8 w-8"
                       title={ch.enabled ? 'ปิดรับแชตชั่วคราว' : 'เปิดรับแชต'}
+                      aria-label={ch.enabled ? `ปิดรับแชตชั่วคราวสำหรับ ${ch.name}` : `เปิดรับแชตสำหรับ ${ch.name}`}
                     >
                       <Power className={cn('h-3.5 w-3.5', ch.enabled ? 'text-emerald-600' : 'text-muted-foreground')} />
                     </Button>
@@ -584,6 +594,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
                       onClick={() => openEditModal(ch)}
                       className="h-8 w-8"
                       title="แก้ไขการตั้งค่า"
+                      aria-label={`แก้ไขการตั้งค่า ${ch.name}`}
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
@@ -594,6 +605,7 @@ export function LineSettingsSection({ desk }: { desk: LiveDeskState }) {
                       onClick={() => setPendingDelete(ch)}
                       className="h-8 w-8"
                       title="ยกเลิกการเชื่อมต่อ"
+                      aria-label={`ยกเลิกการเชื่อมต่อ ${ch.name}`}
                     >
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>

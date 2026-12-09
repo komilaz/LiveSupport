@@ -148,7 +148,7 @@ export function GuideIllustration({
         {showHighlight && hl && !isFullFrame && (
           <div
             aria-hidden="true"
-            className="absolute pointer-events-none rounded-lg border-2 border-primary bg-primary/[0.07] shadow-[0_0_0_3px_rgba(79,70,229,0.22)] transition-all duration-200"
+            className="absolute pointer-events-none rounded-lg border-2 border-primary bg-primary/[0.07] ring-4 ring-primary/25 transition-all duration-200"
             style={{
               left: `${hl.x}%`,
               top: `${hl.y}%`,

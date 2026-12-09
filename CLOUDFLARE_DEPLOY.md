@@ -164,3 +164,7 @@ npm run release:staging
 - **Static Assets:** ไฟล์ JS/CSS/ฟอนต์ใต้ `/assets/*` เสิร์ฟฟรี 100% ไม่นับเป็น Worker request
 - **Cron Cleanup:** รัน `"0 3 * * *"` ล้าง session หมดอายุออกจาก D1 อัตโนมัติทุกวัน
 - **Usage & Billing Alerts:** เข้า **Cloudflare Dashboard → Notifications → Add → Billing / Usage Based Billing** ตั้งแจ้งเตือนเมื่อการใช้งาน Workers / D1 / R2 / Durable Objects เข้าใกล้ขีดจำกัดโควต้า (เช่น 75% และ 90%) เพื่อให้คุมค่าใช้จ่ายอยู่ในแพ็กเกจ **\$5/เดือน** เสมอ
+
+### 5.7 ประสิทธิภาพฐานข้อมูลและสื่อ (D1 Read Replication & R2 Tiered Cache)
+- **D1 Read Replication:** สำหรับ Production ที่เริ่มมีผู้ใช้งานหลายภูมิภาค เปิดใช้งาน **Read Replication (`auto`)** ที่ **Cloudflare Dashboard → D1 → เลือกฐานข้อมูล → Settings → Read replication** (โค้ดหลังบ้านรองรับผ่าน `getReadDb(c.env.DB)` สำหรับหน้า Analytics, Customer History และ Broadcast History แล้ว)
+- **R2 Smart Tiered Cache:** เมื่อผูก Custom Domain ของ R2 (เช่น `media.yourdomain.com`) แนะนำเปิด **Caching → Tiered Cache → Smart Tiered Caching Topology** บน Zone เพื่อให้ไฟล์รูปภาพที่มี `Cache-Control: public, max-age=31536000, immutable` ถูกแคชใกล้ผู้ใช้ทั่วประเทศโดยไม่กิน R2 Class B Operations

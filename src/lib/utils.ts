@@ -17,10 +17,12 @@ const TH_DATE_FMT = new Intl.DateTimeFormat('th-TH', {
 });
 
 export function formatTime(ts: number): string {
+  if (!Number.isFinite(ts)) return '—';
   return TH_TIME_FMT.format(ts);
 }
 
 export function formatDate(ts: number): string {
+  if (!Number.isFinite(ts)) return '—';
   return TH_DATE_FMT.format(ts);
 }
 

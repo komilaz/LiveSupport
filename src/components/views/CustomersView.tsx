@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowUpRight, Check, Download, FileSpreadsheet, FileText, Lock, Paperclip, Pencil, Phone, Plus, Search, Tag as TagIcon, Users, X } from 'lucide-react';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
 import { cn, formatDate, formatDateTime, formatTime } from '../../lib/utils.ts';
@@ -92,6 +92,8 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
   const listCacheRef = useRef<Map<string, { items: CustomerDirectoryItem[]; hasMore: boolean; fetchedAt: number }>>(new Map());
   const detailCacheRef = useRef<Map<string, { data: CustomerHistoryDetail; fetchedAt: number }>>(new Map());
   const wasActiveRef = useRef(isActive);
+  const historyScrollRef = useRef<HTMLDivElement | null>(null);
+  const pendingHistoryAnchorRef = useRef<{ customerId: string; scrollHeight: number; scrollTop: number } | null>(null);
 
   // Edit customer profile modal state
   const [editOpen, setEditOpen] = useState(false);
@@ -114,6 +116,14 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxUrl]);
+
+  useLayoutEffect(() => {
+    const anchor = pendingHistoryAnchorRef.current;
+    const container = historyScrollRef.current;
+    if (!anchor || !detail || detail.customer.id !== anchor.customerId || !container) return;
+    pendingHistoryAnchorRef.current = null;
+    container.scrollTop = Math.max(0, container.scrollHeight - anchor.scrollHeight + anchor.scrollTop);
+  }, [detail?.messages, detail?.customer.id]);
 
   const canExport = canDo(desk.currentAdmin, 'canExportCustomers');
   const canManageTags = canDo(desk.currentAdmin, 'canManageTags');
@@ -207,7 +217,10 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
       params.set('limit', String(CUSTOMERS_PAGE_SIZE + 1));
       params.set('offset', String(customers.length));
       const res = await desk.authFetch(`/api/customers?${params.toString()}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        toast.error('โหลดรายชื่อลูกค้าเพิ่มเติมไม่สำเร็จ');
+        return;
+      }
       const raw = (await res.json()) as CustomerDirectoryItem[];
       const hasMore = raw.length > CUSTOMERS_PAGE_SIZE;
       const pageItems = hasMore ? raw.slice(0, CUSTOMERS_PAGE_SIZE) : raw;
@@ -219,6 +232,8 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
         return merged;
       });
       setHasMoreCustomers(hasMore);
+    } catch {
+      toast.error('เกิดข้อผิดพลาดในการโหลดรายชื่อลูกค้า');
     } finally {
       setLoadingMoreCustomers(false);
     }
@@ -323,15 +338,32 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
   const handleLoadOlderDetailMessages = async () => {
     if (!detail || loadingOlderDetailMsgs || !detail.hasMoreMessages || detail.messages.length === 0) return;
     const custId = detail.customer.id;
-    const oldestTs = detail.messages[0].createdAt;
+    const oldest = detail.messages[0];
+    const oldestTs = oldest.createdAt;
+    const oldestId = oldest.id || '';
+    const container = historyScrollRef.current;
+    if (container) {
+      pendingHistoryAnchorRef.current = {
+        customerId: custId,
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+      };
+    }
     setLoadingOlderDetailMsgs(true);
     try {
       const res = await desk.authFetch(
-        `/api/customers/${encodeURIComponent(custId)}/messages?before=${encodeURIComponent(String(oldestTs))}&limit=50`
+        `/api/customers/${encodeURIComponent(custId)}/messages?before=${encodeURIComponent(String(oldestTs))}${oldestId ? `&beforeId=${encodeURIComponent(oldestId)}` : ''}&limit=50`
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        pendingHistoryAnchorRef.current = null;
+        toast.error('โหลดประวัติแชทก่อนหน้าไม่สำเร็จ');
+        return;
+      }
       const page = (await res.json().catch(() => null)) as { messages?: ChatMessage[]; hasMoreMessages?: boolean } | null;
-      if (!page || !Array.isArray(page.messages)) return;
+      if (!page || !Array.isArray(page.messages)) {
+        pendingHistoryAnchorRef.current = null;
+        return;
+      }
       setDetail((prev) => {
         if (!prev || prev.customer.id !== custId) return prev;
         const seen = new Set(prev.messages.map((m) => m.id));
@@ -344,6 +376,9 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
         setCachedDetail(custId, next);
         return next;
       });
+    } catch {
+      pendingHistoryAnchorRef.current = null;
+      toast.error('เกิดข้อผิดพลาดในการโหลดประวัติแชท');
     } finally {
       setLoadingOlderDetailMsgs(false);
     }
@@ -577,7 +612,7 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ค้นหาชื่อ-สกุล, ชื่อ LINE, เบอร์โทร, แท็ก หรือข้อความ..."
+              placeholder="ค้นหาชื่อ-สกุล, ชื่อ LINE, เบอร์โทร หรือแท็ก..."
               className="pl-9 h-10 sm:h-9"
             />
           </div>
@@ -621,7 +656,7 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
         >
           <div className="px-4 py-3 border-b border-border flex items-center justify-between text-xs text-muted-foreground">
             <span>รายชื่อลูกค้าทั้งหมด</span>
-            <span className="font-mono tabular-nums">{customers.length} ราย</span>
+            <span className="font-mono tabular-nums">{customers.length}{hasMoreCustomers ? '+' : ''} ราย</span>
           </div>
 
           <div className="flex-1 overflow-auto">
@@ -958,7 +993,7 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
               </div>
 
               {/* Cross-Session Complete Chat Transcript */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/40">
+              <div ref={historyScrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/40">
                 {detail.hasMoreMessages && (
                   <div className="flex justify-center pb-1">
                     <Button
@@ -1161,7 +1196,7 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
         open={exportDialogOpen}
         onClose={() => !exporting && setExportDialogOpen(false)}
         title="เลือกข้อมูลที่ต้องการส่งออกเป็น CSV"
-        description={`จะส่งออกรายชื่อลูกค้าตามตัวกรองปัจจุบันทั้งหมด ${customers.length} ราย (รองรับภาษาไทยใน Excel / Google Sheets)`}
+        description={`จะส่งออกรายชื่อลูกค้าตามตัวกรองปัจจุบันทั้งหมด ${customers.length}${hasMoreCustomers ? '+' : ''} ราย (รองรับภาษาไทยใน Excel / Google Sheets)`}
         className="max-w-xl"
       >
         <div className="space-y-4">

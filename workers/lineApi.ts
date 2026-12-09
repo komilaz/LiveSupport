@@ -71,6 +71,31 @@ interface CachedStatelessToken {
 
 const statelessTokenCache = new Map<string, CachedStatelessToken>();
 
+export function buildStatelessTokenCacheKey(channelId: string, channelSecret: string, cacheKey?: string): string {
+  const fingerprint = `${channelId.trim()}:${channelSecret.trim().slice(-8)}:${channelSecret.trim().length}`;
+  return cacheKey ? `${cacheKey}:${fingerprint}` : fingerprint;
+}
+
+export function getStatelessTokenFromMemory(key: string): string | null {
+  const cached = statelessTokenCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.token;
+  }
+  if (cached) {
+    statelessTokenCache.delete(key);
+  }
+  return null;
+}
+
+export function setStatelessTokenInMemory(key: string, token: string, ttlMs: number): void {
+  if (!key || !token) return;
+  const safeTtl = Math.max(30_000, ttlMs);
+  statelessTokenCache.set(key, {
+    token,
+    expiresAt: Date.now() + safeTtl,
+  });
+}
+
 export function clearStatelessTokenCache(cacheKey?: string): void {
   if (cacheKey) {
     for (const k of Array.from(statelessTokenCache.keys())) {
@@ -166,16 +191,16 @@ export async function issueStatelessAccessToken(
   cacheKey?: string,
   forceRefresh = false
 ): Promise<LineApiResult<{ accessToken: string; expiresIn: number }>> {
-  const fingerprint = `${channelId.trim()}:${channelSecret.trim().slice(-8)}:${channelSecret.trim().length}`;
-  const key = cacheKey ? `${cacheKey}:${fingerprint}` : fingerprint;
+  const key = buildStatelessTokenCacheKey(channelId, channelSecret, cacheKey);
   const now = Date.now();
   if (!forceRefresh) {
-    const cached = statelessTokenCache.get(key);
-    if (cached && cached.expiresAt > now) {
+    const cachedToken = getStatelessTokenFromMemory(key);
+    if (cachedToken) {
+      const entry = statelessTokenCache.get(key);
       return {
         ok: true,
         status: 200,
-        data: { accessToken: cached.token, expiresIn: Math.floor((cached.expiresAt - now) / 1000) },
+        data: { accessToken: cachedToken, expiresIn: entry ? Math.floor((entry.expiresAt - now) / 1000) : 600 },
       };
     }
   }
@@ -322,17 +347,6 @@ export async function startLoadingAnimation(
   });
 }
 
-export async function getLineTranscodingStatus(
-  accessToken: string,
-  messageId: string
-): Promise<LineApiResult<{ status: 'processing' | 'succeeded' | 'failed' }>> {
-  return lineRequest<{ status: 'processing' | 'succeeded' | 'failed' }>(
-    `/v2/bot/message/${encodeURIComponent(messageId)}/content/transcoding`,
-    accessToken,
-    { baseUrl: LINE_DATA_API_BASE }
-  );
-}
-
 export async function replyMessage(
   accessToken: string,
   replyToken: string,
@@ -426,7 +440,7 @@ export async function streamLineMessageContentToR2(
       const fixed = new FixedLengthStream(contentLength);
       const pipePromise = res.body.pipeTo(fixed.writable);
       const putPromise = bucket.put(meta.key, fixed.readable, {
-        httpMetadata: { contentType: meta.mime },
+        httpMetadata: { contentType: meta.mime, cacheControl: 'public, max-age=31536000, immutable' },
       });
       await Promise.all([pipePromise, putPromise]);
       return { ok: true, ...meta, size: contentLength };
@@ -465,7 +479,7 @@ export async function streamLineMessageContentToR2(
       offset += chunk.byteLength;
     }
     await bucket.put(meta.key, merged, {
-      httpMetadata: { contentType: meta.mime },
+      httpMetadata: { contentType: meta.mime, cacheControl: 'public, max-age=31536000, immutable' },
     });
     return { ok: true, ...meta, size: total };
   } catch (err) {

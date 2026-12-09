@@ -129,15 +129,25 @@ function AuthenticatedWorkspace({
   });
 
   useEffect(() => {
-    if (!soundMenuOpen) return;
+    if (!soundMenuOpen && !mobileMoreOpen) return;
     const handleOutside = (e: MouseEvent) => {
-      if (soundMenuRef.current && !soundMenuRef.current.contains(e.target as Node)) {
+      if (soundMenuOpen && soundMenuRef.current && !soundMenuRef.current.contains(e.target as Node)) {
         setSoundMenuOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSoundMenuOpen(false);
+        setMobileMoreOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [soundMenuOpen]);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [soundMenuOpen, mobileMoreOpen]);
 
   const brandName = desk.siteSettings.siteName || 'ZZChat';
   const brandMonogram = brandName.trim().slice(0, 2).toUpperCase() || 'ZZ';
@@ -284,7 +294,7 @@ function AuthenticatedWorkspace({
   const hideMobileChrome = activeTab === 'inbox' && mobileChatOpen;
 
   return (
-    <div className="flex h-[100dvh] w-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-background text-foreground">
       {/* Adaptive Sidebar: Hidden on Mobile (< md), Icon Rail on Tablet (md..lg), Full 248px on Desktop (>= lg) */}
       <aside className="hidden md:flex md:w-[72px] lg:w-[248px] shrink-0 border-r border-border bg-card flex-col justify-between transition-[width] duration-150">
         <div>
@@ -457,7 +467,11 @@ function AuthenticatedWorkspace({
               </Button>
 
               {soundMenuOpen && (
-                <div className="fixed inset-x-3 top-14 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-72 rounded-xl border border-border bg-popover p-3.5 shadow-lg z-50 space-y-3">
+                <div
+                  role="dialog"
+                  aria-label="ตั้งค่าเสียงแจ้งเตือน"
+                  className="fixed inset-x-3 top-14 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-72 rounded-xl border border-border bg-popover p-3.5 shadow-lg z-50 space-y-3"
+                >
                   <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
                     <div>
                       <div className="text-xs font-semibold text-foreground">เสียงแจ้งเตือนเบราว์เซอร์</div>
@@ -659,6 +673,9 @@ function AuthenticatedWorkspace({
               onClick={() => setMobileMoreOpen(false)}
             >
               <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="เมนูเพิ่มเติม"
                 className="absolute bottom-[calc(4.5rem+env(safe-area-inset-bottom))] right-3 left-3 rounded-2xl border border-border bg-popover p-2 shadow-xl space-y-1"
                 onClick={(e) => e.stopPropagation()}
               >
@@ -845,7 +862,7 @@ export default function App() {
     <>
       <Toaster position="top-center" theme={theme} richColors />
       {restoringSession ? (
-        <div className="h-[100dvh] w-screen flex items-center justify-center bg-background text-muted-foreground text-sm">
+        <div className="h-[100dvh] w-full flex items-center justify-center bg-background text-muted-foreground text-sm">
           กำลังตรวจสอบสถานะการเข้าสู่ระบบ...
         </div>
       ) : !session ? (
