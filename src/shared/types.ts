@@ -2,6 +2,14 @@ export type AdminStatus = 'online' | 'busy' | 'offline';
 export type AccountRole = 'superadmin' | 'admin';
 export type RoomStatus = 'queued' | 'active' | 'resolved';
 export type SenderType = 'customer' | 'admin' | 'system';
+export type ChannelType = 'web' | 'line';
+export type LineAuthMode = 'stateless' | 'long_lived';
+export type LineAccountType = 'unknown' | 'unverified' | 'verified';
+export type LineFollowStatus = 'unknown' | 'following' | 'unfollowed';
+export type LineConnectionStatus = 'connected' | 'action_needed' | 'error' | 'disabled' | 'unverified';
+export type LineDeliveryMethod = 'reply' | 'push' | 'failed';
+export type LineBroadcastMode = 'broadcast' | 'multicast';
+export type LineBroadcastStatus = 'queued' | 'sending' | 'completed' | 'partial_failed' | 'failed';
 
 export interface AdminPermissions {
   canViewAllCategories: boolean;
@@ -13,6 +21,8 @@ export interface AdminPermissions {
   canViewAnalytics: boolean;
   canAccessEmbedDemo: boolean;
   canManageCategories: boolean;
+  canManageLineChannel: boolean;
+  canSendLineBroadcast: boolean;
 }
 
 export const ALL_PERMISSIONS: AdminPermissions = {
@@ -25,6 +35,8 @@ export const ALL_PERMISSIONS: AdminPermissions = {
   canViewAnalytics: true,
   canAccessEmbedDemo: true,
   canManageCategories: true,
+  canManageLineChannel: true,
+  canSendLineBroadcast: true,
 };
 
 export const DEFAULT_ADMIN_PERMISSIONS: AdminPermissions = {
@@ -37,7 +49,76 @@ export const DEFAULT_ADMIN_PERMISSIONS: AdminPermissions = {
   canViewAnalytics: false,
   canAccessEmbedDemo: false,
   canManageCategories: false,
+  canManageLineChannel: false,
+  canSendLineBroadcast: false,
 };
+
+export interface LineChannelPublic {
+  id: string;
+  name: string;
+  badgeColor: string;
+  enabled: boolean;
+  authMode: LineAuthMode;
+  channelId: string;
+  hasChannelSecret: boolean;
+  channelSecretHint: string;
+  hasAccessToken: boolean;
+  accessTokenHint: string;
+  webhookKey: string;
+  webhookUrl: string;
+  defaultCategoryId: string;
+  welcomeOnFollow: boolean;
+  sendOfflineAutoReply: boolean;
+  botUserId: string;
+  botBasicId: string;
+  botDisplayName: string;
+  botPictureUrl: string;
+  botChatMode: string;
+  botMarkAsReadMode: string;
+  accountType: LineAccountType;
+  webhookActive: boolean;
+  webhookEndpointVerified: boolean;
+  webhookEndpointUrl: string;
+  connectionStatus: LineConnectionStatus;
+  lastVerifiedAt: number | null;
+  lastWebhookAt: number | null;
+  lastError: string;
+  quotaType: string;
+  quotaLimit: number | null;
+  quotaUsed: number | null;
+  quotaUpdatedAt: number | null;
+  monthlyReplySavedCount: number;
+  monthlyReplySavedYm: string;
+  followerCount?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface LineBroadcastBlock {
+  id: string;
+  type: 'text' | 'image';
+  content?: string;
+  imageUrl?: string;
+}
+
+export interface LineBroadcastRecord {
+  id: string;
+  lineChannelId: string;
+  lineChannelName: string;
+  lineChannelColor: string;
+  mode: LineBroadcastMode;
+  targetTagIds: string[];
+  messages: LineBroadcastBlock[];
+  estimatedRecipients: number;
+  sentRecipients: number;
+  failedChunks: number;
+  status: LineBroadcastStatus;
+  errorMessage: string;
+  createdByAdminId: string;
+  createdByAdminName: string;
+  createdAt: number;
+  completedAt: number | null;
+}
 
 export interface Category {
   id: string;
@@ -104,6 +185,15 @@ export function isWithinBusinessHours(config: BusinessHoursConfig | undefined | 
   return minutesNow >= startMin && minutesNow < endMin;
 }
 
+export const MAX_WELCOME_BLOCKS = 5;
+
+export interface WelcomeBlock {
+  id: string;
+  type: 'text' | 'image';
+  content?: string;
+  imageUrl?: string;
+}
+
 export interface SiteSettings {
   siteName: string;
   logoUrl: string | null;
@@ -113,11 +203,34 @@ export interface SiteSettings {
   welcomeMessage: string;
   welcomeImageUrl: string | null;
   welcomeImages: string[];
+  welcomeBlocks?: WelcomeBlock[];
   businessHours: BusinessHoursConfig;
   slaWarningMinutes: number;
   slaBreachMinutes: number;
   autoAssignEnabled: boolean;
   updatedAt: number;
+}
+
+export function getEffectiveWelcomeBlocks(settings: Pick<SiteSettings, 'welcomeBlocks' | 'welcomeMessage' | 'welcomeImages' | 'welcomeImageUrl'>): WelcomeBlock[] {
+  if (Array.isArray(settings.welcomeBlocks) && settings.welcomeBlocks.length > 0) {
+    return settings.welcomeBlocks.slice(0, MAX_WELCOME_BLOCKS);
+  }
+  if (Array.isArray(settings.welcomeBlocks) && settings.welcomeBlocks.length === 0 && !settings.welcomeMessage.trim() && !(settings.welcomeImages?.length || settings.welcomeImageUrl)) {
+    return [];
+  }
+  const out: WelcomeBlock[] = [];
+  if (settings.welcomeMessage?.trim()) {
+    out.push({ id: 'wb_legacy_text', type: 'text', content: settings.welcomeMessage.trim() });
+  }
+  const imgs = settings.welcomeImages?.length
+    ? settings.welcomeImages
+    : settings.welcomeImageUrl
+      ? [settings.welcomeImageUrl]
+      : [];
+  for (let i = 0; i < imgs.length && out.length < MAX_WELCOME_BLOCKS; i++) {
+    out.push({ id: `wb_legacy_img_${i}`, type: 'image', imageUrl: imgs[i] });
+  }
+  return out;
 }
 
 export const DEFAULT_SITE_SETTINGS: SiteSettings = {
@@ -130,6 +243,14 @@ export const DEFAULT_SITE_SETTINGS: SiteSettings = {
     'สวัสดีครับ ยินดีต้อนรับสู่ทีมซัพพอร์ต สามารถพิมพ์คำถามหรือส่งรูปภาพเข้ามาได้เลยครับ เจ้าหน้าที่จะรีบดูแลให้ทันที',
   welcomeImageUrl: null,
   welcomeImages: [],
+  welcomeBlocks: [
+    {
+      id: 'wb_default_1',
+      type: 'text',
+      content:
+        'สวัสดีครับ ยินดีต้อนรับสู่ทีมซัพพอร์ต สามารถพิมพ์คำถามหรือส่งรูปภาพเข้ามาได้เลยครับ เจ้าหน้าที่จะรีบดูแลให้ทันที',
+    },
+  ],
   businessHours: DEFAULT_BUSINESS_HOURS,
   slaWarningMinutes: 2,
   slaBreachMinutes: 5,
@@ -165,6 +286,16 @@ export interface Customer {
   lastName: string;
   fullName: string;
   phone: string;
+  notes?: string;
+  channelType?: ChannelType;
+  lineChannelId?: string | null;
+  lineChannelName?: string | null;
+  lineChannelColor?: string | null;
+  lineUserId?: string | null;
+  lineDisplayName?: string;
+  avatarUrl?: string | null;
+  lineFollowStatus?: LineFollowStatus;
+  profileNameVerified?: boolean;
   tags: Tag[];
   createdAt: number;
   lastSeenAt: number;
@@ -184,6 +315,9 @@ export interface CustomerDirectoryItem extends Customer {
 export type CustomerExportField =
   | 'fullName'
   | 'phone'
+  | 'channelType'
+  | 'lineDisplayName'
+  | 'notes'
   | 'tags'
   | 'lastCategoryName'
   | 'lastRoomStatus'
@@ -204,6 +338,9 @@ export interface CustomerExportColumnDef {
 export const CUSTOMER_EXPORT_COLUMNS: CustomerExportColumnDef[] = [
   { key: 'fullName', label: 'ชื่อ-นามสกุล', description: 'รวมชื่อและนามสกุลใน 1 คอลัมน์', excelWidth: 26, defaultSelected: true },
   { key: 'phone', label: 'เบอร์โทรศัพท์', description: 'คงเลข 0 ด้านหน้าครบถ้วน', excelWidth: 18, defaultSelected: true },
+  { key: 'channelType', label: 'ช่องทางติดต่อ', description: 'แชตหน้าเว็บ หรือ ชื่อ LINE OA', excelWidth: 22, defaultSelected: true },
+  { key: 'lineDisplayName', label: 'ชื่อโปรไฟล์ LINE', description: 'ชื่อแสดงผลบน LINE ของลูกค้า', excelWidth: 22, defaultSelected: false },
+  { key: 'notes', label: 'รายละเอียดลูกค้า', description: 'บันทึก/ข้อมูลเพิ่มเติมของลูกค้า', excelWidth: 30, defaultSelected: false },
   { key: 'tags', label: 'แท็กสถานะ', description: 'แท็กทั้งหมดของลูกค้า', excelWidth: 22, defaultSelected: true },
   { key: 'lastCategoryName', label: 'หมวดหมู่ล่าสุด', description: 'หัวข้อแชตล่าสุดที่ติดต่อ', excelWidth: 20, defaultSelected: true },
   { key: 'lastRoomStatus', label: 'สถานะแชตล่าสุด', description: 'รอรับแชต / กำลังดูแล / ปิดเคสแล้ว', excelWidth: 16, defaultSelected: true },
@@ -220,6 +357,12 @@ export interface Room {
   categoryId: string;
   assignedAdminId: string | null;
   status: RoomStatus;
+  channelType?: ChannelType;
+  lineChannelId?: string | null;
+  lineChannelName?: string | null;
+  lineChannelColor?: string | null;
+  lineReplyTokenExpiresAt?: number | null;
+  lineReplyTokenAvailable?: boolean;
   queuePosition: number | null;
   createdAt: number;
   acceptedAt: number | null;
@@ -253,6 +396,9 @@ export interface ChatMessage {
   attachmentSize?: number | null;
   isInternal?: boolean;
   mentionedAdminIds?: string[];
+  channelType?: ChannelType;
+  lineDeliveryMethod?: LineDeliveryMethod | null;
+  lineDeliveryError?: string | null;
   createdAt: number;
   roomCategoryName?: string;
   roomCreatedAt?: number;
@@ -339,6 +485,18 @@ export interface AnalyticsSummary {
     avgCsat: number | null;
     csatCount: number;
   }>;
+  channelBreakdown?: Array<{
+    channelKey: string;
+    channelType: ChannelType;
+    lineChannelId: string | null;
+    label: string;
+    color: string;
+    total: number;
+    queued: number;
+    active: number;
+    resolved: number;
+    avgWaitSeconds: number;
+  }>;
 }
 
 export interface WidgetSessionResponse {
@@ -353,6 +511,7 @@ export interface WidgetSessionResponse {
     createdAt: number;
     resolvedAt: number | null;
   }>;
+  sessionToken: string;
 }
 
 export interface AuthStatusResponse {
@@ -361,13 +520,13 @@ export interface AuthStatusResponse {
 }
 
 export interface AuthSessionResponse {
-  token: string;
+  token?: string;
   admin: Admin;
 }
 
 export type WsClientEvent =
-  | { type: 'admin:subscribe'; token: string }
-  | { type: 'customer:subscribe'; roomId: string; customerId: string }
+  | { type: 'admin:subscribe'; token?: string }
+  | { type: 'customer:subscribe'; roomId: string; customerId: string; sessionToken?: string }
   | {
       type: 'message:send';
       roomId: string;
@@ -385,7 +544,6 @@ export type WsClientEvent =
       mentionedAdminIds?: string[];
       clientMessageId?: string;
     }
-  | { type: 'typing:update'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
   | { type: 'room:accept'; roomId: string }
   | { type: 'room:handoff'; roomId: string; toAdminId: string | null; toCategoryId: string | null; note: string }
   | { type: 'room:resolve'; roomId: string }
@@ -403,6 +561,8 @@ export type WsServerEvent =
       mutedRoomIds: string[];
       siteSettings: SiteSettings;
       faqs: FaqItem[];
+      cannedResponses?: CannedResponse[];
+      lineChannels?: LineChannelPublic[];
     }
   | {
       type: 'init:customer';
@@ -415,9 +575,9 @@ export type WsServerEvent =
   | { type: 'room:updated'; room: Room }
   | { type: 'queue:updated'; rooms: Room[]; newQueuedRoomId?: string }
   | { type: 'message:created'; message: ChatMessage; room: Room }
+  | { type: 'message:updated'; message: ChatMessage; room: Room }
   | { type: 'admin:mentioned'; roomId: string; fromAdminName: string; content: string; room: Room }
   | { type: 'room:csat_submitted'; room: Room; rating: number; comment: string }
-  | { type: 'typing:state'; roomId: string; senderType: 'customer' | 'admin'; senderName: string; isTyping: boolean }
   | { type: 'room:handoff_notice'; roomId: string; handoff: HandoffLog; room: Room; systemMessage: ChatMessage }
   | { type: 'admins:updated'; admins: Admin[] }
   | { type: 'categories:updated'; categories: Category[] }
@@ -426,5 +586,7 @@ export type WsServerEvent =
   | { type: 'mutes:updated'; mutedRoomIds: string[] }
   | { type: 'settings:updated'; siteSettings: SiteSettings }
   | { type: 'faqs:updated'; faqs: FaqItem[] }
+  | { type: 'canned:updated'; cannedResponses: CannedResponse[] }
+  | { type: 'line_channels:updated'; lineChannels: LineChannelPublic[] }
   | { type: 'pong' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; code?: string };

@@ -1,5 +1,5 @@
 import { KeyRound, LogOut, ShieldCheck, UserRound } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { LiveDeskState } from '../hooks/useLiveDesk.ts';
 import { cn } from '../lib/utils.ts';
@@ -37,8 +37,12 @@ export function ProfileAliasModal({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPass, setChangingPass] = useState(false);
 
+  const wasOpenRef = useRef(false);
+
+  // Only initialize form fields when modal transitions from closed -> open
+  // so incoming WS `admins:updated` broadcasts never wipe in-progress edits.
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setTab('profile');
       setName(desk.currentAdmin.name);
       setDisplayName(desk.currentAdmin.displayName);
@@ -47,6 +51,7 @@ export function ProfileAliasModal({
       setNewPassword('');
       setConfirmPassword('');
     }
+    wasOpenRef.current = open;
   }, [open, desk.currentAdmin]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -62,7 +67,7 @@ export function ProfileAliasModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: name.trim(), displayName: displayName.trim(), status }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'บันทึกไม่สำเร็จ');
       onProfileUpdated(data.admin);
       toast.success(`อัปเดตโปรไฟล์และนามแฝง "${data.admin.displayName}" แล้ว`);
@@ -91,9 +96,9 @@ export function ProfileAliasModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ currentPassword, newPassword }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'เปลี่ยนรหัสผ่านไม่สำเร็จ');
-      onSessionRotated({ token: data.token, admin: data.admin });
+      onSessionRotated({ token: typeof data.token === 'string' ? data.token : '', admin: data.admin });
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
@@ -111,7 +116,7 @@ export function ProfileAliasModal({
       open={open}
       onClose={onClose}
       title="โปรไฟล์ นามแฝง และรหัสผ่าน"
-      description="จัดการชื่อ ชื่อนามแฝงที่ลูกค้าเห็นในแชท และเปลี่ยนรหัสผ่านบัญชีของคุณ"
+      description="จัดการชื่อ ชื่อนามแฝงที่ลูกค้าเห็นในแชต และเปลี่ยนรหัสผ่านบัญชีของคุณ"
     >
       <div className="space-y-4">
         {/* Account summary */}
@@ -165,8 +170,11 @@ export function ProfileAliasModal({
         {tab === 'profile' ? (
           <form onSubmit={handleSaveProfile} className="space-y-3.5">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">ชื่อ *</label>
+              <label htmlFor="profile-name" className="text-xs font-medium text-foreground">
+                ชื่อ *
+              </label>
               <Input
+                id="profile-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -176,8 +184,11 @@ export function ProfileAliasModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">ชื่อนามแฝง (ที่ลูกค้ามองเห็นใน Widget) *</label>
+              <label htmlFor="profile-display-name" className="text-xs font-medium text-foreground">
+                ชื่อนามแฝง (ที่ลูกค้ามองเห็นใน Widget) *
+              </label>
               <Input
+                id="profile-display-name"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 required
@@ -191,8 +202,15 @@ export function ProfileAliasModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">สถานะการรับแชต</label>
-              <Select value={status} onChange={(e) => setStatus(e.target.value as AdminStatus)} className="h-11 sm:h-10">
+              <label htmlFor="profile-status" className="text-xs font-medium text-foreground">
+                สถานะการรับแชต
+              </label>
+              <Select
+                id="profile-status"
+                value={status}
+                onChange={(e) => setStatus(e.target.value as AdminStatus)}
+                className="h-11 sm:h-10"
+              >
                 <option value="online">พร้อมรับแชต (Online)</option>
                 <option value="busy">ติดแชต (Busy)</option>
                 <option value="offline">ออฟไลน์ (Offline)</option>
@@ -217,8 +235,11 @@ export function ProfileAliasModal({
         ) : (
           <form onSubmit={handleChangePassword} className="space-y-3.5">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">รหัสผ่านเดิม *</label>
+              <label htmlFor="profile-current-password" className="text-xs font-medium text-foreground">
+                รหัสผ่านเดิม *
+              </label>
               <Input
+                id="profile-current-password"
                 type="password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
@@ -230,8 +251,11 @@ export function ProfileAliasModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร) *</label>
+              <label htmlFor="profile-new-password" className="text-xs font-medium text-foreground">
+                รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร) *
+              </label>
               <Input
+                id="profile-new-password"
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
@@ -244,8 +268,11 @@ export function ProfileAliasModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">ยืนยันรหัสผ่านใหม่ *</label>
+              <label htmlFor="profile-confirm-password" className="text-xs font-medium text-foreground">
+                ยืนยันรหัสผ่านใหม่ *
+              </label>
               <Input
+                id="profile-confirm-password"
                 type="password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}

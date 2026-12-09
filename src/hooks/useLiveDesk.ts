@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { playQueueChime } from '../lib/sound.ts';
 import {
@@ -10,6 +10,7 @@ import {
   type ChatMessage,
   type FaqItem,
   type HandoffLog,
+  type LineChannelPublic,
   type Room,
   type SiteSettings,
   type Tag,
@@ -17,14 +18,56 @@ import {
   type WsServerEvent,
 } from '../shared/types.ts';
 
+const MAX_CACHED_CUSTOMER_THREADS = 40;
+const ROOM_DETAIL_TTL_MS = 30_000;
+const WS_PING_INTERVAL_MS = 50_000;
+const WS_PONG_TIMEOUT_MS = 15_000;
+
+async function safeJson<T = any>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>();
+  for (const m of existing) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, m);
+  return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function capCustomerCache(
+  cache: Record<string, ChatMessage[]>,
+  latestCustomerId: string
+): Record<string, ChatMessage[]> {
+  const keys = Object.keys(cache);
+  if (keys.length <= MAX_CACHED_CUSTOMER_THREADS) return cache;
+  const next: Record<string, ChatMessage[]> = {};
+  const keep = keys.filter((k) => k !== latestCustomerId).slice(-(MAX_CACHED_CUSTOMER_THREADS - 1));
+  for (const k of keep) next[k] = cache[k];
+  next[latestCustomerId] = cache[latestCustomerId];
+  return next;
+}
+
 export function canDo(admin: Admin | null, key: keyof AdminPermissions): boolean {
   if (!admin) return false;
   if (admin.accountRole === 'superadmin') return true;
   return Boolean(admin.permissions?.[key]);
 }
 
+export interface PastRoomSummary {
+  id: string;
+  categoryName: string;
+  status: string;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
 export interface LiveDeskState {
   connected: boolean;
+  wsInitSeq: number;
   currentAdmin: Admin;
   token: string;
   rooms: Room[];
@@ -36,26 +79,29 @@ export interface LiveDeskState {
   siteSettings: SiteSettings;
   cannedResponses: CannedResponse[];
   faqs: FaqItem[];
+  lineChannels: LineChannelPublic[];
   soundEnabled: boolean;
   setSoundEnabled: (v: boolean) => void;
   desktopNotifEnabled: boolean;
   desktopNotifPermission: NotificationPermission | 'unsupported';
   toggleDesktopNotifications: () => Promise<void>;
-  slaBreachedRoomIds: string[];
-  typingByRoom: Record<string, string | null>;
   messagesByCustomer: Record<string, ChatMessage[]>;
+  pastRoomsByCustomer: Record<string, PastRoomSummary[]>;
   handoffLogsByRoom: Record<string, HandoffLog[]>;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   sendWs: (event: WsClientEvent) => boolean;
-  loadRoomDetail: (roomId: string) => Promise<{
+  loadRoomDetail: (
+    roomId: string,
+    options?: { signal?: AbortSignal; force?: boolean }
+  ) => Promise<{
     room: Room;
     messages: ChatMessage[];
-    pastRooms: Array<{ id: string; categoryName: string; status: string; createdAt: number; resolvedAt: number | null }>;
+    pastRooms: PastRoomSummary[];
     handoffLogs: HandoffLog[];
   } | null>;
   togglePinRoom: (roomId: string) => Promise<void>;
   toggleMuteRoom: (roomId: string) => Promise<void>;
-  updateCustomerTags: (customerId: string, tagIds: string[]) => Promise<void>;
+  updateCustomerTags: (customerId: string, tagIds: string[]) => Promise<Tag[] | null>;
   refreshCannedResponses: () => Promise<void>;
   refreshCategories: () => Promise<void>;
   refreshAdmins: () => Promise<void>;
@@ -63,6 +109,7 @@ export interface LiveDeskState {
   refreshRooms: () => Promise<void>;
   refreshSiteSettings: () => Promise<void>;
   refreshFaqs: () => Promise<void>;
+  refreshLineChannels: () => Promise<void>;
 }
 
 export function useLiveDesk(params: {
@@ -85,6 +132,7 @@ export function useLiveDesk(params: {
   } = params;
 
   const [connected, setConnected] = useState(false);
+  const [wsInitSeq, setWsInitSeq] = useState(0);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [admins, setAdmins] = useState<Admin[]>([]);
@@ -94,6 +142,7 @@ export function useLiveDesk(params: {
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(initialSiteSettings ?? DEFAULT_SITE_SETTINGS);
   const [cannedResponses, setCannedResponses] = useState<CannedResponse[]>([]);
   const [faqs, setFaqs] = useState<FaqItem[]>([]);
+  const [lineChannels, setLineChannels] = useState<LineChannelPublic[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [desktopNotifPermission, setDesktopNotifPermission] = useState<NotificationPermission | 'unsupported'>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
@@ -102,24 +151,28 @@ export function useLiveDesk(params: {
   const [desktopNotifEnabled, setDesktopNotifEnabled] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return false;
     try {
-      return localStorage.getItem('edgedesk_desktop_notif') === '1' && Notification.permission === 'granted';
+      const saved = localStorage.getItem('zzchat_desktop_notif') ?? localStorage.getItem('edgedesk_desktop_notif');
+      return saved === '1' && Notification.permission === 'granted';
     } catch {
       return false;
     }
   });
-  const [slaBreachedRoomIds, setSlaBreachedRoomIds] = useState<string[]>([]);
-  const [typingByRoom, setTypingByRoom] = useState<Record<string, string | null>>({});
   const [messagesByCustomer, setMessagesByCustomer] = useState<Record<string, ChatMessage[]>>({});
+  const [pastRoomsByCustomer, setPastRoomsByCustomer] = useState<Record<string, PastRoomSummary[]>>({});
   const [handoffLogsByRoom, setHandoffLogsByRoom] = useState<Record<string, HandoffLog[]>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
+  const roomDetailFetchedAtRef = useRef<Map<string, number>>(new Map());
+  const messagesByCustomerRef = useRef<Record<string, ChatMessage[]>>(messagesByCustomer);
+  const pastRoomsByCustomerRef = useRef<Record<string, PastRoomSummary[]>>(pastRoomsByCustomer);
+  const handoffLogsByRoomRef = useRef<Record<string, HandoffLog[]>>(handoffLogsByRoom);
   const soundRef = useRef(soundEnabled);
   const desktopNotifRef = useRef(desktopNotifEnabled);
   const mutedRoomIdsRef = useRef<string[]>(mutedRoomIds);
   const adminRef = useRef(currentAdmin);
   const siteSettingsRef = useRef(siteSettings);
   const roomsRef = useRef<Room[]>(rooms);
-  const slaAlertedRef = useRef<Set<string>>(new Set());
+  const unauthorizedTriggeredRef = useRef(false);
   const onAdminUpdatedRef = useRef(onAdminUpdated);
   const onUnauthorizedRef = useRef(onUnauthorized);
   const onSiteSettingsUpdatedRef = useRef(onSiteSettingsUpdated);
@@ -148,6 +201,18 @@ export function useLiveDesk(params: {
   useEffect(() => {
     roomsRef.current = rooms;
   }, [rooms]);
+
+  useEffect(() => {
+    messagesByCustomerRef.current = messagesByCustomer;
+  }, [messagesByCustomer]);
+
+  useEffect(() => {
+    pastRoomsByCustomerRef.current = pastRoomsByCustomer;
+  }, [pastRoomsByCustomer]);
+
+  useEffect(() => {
+    handoffLogsByRoomRef.current = handoffLogsByRoom;
+  }, [handoffLogsByRoom]);
 
   useEffect(() => {
     onAdminUpdatedRef.current = onAdminUpdated;
@@ -199,7 +264,7 @@ export function useLiveDesk(params: {
     if (desktopNotifEnabled) {
       setDesktopNotifEnabled(false);
       try {
-        localStorage.setItem('edgedesk_desktop_notif', '0');
+        localStorage.setItem('zzchat_desktop_notif', '0');
       } catch {
         // ignore
       }
@@ -218,7 +283,7 @@ export function useLiveDesk(params: {
     if (perm === 'granted') {
       setDesktopNotifEnabled(true);
       try {
-        localStorage.setItem('edgedesk_desktop_notif', '1');
+        localStorage.setItem('zzchat_desktop_notif', '1');
       } catch {
         // ignore
       }
@@ -235,48 +300,15 @@ export function useLiveDesk(params: {
     }
   }, [desktopNotifEnabled]);
 
-  // SLA Breach Escalation Monitor (runs every 10 seconds)
-  useEffect(() => {
-    const checkSla = () => {
-      const now = Date.now();
-      const breachMs = Math.max(1, siteSettingsRef.current.slaBreachMinutes || 5) * 60_000;
-      const breached: string[] = [];
-      for (const r of roomsRef.current) {
-        if (r.status === 'queued' && now - r.createdAt >= breachMs) {
-          breached.push(r.id);
-          if (!slaAlertedRef.current.has(r.id)) {
-            slaAlertedRef.current.add(r.id);
-            const customerName = r.customer?.fullName || 'ลูกค้าในคิว';
-            if (soundRef.current && !mutedRoomIdsRef.current.includes(r.id)) {
-              playQueueChime('queue');
-            }
-            toast.warning(`ลูกค้ารอนานเกินกำหนด (${siteSettingsRef.current.slaBreachMinutes} นาที): ${customerName}`);
-            fireDesktopNotification(
-              `ลูกค้ารอนานเกินกำหนด`,
-              `${customerName} รอรับแชตเกิน ${siteSettingsRef.current.slaBreachMinutes} นาทีแล้ว`,
-              r.id
-            );
-          }
-        }
-      }
-      // Clean up resolved/accepted rooms from alerted set
-      const activeQueued = new Set(roomsRef.current.filter((r) => r.status === 'queued').map((r) => r.id));
-      for (const alertedId of Array.from(slaAlertedRef.current)) {
-        if (!activeQueued.has(alertedId)) slaAlertedRef.current.delete(alertedId);
-      }
-      setSlaBreachedRoomIds((prev) =>
-        prev.length === breached.length && prev.every((id, i) => id === breached[i]) ? prev : breached
-      );
-    };
-
-    checkSla();
-    const timer = setInterval(checkSla, 10_000);
-    return () => clearInterval(timer);
-  }, [rooms, siteSettings.slaBreachMinutes, fireDesktopNotification]);
-
   const applySettingsUpdate = useCallback((next: SiteSettings) => {
     setSiteSettings(next);
     onSiteSettingsUpdatedRef.current?.(next);
+  }, []);
+
+  const triggerUnauthorizedOnce = useCallback(() => {
+    if (unauthorizedTriggeredRef.current) return;
+    unauthorizedTriggeredRef.current = true;
+    onUnauthorizedRef.current();
   }, []);
 
   const authFetch = useCallback(
@@ -286,87 +318,153 @@ export function useLiveDesk(params: {
       headers.set('X-Requested-With', 'ZZChat');
       const res = await fetch(url, { ...init, headers, credentials: 'same-origin' });
       if (res.status === 401) {
-        onUnauthorizedRef.current();
+        triggerUnauthorizedOnce();
       }
       return res;
     },
-    [token]
+    [token, triggerUnauthorizedOnce]
   );
 
   const refreshCannedResponses = useCallback(async () => {
     const res = await authFetch('/api/canned-responses');
-    if (res.ok) setCannedResponses(await res.json());
+    if (res.ok) {
+      const data = await safeJson<CannedResponse[]>(res);
+      if (Array.isArray(data)) setCannedResponses(data);
+    }
   }, [authFetch]);
 
   const refreshCategories = useCallback(async () => {
-    const res = await authFetch('/api/categories');
-    if (res.ok) setCategories(await res.json());
+    const res = await authFetch('/api/categories', { cache: 'no-cache' });
+    if (res.ok) {
+      const data = await safeJson<Category[]>(res);
+      if (Array.isArray(data)) setCategories(data);
+    }
   }, [authFetch]);
 
   const refreshAdmins = useCallback(async () => {
     const res = await authFetch('/api/admins');
     if (res.ok) {
-      const list: Admin[] = await res.json();
-      setAdmins(list);
-      const me = list.find((a) => a.id === adminRef.current.id);
-      if (me) onAdminUpdatedRef.current(me);
+      const list = await safeJson<Admin[]>(res);
+      if (Array.isArray(list)) {
+        setAdmins(list);
+        const me = list.find((a) => a.id === adminRef.current.id);
+        if (me) onAdminUpdatedRef.current(me);
+      }
     }
   }, [authFetch]);
 
   const refreshTags = useCallback(async () => {
     const res = await authFetch('/api/tags');
-    if (res.ok) setTags(await res.json());
+    if (res.ok) {
+      const data = await safeJson<Tag[]>(res);
+      if (Array.isArray(data)) setTags(data);
+    }
   }, [authFetch]);
 
   const refreshRooms = useCallback(async () => {
     const res = await authFetch('/api/rooms');
-    if (res.ok) setRooms(await res.json());
+    if (res.ok) {
+      const data = await safeJson<Room[]>(res);
+      if (Array.isArray(data)) setRooms(data);
+    }
   }, [authFetch]);
 
   const refreshMutes = useCallback(async () => {
     const res = await authFetch('/api/mutes');
     if (res.ok) {
-      const data = await res.json();
-      const ids: string[] = Array.isArray(data.mutedRoomIds) ? data.mutedRoomIds : [];
+      const data = await safeJson<{ mutedRoomIds?: string[] }>(res);
+      const ids: string[] = Array.isArray(data?.mutedRoomIds) ? data.mutedRoomIds : [];
       mutedRoomIdsRef.current = ids;
       setMutedRoomIds(ids);
     }
   }, [authFetch]);
 
   const refreshSiteSettings = useCallback(async () => {
-    const res = await fetch('/api/settings/public');
+    const res = await fetch('/api/settings/public', { cache: 'no-cache' });
     if (res.ok) {
-      const data = (await res.json()) as SiteSettings;
-      applySettingsUpdate(data);
+      const data = await safeJson<SiteSettings>(res);
+      if (data) applySettingsUpdate(data);
     }
   }, [applySettingsUpdate]);
 
   const refreshFaqs = useCallback(async () => {
     const res = await authFetch('/api/faqs');
     if (res.ok) {
-      const data = await res.json();
+      const data = await safeJson<FaqItem[]>(res);
       if (Array.isArray(data)) setFaqs(data);
     }
   }, [authFetch]);
 
+  const refreshLineChannels = useCallback(async () => {
+    const res = await authFetch('/api/line/channels');
+    if (res.ok) {
+      const data = await safeJson<LineChannelPublic[]>(res);
+      if (Array.isArray(data)) setLineChannels(data);
+    }
+  }, [authFetch]);
+
   const loadRoomDetail = useCallback(
-    async (roomId: string) => {
-      const res = await authFetch(`/api/rooms/${encodeURIComponent(roomId)}`);
+    async (roomId: string, options?: { signal?: AbortSignal; force?: boolean }) => {
+      const now = Date.now();
+      const existingRoom = roomsRef.current.find((r) => r.id === roomId) || null;
+      const lastFetched = roomDetailFetchedAtRef.current.get(roomId) ?? 0;
+      if (
+        !options?.force &&
+        existingRoom &&
+        now - lastFetched < ROOM_DETAIL_TTL_MS &&
+        messagesByCustomerRef.current[existingRoom.customerId]
+      ) {
+        return {
+          room: existingRoom,
+          messages: messagesByCustomerRef.current[existingRoom.customerId] || [],
+          pastRooms: pastRoomsByCustomerRef.current[existingRoom.customerId] || [],
+          handoffLogs: handoffLogsByRoomRef.current[roomId] || [],
+        };
+      }
+
+      let res: Response;
+      try {
+        res = await authFetch(`/api/rooms/${encodeURIComponent(roomId)}`, {
+          signal: options?.signal,
+        });
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return null;
+        throw err;
+      }
       if (!res.ok) return null;
-      const data = await res.json();
-      if (data.room && Array.isArray(data.messages)) {
-        setMessagesByCustomer((prev) => ({
+      const data = await safeJson<{
+        room?: Room;
+        messages?: ChatMessage[];
+        pastRooms?: PastRoomSummary[];
+        handoffLogs?: HandoffLog[];
+      }>(res);
+      if (!data?.room) return null;
+      const cid = data.room.customerId;
+      roomDetailFetchedAtRef.current.set(roomId, Date.now());
+      if (Array.isArray(data.messages)) {
+        setMessagesByCustomer((prev) => {
+          const merged = mergeMessages(prev[cid] || [], data.messages!);
+          return capCustomerCache({ ...prev, [cid]: merged }, cid);
+        });
+      }
+      if (Array.isArray(data.pastRooms)) {
+        setPastRoomsByCustomer((prev) => ({
           ...prev,
-          [data.room.customerId]: data.messages,
+          [cid]: data.pastRooms!,
         }));
       }
       if (Array.isArray(data.handoffLogs)) {
         setHandoffLogsByRoom((prev) => ({
           ...prev,
-          [roomId]: data.handoffLogs,
+          [roomId]: data.handoffLogs!,
         }));
       }
-      return data;
+      return {
+        room: data.room,
+        messages: data.messages || [],
+        pastRooms: data.pastRooms || [],
+        handoffLogs: data.handoffLogs || [],
+      };
     },
     [authFetch]
   );
@@ -374,14 +472,13 @@ export function useLiveDesk(params: {
   const togglePinRoom = useCallback(
     async (roomId: string) => {
       const res = await authFetch(`/api/rooms/${encodeURIComponent(roomId)}/pin`, { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await safeJson<{ pinnedRoomIds?: string[]; isPinned?: boolean; error?: string }>(res);
+      if (res.ok && data) {
         setPinnedRoomIds(data.pinnedRoomIds || []);
         setRooms((prev) => prev.map((r) => (r.id === roomId ? { ...r, isPinned: data.isPinned } : r)));
-        toast.success(data.isPinned ? 'ปักหมุดแชทไว้ด้านบนสุดแล้ว' : 'ยกเลิกปักหมุดแชทแล้ว');
+        toast.success(data.isPinned ? 'ปักหมุดแชตไว้ด้านบนสุดแล้ว' : 'ยกเลิกปักหมุดแชตแล้ว');
       } else {
-        const err = await res.json().catch(() => ({}));
-        toast.error(err.error || 'ไม่สามารถปักหมุดแชทได้');
+        toast.error(data?.error || 'ไม่สามารถปักหมุดแชตได้');
       }
     },
     [authFetch]
@@ -390,36 +487,39 @@ export function useLiveDesk(params: {
   const toggleMuteRoom = useCallback(
     async (roomId: string) => {
       const res = await authFetch(`/api/rooms/${encodeURIComponent(roomId)}/mute`, { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await safeJson<{ mutedRoomIds?: string[]; isMuted?: boolean; error?: string }>(res);
+      if (res.ok && data) {
         const nextMutedIds: string[] = Array.isArray(data.mutedRoomIds) ? data.mutedRoomIds : [];
         mutedRoomIdsRef.current = nextMutedIds;
         setMutedRoomIds(nextMutedIds);
         setRooms((prev) => prev.map((r) => (r.id === roomId ? { ...r, isMuted: Boolean(data.isMuted) } : r)));
         toast.success(data.isMuted ? 'ปิดเสียงแจ้งเตือนเฉพาะห้องนี้แล้ว (มีผลเฉพาะบัญชีคุณ)' : 'เปิดเสียงแจ้งเตือนห้องนี้แล้ว');
       } else {
-        const err = await res.json().catch(() => ({}));
-        toast.error(err.error || 'ไม่สามารถสลับเสียงแจ้งเตือนห้องนี้ได้');
+        toast.error(data?.error || 'ไม่สามารถสลับเสียงแจ้งเตือนห้องนี้ได้');
       }
     },
     [authFetch]
   );
 
   const updateCustomerTags = useCallback(
-    async (customerId: string, tagIds: string[]) => {
+    async (customerId: string, tagIds: string[]): Promise<Tag[] | null> => {
       const res = await authFetch(`/api/customers/${encodeURIComponent(customerId)}/tags`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tagIds }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await safeJson<{ tags?: Tag[]; error?: string }>(res);
+      if (res.ok && data) {
+        const updatedTags = data.tags || [];
         setRooms((prev) =>
-          prev.map((r) => (r.customerId === customerId && r.customer ? { ...r, customer: { ...r.customer, tags: data.tags } } : r))
+          prev.map((r) =>
+            r.customerId === customerId && r.customer ? { ...r, customer: { ...r.customer, tags: updatedTags } } : r
+          )
         );
+        return updatedTags;
       } else {
-        const err = await res.json().catch(() => ({}));
-        toast.error(err.error || 'ไม่สามารถอัปเดตแท็กได้');
+        toast.error(data?.error || 'ไม่สามารถอัปเดตแท็กได้');
+        return null;
       }
     },
     [authFetch]
@@ -434,36 +534,97 @@ export function useLiveDesk(params: {
   }, []);
 
   useEffect(() => {
-    refreshCannedResponses();
-    refreshCategories();
-    refreshAdmins();
-    refreshTags();
-    refreshRooms();
-    refreshMutes();
-    refreshSiteSettings();
-    refreshFaqs();
-
+    // All initial resources (including cannedResponses) arrive in WS `init:admin`.
+    // Fall back to REST only if WS init does not arrive within 3 seconds.
     let closed = false;
+    let initReceived = false;
+    let reconnectAttempt = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let pongTimeout: ReturnType<typeof setTimeout> | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (!closed && !initReceived && wsRef.current?.readyState !== WebSocket.OPEN) {
+        refreshCannedResponses();
+        refreshCategories();
+        refreshAdmins();
+        refreshTags();
+        refreshRooms();
+        refreshMutes();
+        refreshSiteSettings();
+        refreshFaqs();
+        refreshLineChannels();
+      }
+    }, 5000);
+
+    const clearHeartbeat = () => {
+      if (pingInterval) {
+        clearInterval(pingInterval);
+        pingInterval = null;
+      }
+      if (pongTimeout) {
+        clearTimeout(pongTimeout);
+        pongTimeout = null;
+      }
+    };
 
     const connect = () => {
       if (closed) return;
+      clearHeartbeat();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/admin`);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        setConnected(true);
-        ws.send(JSON.stringify({ type: 'admin:subscribe', token }));
+        if (wsRef.current !== ws || closed) return;
+        ws.send(JSON.stringify({ type: 'admin:subscribe', ...(token ? { token } : {}) }));
       };
 
       ws.onmessage = (evt) => {
+        if (wsRef.current !== ws || closed) return;
         try {
           const event = JSON.parse(evt.data) as WsServerEvent;
           switch (event.type) {
+            case 'pong': {
+              if (pongTimeout) {
+                clearTimeout(pongTimeout);
+                pongTimeout = null;
+              }
+              break;
+            }
+
             case 'init:admin': {
+              initReceived = true;
+              reconnectAttempt = 0;
+              if (fallbackTimer) {
+                clearTimeout(fallbackTimer);
+                fallbackTimer = null;
+              }
+              setConnected(true);
+              clearHeartbeat();
+              // 50s heartbeat keeps DO Hibernation auto-response alive; skip disconnects while tab is backgrounded
+              pingInterval = setInterval(() => {
+                if (ws.readyState !== WebSocket.OPEN) return;
+                if (typeof document !== 'undefined' && document.hidden) return;
+                try {
+                  ws.send('{"type":"ping"}');
+                  if (pongTimeout) clearTimeout(pongTimeout);
+                  pongTimeout = setTimeout(() => {
+                    if (wsRef.current === ws && !(typeof document !== 'undefined' && document.hidden)) {
+                      try {
+                        ws.close(4000, 'Heartbeat timeout');
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }, WS_PONG_TIMEOUT_MS);
+                } catch {
+                  // ignore
+                }
+              }, WS_PING_INTERVAL_MS);
+
               const mutedIds = event.mutedRoomIds || [];
               mutedRoomIdsRef.current = mutedIds;
+              roomDetailFetchedAtRef.current.clear();
               setRooms(event.rooms);
               setCategories(event.categories);
               setAdmins(event.admins);
@@ -476,6 +637,17 @@ export function useLiveDesk(params: {
               if (Array.isArray(event.faqs)) {
                 setFaqs(event.faqs);
               }
+              if (Array.isArray(event.cannedResponses)) {
+                setCannedResponses(event.cannedResponses);
+              } else {
+                refreshCannedResponses();
+              }
+              if (Array.isArray(event.lineChannels)) {
+                setLineChannels(event.lineChannels);
+              } else {
+                refreshLineChannels();
+              }
+              setWsInitSeq((seq) => seq + 1);
               break;
             }
 
@@ -518,9 +690,10 @@ export function useLiveDesk(params: {
                   : [merged, ...prev];
               });
               setMessagesByCustomer((prev) => {
-                const list = prev[event.message.customerId] || [];
+                const cid = event.message.customerId;
+                const list = prev[cid] || [];
                 if (list.some((m) => m.id === event.message.id)) return prev;
-                return { ...prev, [event.message.customerId]: [...list, event.message] };
+                return capCustomerCache({ ...prev, [cid]: [...list, event.message] }, cid);
               });
               if (event.message.senderType === 'customer' && !mutedRoomIdsRef.current.includes(event.room.id)) {
                 if (soundRef.current) {
@@ -531,6 +704,35 @@ export function useLiveDesk(params: {
                   event.message.content || (event.message.imageUrl ? '[ส่งรูปภาพ]' : '[ส่งไฟล์แนบ]'),
                   event.room.id
                 );
+              }
+              break;
+
+            case 'message:updated':
+              setRooms((prev) => {
+                const exists = prev.some((r) => r.id === event.room.id);
+                const merged: Room = {
+                  ...event.room,
+                  isMuted: mutedRoomIdsRef.current.includes(event.room.id),
+                };
+                return exists
+                  ? prev.map((r) => (r.id === event.room.id ? { ...merged, isPinned: r.isPinned } : r))
+                  : [merged, ...prev];
+              });
+              setMessagesByCustomer((prev) => {
+                const cid = event.message.customerId;
+                const list = prev[cid] || [];
+                const idx = list.findIndex((m) => m.id === event.message.id);
+                if (idx === -1) {
+                  // Upsert if message:updated arrived before message:created
+                  const next = [...list, event.message].sort((a, b) => a.createdAt - b.createdAt);
+                  return capCustomerCache({ ...prev, [cid]: next }, cid);
+                }
+                const next = [...list];
+                next[idx] = event.message;
+                return { ...prev, [cid]: next };
+              });
+              if (event.message.lineDeliveryMethod === 'failed' && event.message.lineDeliveryError) {
+                toast.error(`ส่งข้อความไปยัง LINE ไม่สำเร็จ: ${event.message.lineDeliveryError}`);
               }
               break;
 
@@ -546,19 +748,6 @@ export function useLiveDesk(params: {
               );
               break;
 
-            case 'room:csat_submitted':
-              setRooms((prev) =>
-                prev.map((r) =>
-                  r.id === event.room.id
-                    ? { ...event.room, isPinned: r.isPinned, isMuted: mutedRoomIdsRef.current.includes(event.room.id) }
-                    : r
-                )
-              );
-              toast.success(
-                `ลูกค้า ${event.room.customer?.fullName ?? ''} ให้คะแนนความพึงพอใจ ${event.rating}/5 ดาว`
-              );
-              break;
-
             case 'room:handoff_notice':
               setRooms((prev) =>
                 prev.map((r) =>
@@ -568,9 +757,10 @@ export function useLiveDesk(params: {
                 )
               );
               setMessagesByCustomer((prev) => {
-                const list = prev[event.systemMessage.customerId] || [];
+                const cid = event.systemMessage.customerId;
+                const list = prev[cid] || [];
                 if (list.some((m) => m.id === event.systemMessage.id)) return prev;
-                return { ...prev, [event.systemMessage.customerId]: [...list, event.systemMessage] };
+                return capCustomerCache({ ...prev, [cid]: [...list, event.systemMessage] }, cid);
               });
               setHandoffLogsByRoom((prev) => ({
                 ...prev,
@@ -584,18 +774,9 @@ export function useLiveDesk(params: {
                 toast.info(handoffText);
                 fireDesktopNotification(
                   handoffText,
-                  event.handoff.note || event.room.customer?.fullName || 'คลิกเพื่อเปิดห้องแชท',
+                  event.handoff.note || event.room.customer?.fullName || 'คลิกเพื่อเปิดห้องแชต',
                   event.roomId
                 );
-              }
-              break;
-
-            case 'typing:state':
-              if (event.senderType === 'customer') {
-                setTypingByRoom((prev) => ({
-                  ...prev,
-                  [event.roomId]: event.isTyping ? `${event.senderName} กำลังพิมพ์...` : null,
-                }));
               }
               break;
 
@@ -635,8 +816,27 @@ export function useLiveDesk(params: {
               }
               break;
 
+            case 'canned:updated':
+              if (Array.isArray(event.cannedResponses)) {
+                setCannedResponses(event.cannedResponses);
+              }
+              break;
+
+            case 'line_channels:updated':
+              if (Array.isArray(event.lineChannels)) {
+                setLineChannels(event.lineChannels);
+              }
+              break;
+
             case 'error':
-              toast.error(event.message);
+              if (event.code === 'AUTH_EXPIRED') {
+                closed = true;
+                clearHeartbeat();
+                setConnected(false);
+                triggerUnauthorizedOnce();
+              } else {
+                toast.error(event.message);
+              }
               break;
           }
         } catch {
@@ -644,17 +844,64 @@ export function useLiveDesk(params: {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
+        clearHeartbeat();
         setConnected(false);
+        if (ev.code === 4001) {
+          closed = true;
+          triggerUnauthorizedOnce();
+          return;
+        }
         if (!closed) {
-          reconnectTimer = setTimeout(connect, 2200);
+          const baseDelay = Math.min(25_000, 1500 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+          const jitter = Math.floor(Math.random() * 1000);
+          reconnectAttempt++;
+          reconnectTimer = setTimeout(connect, baseDelay + jitter);
         }
       };
     };
 
+    const handleWakeUp = () => {
+      if (closed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        reconnectAttempt = 0;
+        connect();
+      } else if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send('{"type":"ping"}');
+        } catch {
+          // ignore
+        }
+        roomDetailFetchedAtRef.current.clear();
+        setWsInitSeq((seq) => seq + 1);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleWakeUp);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleWakeUp);
+    }
+
     connect();
     return () => {
       closed = true;
+      clearHeartbeat();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleWakeUp);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleWakeUp);
+      }
+      if (fallbackTimer) clearTimeout(fallbackTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
@@ -667,45 +914,88 @@ export function useLiveDesk(params: {
     refreshRooms,
     refreshSiteSettings,
     refreshFaqs,
+    refreshLineChannels,
     refreshTags,
     applySettingsUpdate,
     fireDesktopNotification,
+    triggerUnauthorizedOnce,
   ]);
 
-  return {
-    connected,
-    currentAdmin,
-    token,
-    rooms,
-    categories,
-    admins,
-    tags,
-    pinnedRoomIds,
-    mutedRoomIds,
-    siteSettings,
-    cannedResponses,
-    faqs,
-    soundEnabled,
-    setSoundEnabled,
-    desktopNotifEnabled,
-    desktopNotifPermission,
-    toggleDesktopNotifications,
-    slaBreachedRoomIds,
-    typingByRoom,
-    messagesByCustomer,
-    handoffLogsByRoom,
-    authFetch,
-    sendWs,
-    loadRoomDetail,
-    togglePinRoom,
-    toggleMuteRoom,
-    updateCustomerTags,
-    refreshCannedResponses,
-    refreshCategories,
-    refreshAdmins,
-    refreshTags,
-    refreshRooms,
-    refreshSiteSettings,
-    refreshFaqs,
-  };
+  return useMemo(
+    () => ({
+      connected,
+      wsInitSeq,
+      currentAdmin,
+      token,
+      rooms,
+      categories,
+      admins,
+      tags,
+      pinnedRoomIds,
+      mutedRoomIds,
+      siteSettings,
+      cannedResponses,
+      faqs,
+      lineChannels,
+      soundEnabled,
+      setSoundEnabled,
+      desktopNotifEnabled,
+      desktopNotifPermission,
+      toggleDesktopNotifications,
+      messagesByCustomer,
+      pastRoomsByCustomer,
+      handoffLogsByRoom,
+      authFetch,
+      sendWs,
+      loadRoomDetail,
+      togglePinRoom,
+      toggleMuteRoom,
+      updateCustomerTags,
+      refreshCannedResponses,
+      refreshCategories,
+      refreshAdmins,
+      refreshTags,
+      refreshRooms,
+      refreshSiteSettings,
+      refreshFaqs,
+      refreshLineChannels,
+    }),
+    [
+      connected,
+      wsInitSeq,
+      currentAdmin,
+      token,
+      rooms,
+      categories,
+      admins,
+      tags,
+      pinnedRoomIds,
+      mutedRoomIds,
+      siteSettings,
+      cannedResponses,
+      faqs,
+      lineChannels,
+      soundEnabled,
+      desktopNotifEnabled,
+      desktopNotifPermission,
+      toggleDesktopNotifications,
+      messagesByCustomer,
+      pastRoomsByCustomer,
+      handoffLogsByRoom,
+      authFetch,
+      sendWs,
+      loadRoomDetail,
+      togglePinRoom,
+      toggleMuteRoom,
+      updateCustomerTags,
+      refreshCannedResponses,
+      refreshCategories,
+      refreshAdmins,
+      refreshTags,
+      refreshRooms,
+      refreshSiteSettings,
+      refreshFaqs,
+      refreshLineChannels,
+    ]
+  );
 }

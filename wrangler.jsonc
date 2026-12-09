@@ -1,0 +1,65 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zzchat-chat1",
+  "main": "workers/index.ts",
+  "compatibility_date": "2026-12-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "upload_source_maps": true,
+  "placement": {
+    "mode": "smart"
+  },
+  // Uncomment and set your Custom Domain when deploying chat1 to Cloudflare:
+  // "routes": [
+  //   { "pattern": "chat1.yourdomain.com", "custom_domain": true }
+  // ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/", "/api/*", "/ws/*", "/widget.js", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zzchat-chat1-db",
+      // Replace with the real UUID returned by `npx wrangler d1 create zzchat-chat1-db` before production deploy
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "UPLOADS",
+      "bucket_name": "zzchat-chat1-uploads"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CHAT_HUB",
+        "class_name": "ChatHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ChatHub"]
+    }
+  ],
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    },
+    "traces": {
+      "enabled": false
+    }
+  }
+}

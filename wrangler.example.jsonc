@@ -1,0 +1,276 @@
+{
+  // ต้นแบบ Multi-Site สำหรับ ZZChat (staging + chat1 – chat6; ใช้ demo-staging ตัวเดียวสำหรับทดสอบ)
+  // แยก Worker, D1 Database, R2 Bucket, Durable Object, Secrets และ Custom Domain ขาดจากกัน 100%
+  //
+  // แนวทางปลอดภัย (ปกปิด ID จริงออกจาก Git):
+  // 1. คัดลอกไฟล์นี้เป็น `wrangler.local.jsonc` (ไฟล์นี้อยู่ใน .gitignore แล้ว ไม่ถูก commit)
+  // 2. ใส่โดเมนจริงและ D1 `database_id` จริงเฉพาะ environment ที่พร้อมเปิดใช้งาน (ระยะแรกเริ่มที่ staging และ chat1)
+  // 3. ทดสอบก่อนปล่อยจริงด้วย:
+  //    npm run release:staging:dry
+  //    npm run release:staging
+  // 4. เมื่อ Staging ผ่านแล้ว สั่งปล่อย Production ทุกเว็บที่ตั้งค่าไว้พร้อมกันด้วย:
+  //    npm run release:prod:dry
+  //    npm run release:prod
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zzchat-chat1",
+  "main": "workers/index.ts",
+  "compatibility_date": "2026-12-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "upload_source_maps": true,
+  "placement": { "mode": "smart" },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/", "/api/*", "/ws/*", "/widget.js", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zzchat-chat1-db",
+      "database_id": "REPLACE_WITH_CHAT1_D1_UUID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "UPLOADS",
+      "bucket_name": "zzchat-chat1-uploads"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "CHAT_HUB", "class_name": "ChatHub" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ChatHub"] }
+  ],
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+    "traces": { "enabled": false }
+  },
+  "env": {
+    "staging": {
+      "name": "zzchat-staging",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "staging.yourdomain.com", "custom_domain": true },
+        { "pattern": "demo-staging.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "DEMO_HOST": "demo-staging.yourdomain.com",
+        "PUBLIC_CHAT_ORIGIN": "https://staging.yourdomain.com"
+        // Optional Cloudflare Turnstile on Admin Login:
+        // "TURNSTILE_SITE_KEY": "REPLACE_WITH_TURNSTILE_SITE_KEY",
+        // "TURNSTILE_HOSTNAMES": "staging.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-staging-db",
+          "database_id": "REPLACE_WITH_STAGING_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-staging-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.5 },
+        "traces": { "enabled": false }
+      }
+    },
+    "chat1": {
+      "name": "zzchat-chat1",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat1.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat1.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat1-db",
+          "database_id": "REPLACE_WITH_CHAT1_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat1-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    },
+    "chat2": {
+      "name": "zzchat-chat2",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat2.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat2.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat2-db",
+          "database_id": "REPLACE_WITH_CHAT2_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat2-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    },
+    "chat3": {
+      "name": "zzchat-chat3",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat3.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat3.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat3-db",
+          "database_id": "REPLACE_WITH_CHAT3_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat3-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    },
+    "chat4": {
+      "name": "zzchat-chat4",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat4.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat4.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat4-db",
+          "database_id": "REPLACE_WITH_CHAT4_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat4-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    },
+    "chat5": {
+      "name": "zzchat-chat5",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat5.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat5.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat5-db",
+          "database_id": "REPLACE_WITH_CHAT5_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat5-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    },
+    "chat6": {
+      "name": "zzchat-chat6",
+      "workers_dev": false,
+      "preview_urls": false,
+      "placement": { "mode": "smart" },
+      "routes": [
+        { "pattern": "chat6.yourdomain.com", "custom_domain": true }
+      ],
+      "vars": {
+        "PUBLIC_CHAT_ORIGIN": "https://chat6.yourdomain.com"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zzchat-chat6-db",
+          "database_id": "REPLACE_WITH_CHAT6_D1_UUID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "zzchat-chat6-uploads" }],
+      "durable_objects": {
+        "bindings": [{ "name": "CHAT_HUB", "class_name": "ChatHub" }]
+      },
+      "triggers": { "crons": ["0 3 * * *"] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
+        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+      }
+    }
+  }
+}

@@ -6,3 +6,16 @@ coverage/
 *.log
 .env*
 !.env.example
+.env.local
+.wrangler/
+.dev.vars
+.dev.vars.*
+wrangler.local.jsonc
+wrangler.local.json
+data/*.sqlite*
+data/uploads/*
+!data/uploads/.gitkeep
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/

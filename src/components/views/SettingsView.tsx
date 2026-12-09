@@ -1,4 +1,4 @@
-import { Clock, ImagePlus, Palette, Pencil, Plus, ShieldCheck, Shuffle, Sparkles, Timer, Trash2, Upload } from 'lucide-react';
+import { Check, Clock, Code2, Copy, ImagePlus, Palette, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
@@ -12,22 +12,26 @@ import type {
   BusinessHoursConfig,
   CannedResponse,
   Category,
+  WelcomeBlock,
 } from '../../shared/types.ts';
 import {
   ALL_PERMISSIONS,
   DEFAULT_ADMIN_PERMISSIONS,
   DEFAULT_BUSINESS_HOURS,
   DEFAULT_SITE_SETTINGS,
+  MAX_WELCOME_BLOCKS,
+  getEffectiveWelcomeBlocks,
   isWithinBusinessHours,
 } from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
 import { ColorPicker } from '../ui/ColorPicker.tsx';
 import { Dialog } from '../ui/dialog.tsx';
 import { Input, Select, Textarea } from '../ui/input.tsx';
-import { WelcomeImagesManager } from '../ui/WelcomeImagesManager.tsx';
+import { WelcomeBlocksManager } from '../ui/WelcomeBlocksManager.tsx';
 import { FaqManagerSection } from './FaqManagerSection.tsx';
+import { LineSettingsSection } from './LineSettingsSection.tsx';
 
-type SettingsTab = 'admins' | 'branding' | 'operations' | 'faqs' | 'categories' | 'tags' | 'canned';
+type SettingsTab = 'admins' | 'line' | 'branding' | 'operations' | 'widget' | 'faqs' | 'categories' | 'tags' | 'canned';
 
 const DAY_LABELS: Array<{ day: number; label: string }> = [
   { day: 1, label: 'วันจันทร์' },
@@ -55,14 +59,26 @@ const PERMISSION_ITEMS: Array<{ key: keyof AdminPermissions; label: string; hint
   { key: 'canManageTags', label: 'ติดแท็กสถานะลูกค้าและปักหมุดแชท', hint: 'สร้าง/ติดแท็กลูกค้าและปักหมุดแชทสำคัญ' },
   { key: 'canManageCanned', label: 'จัดการข้อความตอบกลับด่วน', hint: 'เพิ่ม/แก้ไข/ลบ Canned Responses' },
   { key: 'canViewCustomers', label: 'ดูรายชื่อลูกค้าและประวัติแชทเก่า', hint: 'เข้าหน้า Customer Directory เพื่อดูประวัติรายคน' },
-  { key: 'canExportCustomers', label: 'ส่งออกรายชื่อลูกค้า (CSV / Excel)', hint: 'ดาวน์โหลดไฟล์รายชื่อลูกค้าออกจากระบบได้' },
+  { key: 'canExportCustomers', label: 'ส่งออกรายชื่อลูกค้า (CSV)', hint: 'ดาวน์โหลดไฟล์ CSV รายชื่อลูกค้าออกจากระบบได้' },
   { key: 'canViewAnalytics', label: 'ดูหน้าสรุปสถิติซัพพอร์ต', hint: 'ดูเวลารอเฉลี่ยและภาระงานทีม' },
-  { key: 'canAccessEmbedDemo', label: 'เข้าหน้าฝัง Widget & ทดสอบ', hint: 'ดู Embed Code และหน้าจำลองลูกค้า' },
+  { key: 'canAccessEmbedDemo', label: 'ดูโค้ดฝัง Widget หน้าเว็บ', hint: 'คัดลอกสคริปต์ <script> สำหรับฝังแชตบนเว็บไซต์' },
   { key: 'canManageCategories', label: 'จัดการหมวดหมู่การพูดคุย', hint: 'เพิ่ม/แก้ไข/ลบหมวดหมู่แชท' },
+  { key: 'canManageLineChannel', label: 'ตั้งค่าการเชื่อมต่อ LINE OA', hint: 'เพิ่ม/แก้ไขบัญชี LINE OA และตรวจสถานะ Webhook' },
+  { key: 'canSendLineBroadcast', label: 'ส่งข้อความบรอดแคสต์ LINE OA', hint: 'ส่ง Broadcast / Multicast และดูประวัติการส่งข้อความ LINE' },
 ];
 
-export function SettingsView({ desk }: { desk: LiveDeskState }) {
+export function SettingsView({
+  desk,
+  requestedTab,
+  onConsumeRequestedTab,
+}: {
+  desk: LiveDeskState;
+  requestedTab?: SettingsTab | null;
+  onConsumeRequestedTab?: () => void;
+}) {
   const isSuperadmin = desk.currentAdmin.accountRole === 'superadmin';
+  const canManageLine = canDo(desk.currentAdmin, 'canManageLineChannel');
+  const canEmbedWidget = canDo(desk.currentAdmin, 'canAccessEmbedDemo');
   const canCategories = canDo(desk.currentAdmin, 'canManageCategories');
   const canTags = canDo(desk.currentAdmin, 'canManageTags');
   const canCanned = canDo(desk.currentAdmin, 'canManageCanned');
@@ -70,72 +86,136 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
   const availableTabs = useMemo(() => {
     const list: Array<{ id: SettingsTab; label: string }> = [];
     if (isSuperadmin) list.push({ id: 'admins', label: 'ทีมแอดมิน & สิทธิ์' });
+    if (canManageLine) list.push({ id: 'line', label: 'เชื่อมต่อ LINE OA' });
     if (isSuperadmin) list.push({ id: 'branding', label: 'แบรนด์ & ต้อนรับ' });
-    if (isSuperadmin) list.push({ id: 'operations', label: 'เวลาทำการ & คิวอัตโนมัติ' });
-    list.push({ id: 'faqs', label: 'คำถามที่พบบ่อย (FAQ)' });
-    if (canCategories) list.push({ id: 'categories', label: 'หมวดหมู่แชท' });
+    if (isSuperadmin) list.push({ id: 'operations', label: 'เวลาทำการ' });
+    if (canEmbedWidget) list.push({ id: 'widget', label: 'โค้ดฝัง Widget' });
+    if (isSuperadmin || canCanned) list.push({ id: 'faqs', label: 'คำถามที่พบบ่อย (FAQ)' });
+    if (canCategories) list.push({ id: 'categories', label: 'หมวดหมู่แชต' });
     if (canTags) list.push({ id: 'tags', label: 'แท็กลูกค้า' });
     if (canCanned) list.push({ id: 'canned', label: 'ข้อความด่วน' });
     return list;
-  }, [isSuperadmin, canCategories, canTags, canCanned]);
+  }, [isSuperadmin, canManageLine, canEmbedWidget, canCategories, canTags, canCanned]);
 
   const [tab, setTab] = useState<SettingsTab>(availableTabs[0]?.id || 'faqs');
+
+  useEffect(() => {
+    if (requestedTab && availableTabs.some((t) => t.id === requestedTab)) {
+      setTab(requestedTab);
+      onConsumeRequestedTab?.();
+    }
+  }, [requestedTab, availableTabs, onConsumeRequestedTab]);
 
   // Branding & Welcome Settings state (Superadmin only)
   const [siteName, setSiteName] = useState(desk.siteSettings.siteName);
   const [logoUrl, setLogoUrl] = useState<string | null>(desk.siteSettings.logoUrl);
   const [primaryColor, setPrimaryColor] = useState(desk.siteSettings.primaryColor);
   const [welcomeEnabled, setWelcomeEnabled] = useState(desk.siteSettings.welcomeEnabled);
-  const [welcomeMessage, setWelcomeMessage] = useState(desk.siteSettings.welcomeMessage);
-  const [welcomeImages, setWelcomeImages] = useState<string[]>(
-    desk.siteSettings.welcomeImages?.length
-      ? desk.siteSettings.welcomeImages
-      : desk.siteSettings.welcomeImageUrl
-        ? [desk.siteSettings.welcomeImageUrl]
-        : []
+  const [welcomeBlocks, setWelcomeBlocks] = useState<WelcomeBlock[]>(() =>
+    getEffectiveWelcomeBlocks(desk.siteSettings)
   );
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [savingBranding, setSavingBranding] = useState(false);
+  const [savingModal, setSavingModal] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const brandingDirtyRef = useRef(false);
+  const opsDirtyRef = useRef(false);
 
-  // Operations: Business Hours, SLA & Auto-Assign state (Superadmin only)
+  // Operations: Business Hours state (Superadmin only)
   const [businessHours, setBusinessHours] = useState<BusinessHoursConfig>(
     desk.siteSettings.businessHours || DEFAULT_BUSINESS_HOURS
   );
-  const [slaWarningMinutes, setSlaWarningMinutes] = useState<number>(desk.siteSettings.slaWarningMinutes || 3);
-  const [slaBreachMinutes, setSlaBreachMinutes] = useState<number>(desk.siteSettings.slaBreachMinutes || 5);
-  const [autoAssignEnabled, setAutoAssignEnabled] = useState<boolean>(Boolean(desk.siteSettings.autoAssignEnabled));
   const [savingOperations, setSavingOperations] = useState(false);
 
+  // Widget Embed snippet state
+  const [embedTheme, setEmbedTheme] = useState<'light' | 'dark'>('light');
+  const [embedTitle, setEmbedTitle] = useState('');
+  const [copiedEmbed, setCopiedEmbed] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'admin' | 'category' | 'tag' | 'canned';
+    id: string;
+    label: string;
+  } | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
+
+  // Sync branding & operations whenever server settings update (even if user opened tab before init:admin arrived!)
+  // as long as the user hasn't modified fields in that form yet (dirty flag prevents clobbering unsaved edits).
+  const lastSyncedUpdatedAtRef = useRef<number>(desk.siteSettings.updatedAt);
   useEffect(() => {
-    setSiteName(desk.siteSettings.siteName);
-    setLogoUrl(desk.siteSettings.logoUrl);
-    setPrimaryColor(desk.siteSettings.primaryColor);
-    setWelcomeEnabled(desk.siteSettings.welcomeEnabled);
-    setWelcomeMessage(desk.siteSettings.welcomeMessage);
-    setWelcomeImages(
-      desk.siteSettings.welcomeImages?.length
-        ? desk.siteSettings.welcomeImages
-        : desk.siteSettings.welcomeImageUrl
-          ? [desk.siteSettings.welcomeImageUrl]
-          : []
-    );
-    setBusinessHours(desk.siteSettings.businessHours || DEFAULT_BUSINESS_HOURS);
-    setSlaWarningMinutes(desk.siteSettings.slaWarningMinutes || 3);
-    setSlaBreachMinutes(desk.siteSettings.slaBreachMinutes || 5);
-    setAutoAssignEnabled(Boolean(desk.siteSettings.autoAssignEnabled));
+    if (desk.siteSettings.updatedAt === lastSyncedUpdatedAtRef.current) return;
+    lastSyncedUpdatedAtRef.current = desk.siteSettings.updatedAt;
+    if (!brandingDirtyRef.current) {
+      setSiteName(desk.siteSettings.siteName);
+      setLogoUrl(desk.siteSettings.logoUrl);
+      setPrimaryColor(desk.siteSettings.primaryColor);
+      setWelcomeEnabled(desk.siteSettings.welcomeEnabled);
+      setWelcomeBlocks(getEffectiveWelcomeBlocks(desk.siteSettings));
+    }
+    if (!opsDirtyRef.current) {
+      setBusinessHours(desk.siteSettings.businessHours || DEFAULT_BUSINESS_HOURS);
+    }
   }, [desk.siteSettings]);
+
+  // Automatically resize uploaded logo (preserving PNG transparency & aspect ratio, max 256x256 PNG)
+  const resizeLogoToPng = async (file: File, maxDim = 256): Promise<{ file: File; width: number; height: number; resized: boolean }> => {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์รูปภาพโลโก้ได้'));
+        el.src = objectUrl;
+      });
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      if (!srcW || !srcH) {
+        return { file, width: 0, height: 0, resized: false };
+      }
+      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+      const needsResize = scale < 1 || file.type !== 'image/png';
+      if (!needsResize && file.size <= 150 * 1024) {
+        return { file, width: srcW, height: srcH, resized: false };
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return { file, width: srcW, height: srcH, resized: false };
+      ctx.clearRect(0, 0, dstW, dstH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, dstW, dstH);
+
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) return { file, width: srcW, height: srcH, resized: false };
+      const baseName = (file.name || 'logo').replace(/\.[^.]+$/, '');
+      const resizedFile = new File([blob], `${baseName}.png`, { type: 'image/png' });
+      return { file: resizedFile, width: dstW, height: dstH, resized: scale < 1 };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  };
 
   const handleUploadLogo = async (file: File) => {
     setUploadingLogo(true);
     try {
+      const prepared = await resizeLogoToPng(file, 256);
       const fd = new FormData();
-      fd.append('file', file);
-      const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+      fd.append('file', prepared.file);
+      fd.append('purpose', 'branding');
+      const res = await desk.authFetch('/api/uploads', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'อัปโหลดโลโก้ไม่สำเร็จ');
+      brandingDirtyRef.current = true;
       setLogoUrl(data.url);
-      toast.success('อัปโหลดโลโก้แล้ว กดบันทึกเพื่อปรับใช้ทันที');
+      toast.success(
+        prepared.resized
+          ? `ปรับขนาดโลโก้เป็น PNG (${prepared.width}×${prepared.height} px) และอัปโหลดแล้ว กดบันทึกเพื่อปรับใช้`
+          : 'อัปโหลดโลโก้ PNG แล้ว กดบันทึกเพื่อปรับใช้ทันที'
+      );
     } catch (err: any) {
       toast.error(err.message || 'อัปโหลดโลโก้ไม่สำเร็จ');
     } finally {
@@ -147,6 +227,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
     e.preventDefault();
     const safePrimary = normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor);
     setPrimaryColor(safePrimary);
+    const cleanedBlocks = welcomeBlocks
+      .filter((b) => (b.type === 'text' ? Boolean(b.content?.trim()) : Boolean(b.imageUrl)))
+      .slice(0, MAX_WELCOME_BLOCKS)
+      .map((b) => (b.type === 'text' ? { ...b, content: b.content?.trim() } : b));
     setSavingBranding(true);
     try {
       const res = await desk.authFetch('/api/settings/site', {
@@ -158,9 +242,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           primaryColor: safePrimary,
           secondaryColor: safePrimary,
           welcomeEnabled,
-          welcomeMessage: welcomeMessage.trim(),
-          welcomeImages,
-          welcomeImageUrl: welcomeImages[0] ?? null,
+          welcomeBlocks: cleanedBlocks,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -168,8 +250,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
         toast.error(data.error || 'บันทึกการตั้งค่าไม่สำเร็จ');
         return;
       }
-      await desk.refreshSiteSettings();
-      toast.success('บันทึกการตั้งค่าแบรนด์ สีธีม และรูปภาพต้อนรับเรียบร้อยแล้ว');
+      setWelcomeBlocks(getEffectiveWelcomeBlocks(data));
+      brandingDirtyRef.current = false;
+      if (!desk.connected) await desk.refreshSiteSettings();
+      toast.success('บันทึกการตั้งค่าแบรนด์ สีธีม และชุดข้อความต้อนรับเรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกการตั้งค่าได้');
     } finally {
       setSavingBranding(false);
     }
@@ -177,10 +263,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
 
   const handleSaveOperations = async (e: React.FormEvent) => {
     e.preventDefault();
-    const warn = Math.max(1, Math.min(120, Math.round(Number(slaWarningMinutes) || 3)));
-    const breach = Math.max(warn, Math.min(240, Math.round(Number(slaBreachMinutes) || 5)));
-    setSlaWarningMinutes(warn);
-    setSlaBreachMinutes(breach);
+    if (savingOperations) return;
     setSavingOperations(true);
     try {
       const res = await desk.authFetch('/api/settings/site', {
@@ -188,18 +271,19 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           businessHours,
-          slaWarningMinutes: warn,
-          slaBreachMinutes: breach,
-          autoAssignEnabled,
+          autoAssignEnabled: false,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error(data.error || 'บันทึกการตั้งค่าเวลาทำการและคิวไม่สำเร็จ');
+        toast.error(data.error || 'บันทึกการตั้งค่าเวลาทำการไม่สำเร็จ');
         return;
       }
-      await desk.refreshSiteSettings();
-      toast.success('บันทึกการตั้งค่าเวลาทำการ เวลารอตอบแชต และโหมดแจกเคสเรียบร้อยแล้ว');
+      opsDirtyRef.current = false;
+      if (!desk.connected) await desk.refreshSiteSettings();
+      toast.success('บันทึกการตั้งค่าเวลาทำการและข้อความนอกเวลาเรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกการตั้งค่าได้');
     } finally {
       setSavingOperations(false);
     }
@@ -252,60 +336,82 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
 
   const saveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!catName.trim()) return;
-    const url = editingCat ? `/api/categories/${editingCat.id}` : '/api/categories';
-    const method = editingCat ? 'PATCH' : 'POST';
-    const res = await desk.authFetch(url, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: catName, description: catDesc, color: catColor }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      toast.error(err.error || 'บันทึกหมวดหมู่ไม่สำเร็จ');
-      return;
+    if (savingModal || !catName.trim()) return;
+    setSavingModal(true);
+    try {
+      const url = editingCat ? `/api/categories/${editingCat.id}` : '/api/categories';
+      const method = editingCat ? 'PATCH' : 'POST';
+      const res = await desk.authFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: catName, description: catDesc, color: catColor }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'บันทึกหมวดหมู่ไม่สำเร็จ');
+        return;
+      }
+      setCatDialog(false);
+      if (!desk.connected) await desk.refreshCategories();
+      toast.success(editingCat ? 'อัปเดตหมวดหมู่แล้ว' : 'เพิ่มหมวดหมู่ใหม่แล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกหมวดหมู่ได้');
+    } finally {
+      setSavingModal(false);
     }
-    setCatDialog(false);
-    await desk.refreshCategories();
-    toast.success(editingCat ? 'อัปเดตหมวดหมู่แล้ว' : 'เพิ่มหมวดหมู่ใหม่แล้ว');
   };
 
   const removeCategory = async (id: string) => {
-    const res = await desk.authFetch(`/api/categories/${id}`, { method: 'DELETE' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast.error(data.error || 'ไม่สามารถลบหมวดหมู่นี้ได้');
-      return;
+    try {
+      const res = await desk.authFetch(`/api/categories/${id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'ไม่สามารถลบหมวดหมู่นี้ได้');
+        return;
+      }
+      if (!desk.connected) await desk.refreshCategories();
+      toast.success('ลบหมวดหมู่เรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถลบหมวดหมู่ได้ กรุณาลองใหม่');
     }
-    await desk.refreshCategories();
-    toast.success('ลบหมวดหมู่เรียบร้อยแล้ว');
   };
 
   // --- Tags CRUD ---
   const saveTag = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tagName.trim()) return;
-    const res = await desk.authFetch('/api/tags', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: tagName, color: tagColor }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      toast.error(err.error || 'เพิ่มแท็กไม่สำเร็จ');
-      return;
+    if (savingModal || !tagName.trim()) return;
+    setSavingModal(true);
+    try {
+      const res = await desk.authFetch('/api/tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: tagName, color: tagColor }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'เพิ่มแท็กไม่สำเร็จ');
+        return;
+      }
+      setTagDialog(false);
+      setTagName('');
+      if (!desk.connected) await desk.refreshTags();
+      toast.success('เพิ่มแท็กลูกค้าเรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถเพิ่มแท็กได้');
+    } finally {
+      setSavingModal(false);
     }
-    setTagDialog(false);
-    setTagName('');
-    await desk.refreshTags();
-    toast.success('เพิ่มแท็กลูกค้าเรียบร้อยแล้ว');
   };
 
   const removeTag = async (id: string) => {
-    const res = await desk.authFetch(`/api/tags/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      await desk.refreshTags();
-      toast.success('ลบแท็กเรียบร้อยแล้ว');
+    try {
+      const res = await desk.authFetch(`/api/tags/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        if (!desk.connected) await desk.refreshTags();
+        toast.success('ลบแท็กเรียบร้อยแล้ว');
+      }
+    } catch {
+      toast.error('ไม่สามารถลบแท็กได้ กรุณาลองใหม่');
     }
   };
 
@@ -326,49 +432,60 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
 
   const saveAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!admName.trim() || !admUsername.trim()) return;
+    if (savingModal || !admName.trim() || !admUsername.trim()) return;
     if (!editingAdmin && admPassword.length < 6) {
       toast.error('กรุณากำหนดรหัสผ่านอย่างน้อย 6 ตัวอักษร');
       return;
     }
-    const url = editingAdmin ? `/api/admins/${editingAdmin.id}` : '/api/admins';
-    const method = editingAdmin ? 'PATCH' : 'POST';
-    const payload: Record<string, unknown> = {
-      username: admUsername.trim(),
-      name: admName.trim(),
-      displayName: admDisplayName.trim(),
-      role: admRole.trim(),
-      accountRole: admAccountRole,
-      status: admStatus,
-      categoryIds: admCats,
-      permissions: admAccountRole === 'superadmin' ? ALL_PERMISSIONS : admPerms,
-    };
-    if (admPassword.trim()) payload.password = admPassword;
+    setSavingModal(true);
+    try {
+      const url = editingAdmin ? `/api/admins/${editingAdmin.id}` : '/api/admins';
+      const method = editingAdmin ? 'PATCH' : 'POST';
+      const payload: Record<string, unknown> = {
+        username: admUsername.trim(),
+        name: admName.trim(),
+        displayName: admDisplayName.trim(),
+        role: admRole.trim(),
+        accountRole: admAccountRole,
+        status: admStatus,
+        categoryIds: admCats,
+        permissions: admAccountRole === 'superadmin' ? ALL_PERMISSIONS : admPerms,
+      };
+      if (admPassword.trim()) payload.password = admPassword;
 
-    const res = await desk.authFetch(url, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast.error(data.error || 'บันทึกข้อมูลแอดมินไม่สำเร็จ');
-      return;
+      const res = await desk.authFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'บันทึกข้อมูลแอดมินไม่สำเร็จ');
+        return;
+      }
+      setAdminDialog(false);
+      if (!desk.connected) await desk.refreshAdmins();
+      toast.success(editingAdmin ? 'อัปเดตบัญชีและสิทธิ์แอดมินแล้ว' : 'สร้างบัญชีแอดมินใหม่เรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกข้อมูลแอดมินได้');
+    } finally {
+      setSavingModal(false);
     }
-    setAdminDialog(false);
-    await desk.refreshAdmins();
-    toast.success(editingAdmin ? 'อัปเดตบัญชีและสิทธิ์แอดมินแล้ว' : 'สร้างบัญชีแอดมินใหม่เรียบร้อยแล้ว');
   };
 
   const removeAdmin = async (id: string) => {
-    const res = await desk.authFetch(`/api/admins/${id}`, { method: 'DELETE' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast.error(data.error || 'ไม่สามารถลบแอดมินนี้ได้');
-      return;
+    try {
+      const res = await desk.authFetch(`/api/admins/${id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'ไม่สามารถลบแอดมินนี้ได้');
+        return;
+      }
+      if (!desk.connected) await desk.refreshAdmins();
+      toast.success('ลบบัญชีแอดมินเรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถลบแอดมินได้ กรุณาลองใหม่');
     }
-    await desk.refreshAdmins();
-    toast.success('ลบบัญชีแอดมินเรียบร้อยแล้ว');
   };
 
   // --- Canned Responses CRUD ---
@@ -387,7 +504,8 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+      fd.append('purpose', 'branding');
+      const res = await desk.authFetch('/api/uploads', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'อัปโหลดรูปภาพไม่สำเร็จ');
       if (!data.isImage) throw new Error('กรุณาเลือกไฟล์รูปภาพ (PNG, JPG, WebP, GIF)');
@@ -401,6 +519,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
 
   const saveCanned = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingModal) return;
     const cleanedShortcut = canShortcut.trim().replace(/^\/+/, '');
     if (!cleanedShortcut) {
       toast.error('กรุณาระบุคีย์ลัด เช่น /hello หรือ /qr');
@@ -414,34 +533,62 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
       toast.error('กรุณาระบุเนื้อหาข้อความ หรือแนบรูปภาพอย่างน้อย 1 อย่าง');
       return;
     }
-    const url = editingCanned ? `/api/canned-responses/${editingCanned.id}` : '/api/canned-responses';
-    const method = editingCanned ? 'PATCH' : 'POST';
-    const res = await desk.authFetch(url, {
-      method,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        shortcut: `/${cleanedShortcut}`,
-        title: canTitle,
-        content: canContent,
-        categoryId: canCatId || null,
-        imageUrl: canImageUrl,
-      }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      toast.error(err.error || 'บันทึกข้อความด่วนไม่สำเร็จ');
-      return;
+    setSavingModal(true);
+    try {
+      const url = editingCanned ? `/api/canned-responses/${editingCanned.id}` : '/api/canned-responses';
+      const method = editingCanned ? 'PATCH' : 'POST';
+      const res = await desk.authFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shortcut: `/${cleanedShortcut}`,
+          title: canTitle,
+          content: canContent,
+          categoryId: canCatId || null,
+          imageUrl: canImageUrl,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'บันทึกข้อความด่วนไม่สำเร็จ');
+        return;
+      }
+      setCannedDialog(false);
+      if (!desk.connected) await desk.refreshCannedResponses();
+      toast.success(editingCanned ? 'อัปเดตข้อความตอบกลับด่วนแล้ว' : 'เพิ่มข้อความตอบกลับด่วนแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกข้อความด่วนได้');
+    } finally {
+      setSavingModal(false);
     }
-    setCannedDialog(false);
-    await desk.refreshCannedResponses();
-    toast.success(editingCanned ? 'อัปเดตข้อความตอบกลับด่วนแล้ว' : 'เพิ่มข้อความตอบกลับด่วนแล้ว');
   };
 
   const removeCanned = async (id: string) => {
-    const res = await desk.authFetch(`/api/canned-responses/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      await desk.refreshCannedResponses();
+    try {
+      const res = await desk.authFetch(`/api/canned-responses/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'ลบข้อความตอบกลับด่วนไม่สำเร็จ');
+        return;
+      }
+      if (!desk.connected) await desk.refreshCannedResponses();
       toast.success('ลบข้อความตอบกลับด่วนแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถลบข้อความด่วนได้');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    setDeletingItem(true);
+    try {
+      if (pendingDelete.kind === 'admin') await removeAdmin(pendingDelete.id);
+      else if (pendingDelete.kind === 'category') await removeCategory(pendingDelete.id);
+      else if (pendingDelete.kind === 'tag') await removeTag(pendingDelete.id);
+      else if (pendingDelete.kind === 'canned') await removeCanned(pendingDelete.id);
+      setPendingDelete(null);
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -487,7 +634,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                 <span>บัญชีแอดมิน ชื่อนามแฝง และการกำหนดสิทธิ์รายบุคคล</span>
               </h2>
               <p className="text-xs text-muted-foreground mt-0.5">
-                สร้างบัญชีพร้อมรหัสผ่านและกำหนดสิทธิ์ละเอียด 9 รายการได้เฉพาะ Superadmin
+                สร้างบัญชีพร้อมรหัสผ่านและกำหนดสิทธิ์ละเอียด 11 รายการ (รวมสิทธิ์เชื่อมต่อ LINE OA และบรอดแคสต์) ได้เฉพาะ Superadmin
               </p>
             </div>
             <Button size="sm" onClick={() => openAdminModal()} className="w-full sm:w-auto h-9">
@@ -542,7 +689,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           {adm.id !== desk.currentAdmin.id && (
-                            <Button size="icon" variant="ghost" onClick={() => removeAdmin(adm.id)} aria-label="ลบแอดมิน">
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => setPendingDelete({ kind: 'admin', id: adm.id, label: `แอดมิน "${adm.name}" (@${adm.username})` })}
+                              aria-label="ลบแอดมิน"
+                            >
                               <Trash2 className="h-3.5 w-3.5 text-destructive" />
                             </Button>
                           )}
@@ -574,7 +726,13 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                         <Pencil className="h-3.5 w-3.5" />
                       </Button>
                       {adm.id !== desk.currentAdmin.id && (
-                        <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => removeAdmin(adm.id)}>
+                        <Button
+                          size="icon"
+                          variant="outline"
+                          className="h-9 w-9"
+                          onClick={() => setPendingDelete({ kind: 'admin', id: adm.id, label: `แอดมิน "${adm.name}" (@${adm.username})` })}
+                          aria-label="ลบแอดมิน"
+                        >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                         </Button>
                       )}
@@ -594,6 +752,9 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           </div>
         </div>
       )}
+
+      {/* Multi-LINE OA Integration Tab (Superadmin or Admin with canManageLineChannel) */}
+      {activeTab === 'line' && canManageLine && <LineSettingsSection desk={desk} />}
 
       {/* Branding, Dynamic Favicon, Modern Single Color Picker & Multi-Image Auto Welcome Tab (Superadmin Only) */}
       {activeTab === 'branding' && isSuperadmin && (
@@ -617,7 +778,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                   <label className="text-xs font-medium text-foreground">ชื่อเว็บไซต์ / ชื่อแบรนด์</label>
                   <Input
                     value={siteName}
-                    onChange={(e) => setSiteName(e.target.value)}
+                    onChange={(e) => {
+                      brandingDirtyRef.current = true;
+                      setSiteName(e.target.value);
+                    }}
                     placeholder="เช่น ZZChat"
                     maxLength={80}
                     required
@@ -643,12 +807,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                     }}
                   />
                   <div className="flex flex-wrap items-center gap-3">
-                    <div className="h-12 w-12 rounded-xl border border-border bg-secondary/50 flex items-center justify-center overflow-hidden shrink-0">
+                    <div className="h-12 w-12 rounded-xl border border-border bg-secondary/50 flex items-center justify-center overflow-hidden shrink-0 p-1">
                       {logoUrl ? (
-                        <img src={logoUrl} alt="ตัวอย่างโลโก้" className="h-full w-full object-cover" />
+                        <img src={logoUrl} alt="ตัวอย่างโลโก้" className="h-full w-full object-contain" />
                       ) : (
                         <span
-                          className="h-full w-full flex items-center justify-center text-sm font-bold"
+                          className="h-full w-full rounded-lg flex items-center justify-center text-sm font-bold"
                           style={{
                             backgroundColor: normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor),
                             color: getContrastForeground(normalizeHexColor(primaryColor, DEFAULT_SITE_SETTINGS.primaryColor)),
@@ -667,20 +831,31 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                         onClick={() => logoInputRef.current?.click()}
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        {uploadingLogo ? 'กำลังอัปโหลด...' : logoUrl ? 'เปลี่ยนรูปโลโก้' : 'อัปโหลดโลโก้'}
+                        {uploadingLogo ? 'กำลังปรับขนาด & อัปโหลด...' : logoUrl ? 'เปลี่ยนรูปโลโก้' : 'อัปโหลดโลโก้'}
                       </Button>
                       {logoUrl && (
-                        <Button type="button" size="sm" variant="ghost" onClick={() => setLogoUrl(null)}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            brandingDirtyRef.current = true;
+                            setLogoUrl(null);
+                          }}
+                        >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                           ลบโลโก้
                         </Button>
                       )}
                     </div>
                   </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    รองรับ PNG (คงพื้นหลังโปร่งใส), JPG, WebP — ระบบจะย่อขนาดให้อัตโนมัติ (สูงสุด 256×256 px)
+                  </p>
                   {/* Browser Tab Favicon Preview */}
                   <div className="inline-flex items-center gap-2 rounded-lg border border-border bg-secondary/40 px-2.5 py-1.5 text-[11px] text-muted-foreground max-w-full">
                     {logoUrl ? (
-                      <img src={logoUrl} alt="" className="h-3.5 w-3.5 rounded-xs object-cover shrink-0" />
+                      <img src={logoUrl} alt="" className="h-3.5 w-3.5 rounded-xs object-contain shrink-0" />
                     ) : (
                       <span
                         className="h-3.5 w-3.5 rounded-xs shrink-0 inline-block"
@@ -697,7 +872,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                 <div className="text-xs font-medium text-foreground">สีธีมหลัก (ใช้ร่วมกันทั้ง Light UI และ Dark UI)</div>
                 <ColorPicker
                   value={primaryColor}
-                  onChange={setPrimaryColor}
+                  onChange={(hex) => {
+                    brandingDirtyRef.current = true;
+                    setPrimaryColor(hex);
+                  }}
                   defaultHex={DEFAULT_SITE_SETTINGS.primaryColor}
                 />
               </div>
@@ -720,7 +898,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                 <input
                   type="checkbox"
                   checked={welcomeEnabled}
-                  onChange={(e) => setWelcomeEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    brandingDirtyRef.current = true;
+                    setWelcomeEnabled(e.target.checked);
+                  }}
                   className="h-4 w-4 accent-primary cursor-pointer"
                 />
                 <span>{welcomeEnabled ? 'เปิดใช้งานอยู่' : 'ปิดใช้งาน'}</span>
@@ -728,58 +909,68 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
             </div>
 
             <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[1.35fr_1fr] gap-6 items-start">
-              <div className="space-y-5">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">ข้อความต้อนรับอัตโนมัติ</label>
-                  <Textarea
-                    value={welcomeMessage}
-                    onChange={(e) => setWelcomeMessage(e.target.value)}
-                    rows={3}
-                    maxLength={1000}
-                    placeholder="เช่น สวัสดีครับ ยินดีต้อนรับ! แจ้งเรื่องที่ต้องการสอบถามได้เลยครับ หรือดูโปรโมชั่นพิเศษด้านล่างนี้"
-                  />
-                </div>
-
-                <WelcomeImagesManager images={welcomeImages} onChange={setWelcomeImages} maxImages={10} />
+              <div>
+                <WelcomeBlocksManager
+                  blocks={welcomeBlocks}
+                  onChange={(next) => {
+                    brandingDirtyRef.current = true;
+                    setWelcomeBlocks(next);
+                  }}
+                  authFetch={desk.authFetch}
+                  maxBlocks={MAX_WELCOME_BLOCKS}
+                />
               </div>
 
               {/* Live Preview inside Customer Chat Bubble */}
               <div className="rounded-xl border border-border bg-background/60 p-4 space-y-2.5">
                 <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
                   <span>ตัวอย่างลำดับที่ลูกค้าจะเห็นทันที</span>
-                  {welcomeImages.length > 0 && (
-                    <span className="font-mono tabular-nums">{welcomeImages.length} รูป</span>
-                  )}
+                  <span className="font-mono tabular-nums">
+                    {welcomeBlocks.filter((b) => (b.type === 'text' ? Boolean(b.content?.trim()) : Boolean(b.imageUrl))).length}/{MAX_WELCOME_BLOCKS} รายการ
+                  </span>
                 </div>
                 {!welcomeEnabled ? (
                   <div className="py-8 text-center text-xs text-muted-foreground">
                     ปิดข้อความต้อนรับอัตโนมัติอยู่
                   </div>
-                ) : !welcomeMessage.trim() && welcomeImages.length === 0 ? (
+                ) : welcomeBlocks.filter((b) => (b.type === 'text' ? Boolean(b.content?.trim()) : Boolean(b.imageUrl))).length === 0 ? (
                   <div className="py-8 text-center text-xs text-muted-foreground">
-                    กรอกข้อความหรือลากวางรูปภาพเพื่อแสดงตัวอย่าง
+                    เพิ่มข้อความหรือรูปภาพเพื่อแสดงตัวอย่างลำดับการส่ง
                   </div>
                 ) : (
                   <div className="space-y-2 max-w-[300px]">
                     <div className="text-[11px] text-muted-foreground">{siteName.trim() || 'ZZChat'} · ทันทีที่เปิดแชท</div>
-                    {welcomeMessage.trim() && (
-                      <div className="rounded-xl rounded-bl-sm border border-border bg-card px-3.5 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words">
-                        {welcomeMessage.trim()}
-                      </div>
-                    )}
-                    {welcomeImages.map((imgUrl, idx) => (
-                      <div key={`${imgUrl}-${idx}`} className="relative">
-                        <img
-                          src={imgUrl}
-                          alt={`ตัวอย่างโปรโมชั่น ${idx + 1}`}
-                          referrerPolicy="no-referrer"
-                          className="max-w-full max-h-44 rounded-xl border border-border object-cover"
-                        />
-                        <span className="absolute top-2 left-2 rounded-md bg-black/70 text-white px-1.5 py-0.5 text-[10px] font-mono tabular-nums">
-                          #{idx + 1}
-                        </span>
-                      </div>
-                    ))}
+                    {welcomeBlocks.map((block, idx) => {
+                      if (block.type === 'text') {
+                        const text = (block.content || '').trim();
+                        if (!text) return null;
+                        return (
+                          <div
+                            key={block.id}
+                            className="relative rounded-xl rounded-bl-sm border border-border bg-card px-3.5 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words"
+                          >
+                            <span className="inline-block mr-1.5 rounded bg-primary/10 text-primary px-1 py-0.2 text-[10px] font-mono tabular-nums">
+                              #{idx + 1}
+                            </span>
+                            {text}
+                          </div>
+                        );
+                      }
+                      if (!block.imageUrl) return null;
+                      return (
+                        <div key={block.id} className="relative">
+                          <img
+                            src={block.imageUrl}
+                            alt={`ตัวอย่างโปรโมชั่น ${idx + 1}`}
+                            referrerPolicy="no-referrer"
+                            className="max-w-full max-h-44 rounded-xl border border-border object-cover"
+                          />
+                          <span className="absolute top-2 left-2 rounded-md bg-black/70 text-white px-1.5 py-0.5 text-[10px] font-mono tabular-nums">
+                            #{idx + 1}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -794,89 +985,9 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
         </form>
       )}
 
-      {/* Operations: Business Hours, SLA Thresholds & Auto-Assignment (Superadmin Only) */}
+      {/* Operations: Business Hours & Offline Away Message (Superadmin Only) */}
       {activeTab === 'operations' && isSuperadmin && (
         <form onSubmit={handleSaveOperations} className="space-y-5">
-          {/* Auto-Assignment (Round-Robin) + SLA Card */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="rounded-xl border border-border bg-card overflow-hidden">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-border flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                    <Shuffle className="h-4 w-4 text-primary" />
-                    <span>แจกเคสอัตโนมัติ (Round-Robin)</span>
-                  </h2>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    จ่ายแชทใหม่ให้แอดมินออนไลน์ที่ถือแชทน้อยที่สุดโดยอัตโนมัติ
-                  </p>
-                </div>
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={autoAssignEnabled}
-                    onChange={(e) => setAutoAssignEnabled(e.target.checked)}
-                    className="h-4 w-4 accent-primary cursor-pointer"
-                  />
-                  <span>{autoAssignEnabled ? 'เปิดใช้งาน' : 'ปิด'}</span>
-                </label>
-              </div>
-              <div className="p-4 sm:p-5 text-xs text-muted-foreground leading-relaxed space-y-2">
-                <p>
-                  <strong className="text-foreground">เมื่อเปิดใช้งาน:</strong> แชตใหม่ที่เข้ามาในเวลาทำการจะถูกจ่ายตรงเข้าแท็บ{' '}
-                  <span className="text-foreground font-medium">“ของฉัน”</span> ของแอดมินที่สถานะ{' '}
-                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">พร้อมรับแชต</span>{' '}
-                  และรับผิดชอบหมวดหมู่นั้นโดยเรียงจากคนที่ถือแชตน้อยที่สุดก่อน
-                </p>
-                <p>
-                  <strong className="text-foreground">เมื่อปิดใช้งาน (Manual):</strong>{' '}
-                  แชตใหม่ทั้งหมดจะเข้าคิวรอรับแชต เพื่อให้ทีมงานเลือกกดรับแชตเอง
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-border bg-card overflow-hidden">
-              <div className="px-4 sm:px-5 py-3.5 border-b border-border">
-                <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                  <Timer className="h-4 w-4 text-primary" />
-                  <span>เกณฑ์แจ้งเตือนเวลารอรับแชต</span>
-                </h2>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  กำหนดระยะเวลาเตือนในกล่องแชต และส่งแจ้งเตือนเมื่อลูกค้ารอนานเกินกำหนด
-                </p>
-              </div>
-              <div className="p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">เตือนเมื่อรอใกล้ครบ (นาที)</label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={120}
-                    value={slaWarningMinutes}
-                    onChange={(e) => setSlaWarningMinutes(Number(e.target.value))}
-                    className="font-mono tabular-nums"
-                  />
-                  <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                    แสดงสถานะสีเหลืองเมื่อลูกค้ารอถึงเวลาที่กำหนด
-                  </p>
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">รอนานเกินกำหนด (นาที)</label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={240}
-                    value={slaBreachMinutes}
-                    onChange={(e) => setSlaBreachMinutes(Number(e.target.value))}
-                    className="font-mono tabular-nums"
-                  />
-                  <p className="text-[11px] text-red-600 dark:text-red-400">
-                    แจ้งเตือนเสียง + ป๊อปอัป + แจ้งเตือนบนเดสก์ท็อป และนับในรายงานตอบกลับทันเวลา
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
           {/* Business Hours & Offline Away Mode */}
           <div className="rounded-xl border border-border bg-card overflow-hidden">
             <div className="px-4 sm:px-5 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-3">
@@ -907,7 +1018,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                 <input
                   type="checkbox"
                   checked={businessHours.enabled}
-                  onChange={(e) => setBusinessHours((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  onChange={(e) => {
+                    opsDirtyRef.current = true;
+                    setBusinessHours((prev) => ({ ...prev, enabled: e.target.checked }));
+                  }}
                   className="h-4 w-4 accent-primary cursor-pointer"
                 />
                 <span>{businessHours.enabled ? 'เปิดใช้ตารางเวลาทำการ' : 'ปิด (เปิดตลอด 24 ชม.)'}</span>
@@ -927,6 +1041,7 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                       end: '18:00',
                     };
                     const updateDay = (patch: Partial<typeof slot>) => {
+                      opsDirtyRef.current = true;
                       setBusinessHours((prev) => {
                         const exists = prev.schedule.some((s) => s.day === item.day);
                         const nextSchedule = exists
@@ -985,7 +1100,10 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                 <label className="text-xs font-medium text-foreground">ข้อความตอบกลับอัตโนมัตินอกเวลาทำการ</label>
                 <Textarea
                   value={businessHours.offlineMessage}
-                  onChange={(e) => setBusinessHours((prev) => ({ ...prev, offlineMessage: e.target.value }))}
+                  onChange={(e) => {
+                    opsDirtyRef.current = true;
+                    setBusinessHours((prev) => ({ ...prev, offlineMessage: e.target.value }));
+                  }}
                   rows={5}
                   maxLength={1000}
                   placeholder="เช่น ขณะนี้อยู่นอกเวลาทำการ ฝากข้อความไว้ได้เลยครับ ทีมงานจะติดต่อกลับทันทีเมื่อเปิดทำการ"
@@ -999,11 +1117,89 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
 
           <div className="flex justify-end">
             <Button type="submit" disabled={savingOperations} className="w-full sm:w-auto h-10 px-5">
-              {savingOperations ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าเวลาทำการและคิว'}
+              {savingOperations ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าเวลาทำการ'}
             </Button>
           </div>
         </form>
       )}
+
+      {/* Widget Embed Code Snippet (Compact, zero live simulator overhead) */}
+      {activeTab === 'widget' && canEmbedWidget && (() => {
+        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+        const cleanTitle = (embedTitle.trim() || `${desk.siteSettings.siteName || 'ZZChat'} Support`).replace(/"/g, '&quot;');
+        const snippet = `<script src="${origin}/widget.js" data-theme="${embedTheme}" data-title="${cleanTitle}" async></script>`;
+        return (
+          <div className="rounded-xl border border-border bg-card overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-border">
+              <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                <Code2 className="h-4 w-4 text-primary" />
+                <span>โค้ดฝังแชต Widget บนเว็บไซต์ภายนอก</span>
+              </h2>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                คัดลอกโค้ด 1 บรรทัดด้านล่างไปวางก่อนปิดแท็ก <code className="font-mono">&lt;/body&gt;</code> บนหน้าเว็บของคุณ (ใช้ Shadow DOM แยกสไตล์ไม่ตีกับธีมเว็บเดิม)
+              </p>
+            </div>
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-foreground">ธีมเริ่มต้นของกล่องแชต</label>
+                  <div className="inline-flex items-center rounded-lg bg-secondary p-1 gap-1">
+                    {(['light', 'dark'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setEmbedTheme(t)}
+                        className={cn(
+                          'px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                          embedTheme === t ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {t === 'light' ? 'โหมดสว่าง (Light)' : 'โหมดมืด (Dark)'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-foreground">ชื่อหัวหน้าต่างแชต (ไม่บังคับ)</label>
+                  <Input
+                    value={embedTitle}
+                    onChange={(e) => setEmbedTitle(e.target.value)}
+                    placeholder={`${desk.siteSettings.siteName || 'ZZChat'} Support`}
+                    maxLength={60}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">สคริปต์สำหรับนำไปแปะ (HTML)</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(snippet);
+                        setCopiedEmbed(true);
+                        toast.success('คัดลอกโค้ดฝัง Widget แล้ว');
+                        setTimeout(() => setCopiedEmbed(false), 2000);
+                      } catch {
+                        toast.error('ไม่สามารถคัดลอกได้ กรุณาคลุมดำคัดลอกเอง');
+                      }
+                    }}
+                    className="h-8 text-xs"
+                  >
+                    {copiedEmbed ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedEmbed ? 'คัดลอกแล้ว' : 'คัดลอกโค้ด'}
+                  </Button>
+                </div>
+                <pre className="rounded-lg border border-border bg-secondary/50 p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap break-all select-all">
+                  {snippet}
+                </pre>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* FAQ Auto-Reply Tab (Accessible to both Admin & Superadmin) */}
       {activeTab === 'faqs' && <FaqManagerSection desk={desk} />}
@@ -1035,7 +1231,13 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                   <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCatModal(cat)}>
                     <Pencil className="h-3.5 w-3.5" />
                   </Button>
-                  <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeCategory(cat.id)}>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-9 w-9"
+                    onClick={() => setPendingDelete({ kind: 'category', id: cat.id, label: `หมวดหมู่ "${cat.name}"` })}
+                    aria-label="ลบหมวดหมู่"
+                  >
                     <Trash2 className="h-3.5 w-3.5 text-destructive" />
                   </Button>
                 </div>
@@ -1065,7 +1267,13 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                   <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
                   <span className="text-sm font-medium text-foreground">{t.name}</span>
                 </div>
-                <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeTag(t.id)} aria-label="ลบแท็ก">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-9 w-9"
+                  onClick={() => setPendingDelete({ kind: 'tag', id: t.id, label: `แท็ก "${t.name}"` })}
+                  aria-label="ลบแท็ก"
+                >
                   <Trash2 className="h-3.5 w-3.5 text-destructive" />
                 </Button>
               </div>
@@ -1116,7 +1324,13 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
                     <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => openCannedModal(c)}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button size="icon" variant="ghost" className="h-9 w-9" onClick={() => removeCanned(c.id)}>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-9 w-9"
+                      onClick={() => setPendingDelete({ kind: 'canned', id: c.id, label: `ข้อความด่วน "${c.shortcut} · ${c.title}"` })}
+                      aria-label="ลบข้อความด่วน"
+                    >
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>
                   </div>
@@ -1127,15 +1341,15 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
         </div>
       )}
 
-      {/* Admin + Granular Permissions Modal */}
+      {/* Admin + Granular Permissions Modal (uses Dialog's 100dvh scroll container, no nested scrollbars) */}
       <Dialog
         open={adminDialog}
         onClose={() => setAdminDialog(false)}
         title={editingAdmin ? 'แก้ไขบัญชีและสิทธิ์แอดมิน' : 'เพิ่มบัญชีแอดมินใหม่'}
         description="กำหนดชื่อ ชื่อนามแฝงที่ลูกค้าเห็น ชื่อผู้ใช้ รหัสผ่าน และสิทธิ์การเข้าถึงรายบุคคล"
-        className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+        className="max-w-2xl"
       >
-        <form onSubmit={saveAdmin} className="space-y-4 overflow-y-auto max-h-[72vh] pr-1">
+        <form onSubmit={saveAdmin} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-foreground">ชื่อ *</label>
@@ -1254,10 +1468,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           )}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-border">
-            <Button type="button" variant="outline" onClick={() => setAdminDialog(false)}>
+            <Button type="button" variant="outline" disabled={savingModal} onClick={() => setAdminDialog(false)}>
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึกบัญชีแอดมิน</Button>
+            <Button type="submit" disabled={savingModal}>
+              {savingModal ? 'กำลังบันทึก...' : 'บันทึกบัญชีแอดมิน'}
+            </Button>
           </div>
         </form>
       </Dialog>
@@ -1291,10 +1507,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setCatDialog(false)}>
+            <Button type="button" variant="outline" disabled={savingModal} onClick={() => setCatDialog(false)}>
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึก</Button>
+            <Button type="submit" disabled={savingModal}>
+              {savingModal ? 'กำลังบันทึก...' : 'บันทึก'}
+            </Button>
           </div>
         </form>
       </Dialog>
@@ -1324,10 +1542,12 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setTagDialog(false)}>
+            <Button type="button" variant="outline" disabled={savingModal} onClick={() => setTagDialog(false)}>
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึกแท็ก</Button>
+            <Button type="submit" disabled={savingModal}>
+              {savingModal ? 'กำลังบันทึก...' : 'บันทึกแท็ก'}
+            </Button>
           </div>
         </form>
       </Dialog>
@@ -1441,12 +1661,36 @@ export function SettingsView({ desk }: { desk: LiveDeskState }) {
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setCannedDialog(false)}>
+            <Button type="button" variant="outline" disabled={savingModal} onClick={() => setCannedDialog(false)}>
               ยกเลิก
             </Button>
-            <Button type="submit">บันทึก</Button>
+            <Button type="submit" disabled={savingModal}>
+              {savingModal ? 'กำลังบันทึก...' : 'บันทึก'}
+            </Button>
           </div>
         </form>
+      </Dialog>
+
+      {/* Reusable Confirm Delete Dialog */}
+      <Dialog
+        open={Boolean(pendingDelete)}
+        onClose={() => !deletingItem && setPendingDelete(null)}
+        title="ยืนยันการลบรายการ"
+        description="การลบนี้จะมีผลทันทีและไม่สามารถกู้คืนได้"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-foreground">
+            ต้องการลบ <span className="font-semibold">{pendingDelete?.label}</span> ใช่หรือไม่?
+          </p>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="outline" size="sm" disabled={deletingItem} onClick={() => setPendingDelete(null)}>
+              ยกเลิก
+            </Button>
+            <Button type="button" variant="destructive" size="sm" disabled={deletingItem} onClick={handleConfirmDelete}>
+              {deletingItem ? 'กำลังลบ...' : 'ยืนยันลบ'}
+            </Button>
+          </div>
+        </div>
       </Dialog>
     </div>
   );

@@ -2,10 +2,11 @@ import {
   BarChart3,
   BellRing,
   BookOpen,
-  Code2,
   Inbox,
+  Megaphone,
   MessageSquare,
   Moon,
+  MoreHorizontal,
   Settings,
   ShieldCheck,
   Sun,
@@ -14,24 +15,54 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
 import { AuthGate } from './components/AuthGate.tsx';
-import { ProfileAliasModal } from './components/ProfileAliasModal.tsx';
 import { Button } from './components/ui/button.tsx';
-import { AnalyticsView } from './components/views/AnalyticsView.tsx';
-import { CustomersView } from './components/views/CustomersView.tsx';
-import { EmbedDemoView } from './components/views/EmbedDemoView.tsx';
-import { GuideView } from './components/views/GuideView.tsx';
-import { InboxView } from './components/views/InboxView.tsx';
-import { SettingsView } from './components/views/SettingsView.tsx';
 import { canDo, useLiveDesk } from './hooks/useLiveDesk.ts';
 import { applySiteBranding } from './lib/branding.ts';
 import { installBrowserAudioUnlock, playQueueChime, unlockBrowserAudio } from './lib/sound.ts';
 import { cn } from './lib/utils.ts';
 import { DEFAULT_SITE_SETTINGS, type Admin, type SiteSettings } from './shared/types.ts';
 
-type NavTab = 'inbox' | 'customers' | 'analytics' | 'demo' | 'settings' | 'guide';
+const importProfileAliasModal = () => import('./components/ProfileAliasModal.tsx');
+const importInboxView = () => import('./components/views/InboxView.tsx');
+const importCustomersView = () => import('./components/views/CustomersView.tsx');
+const importAnalyticsView = () => import('./components/views/AnalyticsView.tsx');
+const importSettingsView = () => import('./components/views/SettingsView.tsx');
+const importBroadcastView = () => import('./components/views/LineBroadcastView.tsx');
+const importGuideView = () => import('./components/views/GuideView.tsx');
+
+const ProfileAliasModal = lazy(() => importProfileAliasModal().then((m) => ({ default: m.ProfileAliasModal })));
+const InboxView = lazy(() => importInboxView().then((m) => ({ default: m.InboxView })));
+const CustomersView = lazy(() => importCustomersView().then((m) => ({ default: m.CustomersView })));
+const AnalyticsView = lazy(() => importAnalyticsView().then((m) => ({ default: m.AnalyticsView })));
+const SettingsView = lazy(() => importSettingsView().then((m) => ({ default: m.SettingsView })));
+const LineBroadcastView = lazy(() => importBroadcastView().then((m) => ({ default: m.LineBroadcastView })));
+const GuideView = lazy(() => importGuideView().then((m) => ({ default: m.GuideView })));
+
+const TAB_PRELOADERS: Record<NavTab, () => Promise<unknown>> = {
+  inbox: importInboxView,
+  customers: importCustomersView,
+  broadcast: importBroadcastView,
+  analytics: importAnalyticsView,
+  settings: importSettingsView,
+  guide: importGuideView,
+};
+
+function prefetchTabChunk(tab: NavTab): void {
+  void TAB_PRELOADERS[tab]?.().catch(() => {});
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div className="h-full min-h-[240px] w-full flex items-center justify-center text-xs text-muted-foreground">
+      กำลังโหลดหน้าจอ...
+    </div>
+  );
+}
+
+type NavTab = 'inbox' | 'customers' | 'broadcast' | 'analytics' | 'settings' | 'guide';
 
 function AuthenticatedWorkspace({
   token,
@@ -55,11 +86,33 @@ function AuthenticatedWorkspace({
   onLogout: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<NavTab>('inbox');
+  const [visitedTabs, setVisitedTabs] = useState<Set<NavTab>>(() => new Set<NavTab>(['inbox']));
+  const [settingsSubTab, setSettingsSubTab] = useState<
+    'admins' | 'line' | 'branding' | 'operations' | 'widget' | 'faqs' | 'categories' | 'tags' | 'canned' | null
+  >(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [soundMenuOpen, setSoundMenuOpen] = useState(false);
   const soundMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const navigateToTab = useCallback((tab: NavTab, options?: { keepMobileChat?: boolean }) => {
+    prefetchTabChunk(tab);
+    setMobileMoreOpen(false);
+    startTransition(() => {
+      setVisitedTabs((prev) => {
+        if (prev.has(tab)) return prev;
+        const next = new Set(prev);
+        next.add(tab);
+        return next;
+      });
+      setActiveTab(tab);
+      if (!options?.keepMobileChat) {
+        setMobileChatOpen(false);
+      }
+    });
+  }, []);
 
   const desk = useLiveDesk({
     token,
@@ -70,7 +123,7 @@ function AuthenticatedWorkspace({
     onUnauthorized: onLogout,
     onOpenRoomFromNotification: (roomId) => {
       setSelectedRoomId(roomId);
-      setActiveTab('inbox');
+      navigateToTab('inbox', { keepMobileChat: true });
       setMobileChatOpen(true);
     },
   });
@@ -89,9 +142,19 @@ function AuthenticatedWorkspace({
   const brandName = desk.siteSettings.siteName || 'ZZChat';
   const brandMonogram = brandName.trim().slice(0, 2).toUpperCase() || 'ZZ';
 
+  const canAccessSettings =
+    currentAdmin.accountRole === 'superadmin' ||
+    canDo(currentAdmin, 'canManageLineChannel') ||
+    canDo(currentAdmin, 'canAccessEmbedDemo') ||
+    canDo(currentAdmin, 'canManageCategories') ||
+    canDo(currentAdmin, 'canManageTags') ||
+    canDo(currentAdmin, 'canManageCanned');
+
+  const canBroadcast = canDo(currentAdmin, 'canSendLineBroadcast');
+
   const navItems = useMemo(() => {
     const items: Array<{ id: NavTab; label: string; mobileLabel: string; icon: typeof Inbox; breadcrumb: string }> = [
-      { id: 'inbox', label: 'กล่องแชท & คิว', mobileLabel: 'แชท', icon: Inbox, breadcrumb: 'กล่องแชทและคิวลูกค้า' },
+      { id: 'inbox', label: 'กล่องแชต & คิว', mobileLabel: 'แชต', icon: Inbox, breadcrumb: 'กล่องแชตและคิวลูกค้า' },
     ];
     if (canDo(currentAdmin, 'canViewCustomers')) {
       items.push({
@@ -99,7 +162,16 @@ function AuthenticatedWorkspace({
         label: 'รายชื่อลูกค้า',
         mobileLabel: 'ลูกค้า',
         icon: Users,
-        breadcrumb: 'รายชื่อลูกค้าและประวัติแชท',
+        breadcrumb: 'รายชื่อลูกค้าและประวัติแชต',
+      });
+    }
+    if (canBroadcast) {
+      items.push({
+        id: 'broadcast',
+        label: 'บรอดแคสต์ LINE',
+        mobileLabel: 'บรอดแคสต์',
+        icon: Megaphone,
+        breadcrumb: 'ส่งบรอดแคสต์และ Multicast ผ่าน LINE OA',
       });
     }
     if (canDo(currentAdmin, 'canViewAnalytics')) {
@@ -111,38 +183,59 @@ function AuthenticatedWorkspace({
         breadcrumb: 'สรุปสถิติและภาระงาน',
       });
     }
-    if (canDo(currentAdmin, 'canAccessEmbedDemo')) {
+    if (canAccessSettings) {
       items.push({
-        id: 'demo',
-        label: 'ฝัง Widget & ทดสอบ',
-        mobileLabel: 'ทดสอบ',
-        icon: Code2,
-        breadcrumb: 'ทดสอบหน้าเว็บลูกค้าและ Embed Code',
+        id: 'settings',
+        label: 'ตั้งค่าระบบ & FAQ',
+        mobileLabel: 'ตั้งค่า',
+        icon: Settings,
+        breadcrumb: 'จัดการบัญชี แบรนด์ โค้ด Widget และระบบ',
       });
     }
-    items.push({
-      id: 'settings',
-      label: 'ตั้งค่าระบบ & FAQ',
-      mobileLabel: 'ตั้งค่า',
-      icon: Settings,
-      breadcrumb: 'จัดการบัญชี แบรนด์ FAQ และระบบ',
-    });
-    items.push({
-      id: 'guide',
-      label: 'คู่มือการใช้งาน',
-      mobileLabel: 'คู่มือ',
-      icon: BookOpen,
-      breadcrumb: 'คู่มือการใช้งานระบบหลังบ้าน',
-    });
     return items;
-  }, [currentAdmin]);
+  }, [currentAdmin, canAccessSettings, canBroadcast]);
 
-  // Ensure activeTab stays permitted if permissions change live
+  // Mobile bottom nav: show up to 5 comfortable slots (4 primary + "เพิ่มเติม" sheet when > 5 tabs)
+  const mobileBaseNavItems = navItems;
+  const mobilePrimaryNavItems = useMemo(
+    () => (mobileBaseNavItems.length > 5 ? mobileBaseNavItems.slice(0, 4) : mobileBaseNavItems),
+    [mobileBaseNavItems]
+  );
+  const mobileOverflowNavItems = useMemo(
+    () => (mobileBaseNavItems.length > 5 ? mobileBaseNavItems.slice(4) : []),
+    [mobileBaseNavItems]
+  );
+  const isOverflowTabActive = mobileOverflowNavItems.some((item) => item.id === activeTab);
+
+  // Ensure activeTab stays permitted if permissions change live (Guide is always accessible via top-right icon)
   useEffect(() => {
-    if (!navItems.some((n) => n.id === activeTab)) {
-      setActiveTab('inbox');
+    if (activeTab !== 'guide' && !navItems.some((n) => n.id === activeTab)) {
+      navigateToTab('inbox');
     }
-  }, [navItems, activeTab]);
+  }, [navItems, activeTab, navigateToTab]);
+
+  // Idle-prefetch lightweight permitted tab chunks in background (heavy analytics chunk prefetches on hover/focus)
+  useEffect(() => {
+    const tabsToPreload = navItems.map((n) => n.id).filter((id) => id !== 'inbox' && id !== 'analytics');
+    if (tabsToPreload.length === 0) return;
+
+    const runPrefetch = () => {
+      for (const tab of tabsToPreload) {
+        prefetchTabChunk(tab);
+      }
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(runPrefetch, { timeout: 2200 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = setTimeout(runPrefetch, 1500);
+    return () => clearTimeout(timer);
+  }, [navItems]);
 
   const queuedCount = useMemo(() => desk.rooms.filter((r) => r.status === 'queued').length, [desk.rooms]);
   const myActiveCount = useMemo(
@@ -156,7 +249,10 @@ function AuthenticatedWorkspace({
     return myUnread + queuedCount;
   }, [desk.rooms, currentAdmin.id, queuedCount]);
 
-  const currentNav = navItems.find((i) => i.id === activeTab) || navItems[0];
+  const currentNav =
+    activeTab === 'guide'
+      ? { id: 'guide' as const, label: 'คู่มือการใช้งาน', mobileLabel: 'คู่มือ', icon: BookOpen, breadcrumb: 'คู่มือการใช้งานระบบหลังบ้าน' }
+      : navItems.find((i) => i.id === activeTab) || navItems[0];
 
   const handleToggleMasterSound = () => {
     unlockBrowserAudio();
@@ -197,7 +293,7 @@ function AuthenticatedWorkspace({
               <img
                 src={desk.siteSettings.logoUrl}
                 alt={brandName}
-                className="h-7 w-7 rounded-lg object-cover border border-border shrink-0"
+                className="h-7 w-7 rounded-lg object-contain bg-secondary/40 p-0.5 border border-border shrink-0"
               />
             ) : (
               <span className="h-7 w-7 rounded-lg bg-primary text-primary-foreground text-xs font-bold flex items-center justify-center shrink-0 lg:hidden">
@@ -218,10 +314,9 @@ function AuthenticatedWorkspace({
                   key={item.id}
                   type="button"
                   title={item.label}
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setMobileChatOpen(false);
-                  }}
+                  onPointerEnter={() => prefetchTabChunk(item.id)}
+                  onFocus={() => prefetchTabChunk(item.id)}
+                  onClick={() => navigateToTab(item.id)}
                   className={cn(
                     'w-full flex items-center justify-center lg:justify-between gap-2.5 px-2.5 lg:px-3 py-2.5 lg:py-2 rounded-lg text-sm font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap relative',
                     isActive
@@ -234,9 +329,17 @@ function AuthenticatedWorkspace({
                     <span className="truncate hidden lg:inline">{item.label}</span>
                   </span>
                   {item.id === 'inbox' && unreadBadgeCount > 0 && (
-                    <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-600 dark:text-amber-400 hidden lg:inline">
-                      {unreadBadgeCount}
-                    </span>
+                    <>
+                      <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-600 dark:text-amber-400 hidden lg:inline">
+                        {unreadBadgeCount}
+                      </span>
+                      <span
+                        className="lg:hidden absolute top-1 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-destructive text-destructive-foreground text-[9.5px] font-mono font-bold flex items-center justify-center"
+                        aria-label={`ยังไม่อ่าน ${unreadBadgeCount}`}
+                      >
+                        {unreadBadgeCount > 99 ? '99+' : unreadBadgeCount}
+                      </span>
+                    </>
                   )}
                 </button>
               );
@@ -244,11 +347,20 @@ function AuthenticatedWorkspace({
           </nav>
         </div>
 
-        {/* Workspace Summary & Self Alias Shortcut (Desktop) */}
+        {/* Workspace Summary & Self Alias Shortcut (Tablet Rail + Desktop) */}
         <div className="p-3 lg:p-4 border-t border-border text-xs text-muted-foreground space-y-2">
+          <div className="flex lg:hidden items-center justify-center" title={desk.connected ? 'การเชื่อมต่อสด: เชื่อมต่อแล้ว' : 'การเชื่อมต่อสด: กำลังเชื่อม...'}>
+            <span
+              className={cn(
+                'h-2.5 w-2.5 rounded-full',
+                desk.connected ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'
+              )}
+              aria-label={desk.connected ? 'เชื่อมต่อแล้ว' : 'กำลังเชื่อมต่อ'}
+            />
+          </div>
           <div className="hidden lg:block space-y-1.5">
             <div className="flex items-center justify-between">
-              <span>แชทของฉัน</span>
+              <span>แชตของฉัน</span>
               <span className="font-mono tabular-nums font-medium text-foreground">{myActiveCount} ห้อง</span>
             </div>
             <div className="flex items-center justify-between">
@@ -289,42 +401,42 @@ function AuthenticatedWorkspace({
         {/* Top Bar (Hidden on mobile when inside an active full-screen chat thread) */}
         <header
           className={cn(
-            'h-13 md:h-14 shrink-0 border-b border-border bg-card px-4 md:px-6 items-center justify-between gap-3',
+            'h-13 md:h-14 shrink-0 border-b border-border bg-card px-3 sm:px-4 md:px-6 items-center justify-between gap-2 sm:gap-3',
             hideMobileChrome ? 'hidden md:flex' : 'flex'
           )}
         >
-          <div className="flex items-center gap-2 text-sm min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 text-sm min-w-0">
             {desk.siteSettings.logoUrl && (
               <img
                 src={desk.siteSettings.logoUrl}
                 alt={brandName}
-                className="h-6 w-6 rounded-md object-cover border border-border md:hidden shrink-0"
+                className="h-6 w-6 rounded-md object-contain bg-secondary/40 p-0.5 border border-border md:hidden shrink-0"
               />
             )}
-            <span className="font-bold tracking-tight text-foreground md:hidden whitespace-nowrap truncate max-w-[120px]">
+            <span className="font-bold tracking-tight text-foreground md:hidden whitespace-nowrap truncate max-w-[110px]">
               {brandName}
             </span>
             <span className="hidden md:inline text-muted-foreground whitespace-nowrap">{brandName}</span>
-            <span className="text-muted-foreground" aria-hidden="true">/</span>
-            <span className="font-medium text-foreground truncate">{currentNav.breadcrumb}</span>
+            <span className="hidden sm:inline text-muted-foreground" aria-hidden="true">/</span>
+            <span className="hidden sm:inline font-medium text-foreground truncate">{currentNav.breadcrumb}</span>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {/* Quick Access User Guide Button on Top Bar */}
             <Button
               type="button"
               variant={activeTab === 'guide' ? 'default' : 'outline'}
-              size="icon"
-              className="h-10 w-10 md:h-8 md:w-8"
-              onClick={() => {
-                setActiveTab('guide');
-                setMobileChatOpen(false);
-              }}
+              size="sm"
+              className="h-9 w-9 p-0 sm:w-auto sm:px-2.5 md:h-8 gap-1.5 text-xs"
+              onPointerEnter={() => prefetchTabChunk('guide')}
+              onFocus={() => prefetchTabChunk('guide')}
+              onClick={() => navigateToTab('guide')}
               title="คู่มือการใช้งานระบบหลังบ้าน"
               aria-label="เปิดคู่มือการใช้งานระบบหลังบ้าน"
               aria-pressed={activeTab === 'guide'}
             >
-              <BookOpen className="h-4 w-4" />
+              <BookOpen className="h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0" />
+              <span className="hidden sm:inline">คู่มือ</span>
             </Button>
 
             {/* Browser Audio Control & Distinct Sound Tester Popover */}
@@ -333,7 +445,7 @@ function AuthenticatedWorkspace({
                 type="button"
                 variant="outline"
                 size="icon"
-                className="h-10 w-10 md:h-8 md:w-8"
+                className="h-9 w-9 md:h-8 md:w-8"
                 onClick={() => {
                   unlockBrowserAudio();
                   setSoundMenuOpen((v) => !v);
@@ -345,7 +457,7 @@ function AuthenticatedWorkspace({
               </Button>
 
               {soundMenuOpen && (
-                <div className="absolute right-0 mt-2 w-72 rounded-xl border border-border bg-popover p-3.5 shadow-lg z-50 space-y-3">
+                <div className="fixed inset-x-3 top-14 sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-72 rounded-xl border border-border bg-popover p-3.5 shadow-lg z-50 space-y-3">
                   <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-border">
                     <div>
                       <div className="text-xs font-semibold text-foreground">เสียงแจ้งเตือนเบราว์เซอร์</div>
@@ -427,7 +539,7 @@ function AuthenticatedWorkspace({
               type="button"
               variant="outline"
               size="icon"
-              className="h-10 w-10 md:h-8 md:w-8"
+              className="h-9 w-9 md:h-8 md:w-8"
               onClick={onToggleTheme}
               title={theme === 'dark' ? 'สลับเป็นโหมดสว่าง' : 'สลับเป็นโหมดมืด'}
               aria-label="สลับธีม Light/Dark"
@@ -439,7 +551,7 @@ function AuthenticatedWorkspace({
             <button
               type="button"
               onClick={() => setProfileOpen(true)}
-              className="inline-flex items-center gap-2 h-10 md:h-8 px-2.5 sm:px-3 rounded-lg border border-border bg-card hover:bg-secondary/70 text-xs font-medium text-foreground transition-colors cursor-pointer max-w-[150px] sm:max-w-[200px]"
+              className="inline-flex items-center gap-1.5 sm:gap-2 h-9 md:h-8 px-2 sm:px-3 rounded-lg border border-border bg-card hover:bg-secondary/70 text-xs font-medium text-foreground transition-colors cursor-pointer max-w-[120px] sm:max-w-[200px]"
               title="จัดการชื่อนามแฝงและบัญชี"
             >
               {currentAdmin.accountRole === 'superadmin' ? (
@@ -452,118 +564,201 @@ function AuthenticatedWorkspace({
           </div>
         </header>
 
-        {/* Active View Viewport */}
+        {/* Active View Viewport (Visited-Tab Keep-Alive for instant tab switching) */}
         <main
           className={cn(
             'flex-1 min-h-0 overflow-y-auto',
             activeTab === 'inbox' ? 'p-0 md:p-4 lg:p-5' : 'p-4 md:p-5',
-            !hideMobileChrome && 'pb-20 md:pb-5'
+            !hideMobileChrome && 'pb-[calc(4.75rem+env(safe-area-inset-bottom))] md:pb-5'
           )}
         >
-          {activeTab === 'inbox' && (
-            <div className="h-full min-h-0">
-              <InboxView
-                desk={desk}
-                selectedRoomId={selectedRoomId}
-                onSelectRoom={setSelectedRoomId}
-                onMobileChatOpenChange={setMobileChatOpen}
-              />
-            </div>
-          )}
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {visitedTabs.has('inbox') && (
+              <div className={cn('h-full min-h-0', activeTab === 'inbox' ? 'block' : 'hidden')}>
+                <InboxView
+                  desk={desk}
+                  selectedRoomId={selectedRoomId}
+                  onSelectRoom={setSelectedRoomId}
+                  mobileChatOpen={mobileChatOpen}
+                  onMobileChatOpenChange={setMobileChatOpen}
+                  isActive={activeTab === 'inbox'}
+                />
+              </div>
+            )}
 
-          {activeTab === 'customers' && canDo(currentAdmin, 'canViewCustomers') && (
-            <div className="h-full min-h-0">
-              <CustomersView
-                desk={desk}
-                onOpenInInbox={(roomId) => {
-                  setSelectedRoomId(roomId);
-                  setActiveTab('inbox');
-                  setMobileChatOpen(true);
-                }}
-              />
-            </div>
-          )}
+            {visitedTabs.has('customers') && canDo(currentAdmin, 'canViewCustomers') && (
+              <div className={cn('h-full min-h-0', activeTab === 'customers' ? 'block' : 'hidden')}>
+                <CustomersView
+                  desk={desk}
+                  isActive={activeTab === 'customers'}
+                  onOpenInInbox={(roomId) => {
+                    setSelectedRoomId(roomId);
+                    navigateToTab('inbox', { keepMobileChat: true });
+                    setMobileChatOpen(true);
+                  }}
+                />
+              </div>
+            )}
 
-          {activeTab === 'analytics' && canDo(currentAdmin, 'canViewAnalytics') && <AnalyticsView desk={desk} />}
+            {visitedTabs.has('broadcast') && canBroadcast && (
+              <div className={activeTab === 'broadcast' ? 'block' : 'hidden'}>
+                <LineBroadcastView
+                  desk={desk}
+                  isActive={activeTab === 'broadcast'}
+                  onGoToLineSettings={
+                    canDo(currentAdmin, 'canManageLineChannel')
+                      ? () => {
+                          setSettingsSubTab('line');
+                          navigateToTab('settings');
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
 
-          {activeTab === 'demo' && canDo(currentAdmin, 'canAccessEmbedDemo') && (
-            <div className="h-full min-h-0">
-              <EmbedDemoView
-                desk={desk}
-                appTheme={theme}
-                selectedRoomId={selectedRoomId}
-                onSelectRoom={setSelectedRoomId}
-              />
-            </div>
-          )}
+            {visitedTabs.has('analytics') && canDo(currentAdmin, 'canViewAnalytics') && (
+              <div className={activeTab === 'analytics' ? 'block' : 'hidden'}>
+                <AnalyticsView desk={desk} isActive={activeTab === 'analytics'} />
+              </div>
+            )}
 
-          {activeTab === 'settings' && <SettingsView desk={desk} />}
+            {visitedTabs.has('settings') && canAccessSettings && (
+              <div className={activeTab === 'settings' ? 'block' : 'hidden'}>
+                <SettingsView
+                  desk={desk}
+                  requestedTab={settingsSubTab}
+                  onConsumeRequestedTab={() => setSettingsSubTab(null)}
+                />
+              </div>
+            )}
 
-          {activeTab === 'guide' && (
-            <GuideView
-              desk={desk}
-              onNavigateTab={(tab) => {
-                setActiveTab(tab);
-                setMobileChatOpen(false);
-              }}
-            />
-          )}
+            {visitedTabs.has('guide') && (
+              <div className={activeTab === 'guide' ? 'block' : 'hidden'}>
+                <GuideView
+                  desk={desk}
+                  onNavigateTab={(tab, subTab) => {
+                    if (tab === 'settings' && subTab) {
+                      setSettingsSubTab(subTab);
+                    }
+                    navigateToTab(tab);
+                  }}
+                />
+              </div>
+            )}
+          </Suspense>
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Tab Bar (LINE OA style, hidden while inside full-screen chat) */}
+      {/* Mobile Fixed Bottom Tab Bar (max 5 comfortable slots: 4 primary + "เพิ่มเติม" sheet) */}
       {!hideMobileChrome && (
-        <nav
-          aria-label="เมนูหลักมือถือ"
-          className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-card/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
-        >
-          <div
-            className="grid items-center h-16"
-            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+        <>
+          {mobileMoreOpen && mobileOverflowNavItems.length > 0 && (
+            <div
+              className="md:hidden fixed inset-0 z-40 bg-black/35 backdrop-blur-[1px]"
+              onClick={() => setMobileMoreOpen(false)}
+            >
+              <div
+                className="absolute bottom-[calc(4.5rem+env(safe-area-inset-bottom))] right-3 left-3 rounded-2xl border border-border bg-popover p-2 shadow-xl space-y-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">เมนูเพิ่มเติม</div>
+                {mobileOverflowNavItems.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => navigateToTab(item.id)}
+                      className={cn(
+                        'w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer',
+                        isActive
+                          ? 'bg-accent text-accent-foreground'
+                          : 'text-foreground hover:bg-secondary/70'
+                      )}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <nav
+            aria-label="เมนูหลักมือถือ"
+            className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-card/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
           >
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeTab === item.id;
-              return (
+            <div
+              className="grid items-center h-16"
+              style={{
+                gridTemplateColumns: `repeat(${mobilePrimaryNavItems.length + (mobileOverflowNavItems.length > 0 ? 1 : 0)}, minmax(0, 1fr))`,
+              }}
+            >
+              {mobilePrimaryNavItems.map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onPointerEnter={() => prefetchTabChunk(item.id)}
+                    onClick={() => navigateToTab(item.id)}
+                    className={cn(
+                      'flex flex-col items-center justify-center min-h-[48px] gap-1 transition-colors relative cursor-pointer px-1',
+                      isActive ? 'text-primary' : 'text-muted-foreground'
+                    )}
+                  >
+                    <div className="relative">
+                      <Icon className="h-5 w-5" />
+                      {item.id === 'inbox' && unreadBadgeCount > 0 && (
+                        <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-destructive text-destructive-foreground text-[10px] font-mono font-bold flex items-center justify-center">
+                          {unreadBadgeCount > 99 ? '99+' : unreadBadgeCount}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-medium leading-none truncate max-w-full">
+                      {item.mobileLabel}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {mobileOverflowNavItems.length > 0 && (
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setMobileChatOpen(false);
-                  }}
+                  onClick={() => setMobileMoreOpen((v) => !v)}
+                  aria-expanded={mobileMoreOpen}
+                  aria-label="เปิดเมนูเพิ่มเติม"
                   className={cn(
-                    'flex flex-col items-center justify-center min-h-[48px] gap-1 transition-colors relative cursor-pointer',
-                    isActive ? 'text-primary' : 'text-muted-foreground'
+                    'flex flex-col items-center justify-center min-h-[48px] gap-1 transition-colors relative cursor-pointer px-1',
+                    isOverflowTabActive || mobileMoreOpen ? 'text-primary' : 'text-muted-foreground'
                   )}
                 >
-                  <div className="relative">
-                    <Icon className="h-5 w-5" />
-                    {item.id === 'inbox' && unreadBadgeCount > 0 && (
-                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-destructive text-destructive-foreground text-[10px] font-mono font-bold flex items-center justify-center">
-                        {unreadBadgeCount > 99 ? '99+' : unreadBadgeCount}
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-[10.5px] font-medium leading-none truncate max-w-full px-0.5">
-                    {item.mobileLabel}
-                  </span>
+                  <MoreHorizontal className="h-5 w-5" />
+                  <span className="text-[11px] font-medium leading-none truncate max-w-full">เพิ่มเติม</span>
                 </button>
-              );
-            })}
-          </div>
-        </nav>
+              )}
+            </div>
+          </nav>
+        </>
       )}
 
       {/* Self-Service Display Alias, Change Password & Account Modal */}
-      <ProfileAliasModal
-        open={profileOpen}
-        onClose={() => setProfileOpen(false)}
-        desk={desk}
-        onProfileUpdated={onAdminUpdated}
-        onSessionRotated={onSessionRotated}
-        onLogout={handleLogoutClick}
-      />
+      {profileOpen && (
+        <Suspense fallback={null}>
+          <ProfileAliasModal
+            open={profileOpen}
+            onClose={() => setProfileOpen(false)}
+            desk={desk}
+            onProfileUpdated={onAdminUpdated}
+            onSessionRotated={onSessionRotated}
+            onLogout={handleLogoutClick}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -575,22 +770,28 @@ export default function App() {
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SETTINGS);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
-    const saved = localStorage.getItem('edgedesk_theme');
-    if (saved === 'dark' || saved === 'light') return saved;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    try {
+      const saved = localStorage.getItem('zzchat_theme') || localStorage.getItem('edgedesk_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
 
-  // Auto-restore authenticated session from HttpOnly cookie on page refresh
+  // Auto-restore authenticated session from HttpOnly cookie on page refresh (no raw token in JSON)
+  // Preload InboxView chunk in parallel so workspace mounts without a waterfall
   useEffect(() => {
     let active = true;
+    void importInboxView().catch(() => {});
     fetch('/api/auth/me', {
       credentials: 'same-origin',
       headers: { 'X-Requested-With': 'ZZChat' },
     })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
       .then((data: { admin?: Admin; token?: string } | null) => {
-        if (active && data?.admin && data?.token) {
-          setSession({ token: data.token, admin: data.admin });
+        if (active && data?.admin) {
+          setSession({ token: typeof data.token === 'string' ? data.token : '', admin: data.admin });
         }
       })
       .catch(() => {})
@@ -628,7 +829,7 @@ export default function App() {
     if (theme === 'dark') root.classList.add('dark');
     else root.classList.remove('dark');
     try {
-      localStorage.setItem('edgedesk_theme', theme);
+      localStorage.setItem('zzchat_theme', theme);
     } catch {
       // ignore
     }

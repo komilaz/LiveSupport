@@ -1,59 +1,56 @@
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRightLeft,
   Bell,
   BellOff,
   CheckCircle2,
-  Clock,
-  Download,
-  FileText,
+  FilePlus2,
   Info,
   Lock,
   MessageSquare,
-  Mic,
   Paperclip,
-  Phone,
   Pin,
   Search,
   Send,
-  Star,
-  Tag as TagIcon,
+  Sparkles,
   UserCheck,
   X,
   Zap,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
-import { cn, formatDate, formatDateTime, formatDurationSeconds, formatElapsedTimer, formatTime } from '../../lib/utils.ts';
-import type { Admin, Room, RoomStatus } from '../../shared/types.ts';
+import {
+  cleanManualNameSelection,
+  detectContactSuggestion,
+  extractPhoneFromText,
+  formatThaiPhone,
+} from '../../lib/contactExtractor.ts';
+import { prepareImageForLine } from '../../lib/lineImagePrep.ts';
+import { cn } from '../../lib/utils.ts';
+import type { Admin, ChatMessage, Room } from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
 import { Dialog } from '../ui/dialog.tsx';
 import { Input, Select, Textarea } from '../ui/input.tsx';
+import {
+  ChannelBadge,
+  CustomerContextPane,
+  MessageTimeline,
+  RoomListRow,
+  SmartReplyStatusStrip,
+} from './inbox/InboxPanes.tsx';
 
 interface InboxViewProps {
   desk: LiveDeskState;
   selectedRoomId: string | null;
   onSelectRoom: (roomId: string | null) => void;
   compactMode?: boolean;
+  mobileChatOpen?: boolean;
   onMobileChatOpenChange?: (open: boolean) => void;
+  isActive?: boolean;
 }
 
 type LineTab = 'mine' | 'queued' | 'team' | 'resolved';
-
-const STATUS_LABEL: Record<RoomStatus, string> = {
-  queued: 'รอรับแชต',
-  active: 'กำลังดูแล',
-  resolved: 'ปิดเคสแล้ว',
-};
-
-function formatFileSize(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 function applyCannedVariables(template: string, room: Room | null, admin: Admin, siteName: string): string {
   const firstName = room?.customer?.firstName || room?.customer?.fullName || 'ลูกค้า';
@@ -74,9 +71,12 @@ export function InboxView({
   selectedRoomId,
   onSelectRoom,
   compactMode = false,
+  mobileChatOpen: controlledMobileChatOpen,
   onMobileChatOpenChange,
+  isActive = true,
 }: InboxViewProps) {
   const [lineTab, setLineTab] = useState<LineTab>('mine');
+  const [channelFilter, setChannelFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -85,45 +85,58 @@ export function InboxView({
   const [composerMode, setComposerMode] = useState<'reply' | 'internal'>('reply');
   const [showInternalOnNonActive, setShowInternalOnNonActive] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [sendingLineForm, setSendingLineForm] = useState(false);
+  const [dismissedDetectIds, setDismissedDetectIds] = useState<Record<string, boolean>>({});
+  // 1-Click Bubble Tagging & Quick Customer Profile Edit Modal
+  const [contactEditOpen, setContactEditOpen] = useState(false);
+  const [contactEditTitle, setContactEditTitle] = useState('แก้ไขข้อมูลลูกค้า');
+  const [contactFirstName, setContactFirstName] = useState('');
+  const [contactLastName, setContactLastName] = useState('');
+  const [contactPhone, setContactPhone] = useState('');
+  const [contactNotes, setContactNotes] = useState('');
+  const [savingContact, setSavingContact] = useState(false);
   const [showCannedMenu, setShowCannedMenu] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
+  const [resolveConfirmOpen, setResolveConfirmOpen] = useState(false);
   const [handoffTargetAdminId, setHandoffTargetAdminId] = useState<string>('');
   const [handoffTargetCategoryId, setHandoffTargetCategoryId] = useState<string>('');
   const [handoffNote, setHandoffNote] = useState('');
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [uncontrolledMobileChatOpen, setUncontrolledMobileChatOpen] = useState(false);
+  const mobileChatOpen =
+    controlledMobileChatOpen !== undefined ? controlledMobileChatOpen : uncontrolledMobileChatOpen;
+  const setMobileChatOpen = useCallback(
+    (next: boolean) => {
+      if (controlledMobileChatOpen === undefined) {
+        setUncontrolledMobileChatOpen(next);
+      }
+      onMobileChatOpenChange?.(next);
+    },
+    [controlledMobileChatOpen, onMobileChatOpenChange]
+  );
   const [infoDrawerOpen, setInfoDrawerOpen] = useState(false);
-  const [pastRooms, setPastRooms] = useState<
-    Array<{ id: string; categoryName: string; status: string; createdAt: number; resolvedAt: number | null }>
-  >([]);
-  const [nowTs, setNowTs] = useState(() => Date.now());
+  const lastScrolledRoomIdRef = useRef<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recordingChunksRef = useRef<Blob[]>([]);
-  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const cancelRecordingRef = useRef(false);
 
   const me = desk.currentAdmin;
   const canTransfer = canDo(me, 'canTransferChat');
   const canManageTags = canDo(me, 'canManageTags');
+  const canEditCustomers = canDo(me, 'canViewCustomers');
   const slaWarnMs = Math.max(1, desk.siteSettings.slaWarningMinutes || 3) * 60_000;
   const slaBreachMs = Math.max(1, desk.siteSettings.slaBreachMinutes || 5) * 60_000;
+  const [cannedActiveIdx, setCannedActiveIdx] = useState(0);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
 
   useEffect(() => {
-    onMobileChatOpenChange?.(mobileChatOpen);
-    return () => onMobileChatOpenChange?.(false);
-  }, [mobileChatOpen, onMobileChatOpenChange]);
-
-  useEffect(() => {
-    const id = setInterval(() => setNowTs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
+    if (!lightboxUrl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxUrl(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxUrl]);
 
   const counts = useMemo(() => {
     let mine = 0;
@@ -165,13 +178,17 @@ export function InboxView({
       if (lineTab === 'queued' && r.status !== 'queued') return false;
       if (lineTab === 'team' && !(r.status === 'active' && r.assignedAdminId !== me.id)) return false;
       if (lineTab === 'resolved' && r.status !== 'resolved') return false;
+      if (channelFilter === 'web' && (r.channelType || 'web') !== 'web') return false;
+      if (channelFilter === 'line' && r.channelType !== 'line') return false;
+      if (channelFilter.startsWith('line:') && r.lineChannelId !== channelFilter.slice(5)) return false;
       if (categoryFilter !== 'all' && r.categoryId !== categoryFilter) return false;
       if (tagFilter !== 'all' && !r.customer?.tags?.some((t) => t.id === tagFilter)) return false;
       if (!q) return true;
       const name = r.customer?.fullName.toLowerCase() ?? '';
+      const lineName = r.customer?.lineDisplayName?.toLowerCase() ?? '';
       const phone = r.customer?.phone.toLowerCase() ?? '';
       const preview = r.lastMessagePreview.toLowerCase();
-      return name.includes(q) || phone.includes(q) || preview.includes(q);
+      return name.includes(q) || lineName.includes(q) || phone.includes(q) || preview.includes(q);
     });
 
     // Float pinned rooms to top, then order by latest message / FIFO queue
@@ -182,7 +199,7 @@ export function InboxView({
       if (lineTab === 'queued') return a.createdAt - b.createdAt;
       return b.lastMessageAt - a.lastMessageAt;
     });
-  }, [desk.rooms, desk.pinnedRoomIds, lineTab, me.id, categoryFilter, tagFilter, searchQuery]);
+  }, [desk.rooms, desk.pinnedRoomIds, lineTab, me.id, channelFilter, categoryFilter, tagFilter, searchQuery]);
 
   // Desktop auto-select first visible room
   useEffect(() => {
@@ -211,41 +228,108 @@ export function InboxView({
     setShowInternalOnNonActive(false);
   }, [selectedRoomId]);
 
+  // Keep left-pane tab & filters aligned when jumping to a room from another view (e.g. CustomersView "เปิดในกล่องแชต")
+  const prevExternalRoomIdRef = useRef<string | null>(selectedRoomId);
   useEffect(() => {
-    return () => {
-      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-      try {
-        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-      } catch {
-        // ignore
-      }
-    };
-  }, []);
+    if (!selectedRoomId || !isActive || prevExternalRoomIdRef.current === selectedRoomId) return;
+    prevExternalRoomIdRef.current = selectedRoomId;
+    const room = desk.rooms.find((r) => r.id === selectedRoomId);
+    if (!room) return;
+    const targetTab: LineTab =
+      room.status === 'queued'
+        ? 'queued'
+        : room.status === 'resolved'
+          ? 'resolved'
+          : room.assignedAdminId === me.id
+            ? 'mine'
+            : 'team';
+    if (lineTab !== targetTab) setLineTab(targetTab);
+    if (searchQuery) setSearchQuery('');
+    if (categoryFilter !== 'all' && room.categoryId !== categoryFilter) setCategoryFilter('all');
+    if (channelFilter !== 'all') {
+      const chMatch =
+        (channelFilter === 'web' && (room.channelType || 'web') === 'web') ||
+        (channelFilter === 'line' && room.channelType === 'line') ||
+        (channelFilter.startsWith('line:') && room.lineChannelId === channelFilter.slice(5));
+      if (!chMatch) setChannelFilter('all');
+    }
+    if (tagFilter !== 'all' && !room.customer?.tags?.some((t) => t.id === tagFilter)) {
+      setTagFilter('all');
+    }
+  }, [selectedRoomId, isActive, desk.rooms, me.id, lineTab, searchQuery, categoryFilter, channelFilter, tagFilter]);
 
+  const lastReconciledRef = useRef<string>('');
+  const lastWsInitSeqRef = useRef<number>(desk.wsInitSeq);
+
+  // Load room detail with AbortController + TTL cache (force-reloads on WS reconnect / wake-up)
   useEffect(() => {
-    if (!selectedRoomId) return;
-    let cancelled = false;
-    desk.loadRoomDetail(selectedRoomId).then((detail) => {
-      if (!cancelled && detail) setPastRooms(detail.pastRooms || []);
-    });
-    desk.sendWs({ type: 'room:mark_read', roomId: selectedRoomId });
+    if (!selectedRoomId || !isActive) return;
+    const wsReconnected = lastWsInitSeqRef.current !== desk.wsInitSeq;
+    lastWsInitSeqRef.current = desk.wsInitSeq;
+    const controller = new AbortController();
+    void desk
+      .loadRoomDetail(selectedRoomId, { signal: controller.signal, force: wsReconnected })
+      .catch(() => {});
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [selectedRoomId, desk.loadRoomDetail, desk.sendWs]);
+  }, [selectedRoomId, isActive, desk.wsInitSeq, desk.loadRoomDetail]);
+
+  // Only emit WS room:mark_read when the selected room actually has unread messages (> 0)
+  const selectedRoomUnread = selectedRoom?.unreadByAdmin ?? 0;
+  useEffect(() => {
+    if (!selectedRoomId || !isActive || selectedRoomUnread <= 0) return;
+    desk.sendWs({ type: 'room:mark_read', roomId: selectedRoomId });
+  }, [selectedRoomId, isActive, selectedRoomUnread, desk.sendWs]);
 
   const messages = useMemo(() => {
     if (!selectedRoom) return [];
     return desk.messagesByCustomer[selectedRoom.customerId] || [];
   }, [desk.messagesByCustomer, selectedRoom]);
 
+  // Auto-Reconciliation: if sidebar room.lastMessageAt is newer than the newest message loaded in this room
+  // (e.g. missed WS frame during brief network blip), force-fetch room detail automatically so sidebar & chat never desync.
+  const selectedRoomLastMessageAt = selectedRoom?.lastMessageAt ?? 0;
+  const latestLoadedRoomMsgAt = useMemo(() => {
+    if (!selectedRoomId || messages.length === 0) return 0;
+    let maxTs = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.roomId === selectedRoomId && !m.isInternal && m.createdAt > maxTs) {
+        maxTs = m.createdAt;
+      }
+    }
+    return maxTs;
+  }, [messages, selectedRoomId]);
+
+  useEffect(() => {
+    if (!selectedRoomId || !isActive || selectedRoomLastMessageAt <= 0) return;
+    if (latestLoadedRoomMsgAt >= selectedRoomLastMessageAt) return;
+    const key = `${selectedRoomId}:${selectedRoomLastMessageAt}`;
+    if (lastReconciledRef.current === key) return;
+    const timer = setTimeout(() => {
+      lastReconciledRef.current = key;
+      void desk.loadRoomDetail(selectedRoomId, { force: true }).catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [selectedRoomId, isActive, selectedRoomLastMessageAt, latestLoadedRoomMsgAt, desk.loadRoomDetail]);
+
+  const pastRooms = useMemo(() => {
+    if (!selectedRoom) return [];
+    return desk.pastRoomsByCustomer[selectedRoom.customerId] || [];
+  }, [desk.pastRoomsByCustomer, selectedRoom]);
+
   const handoffLogs = useMemo(() => {
     if (!selectedRoom) return [];
     return desk.handoffLogsByRoom[selectedRoom.id] || [];
   }, [desk.handoffLogsByRoom, selectedRoom]);
 
+  // Instant scroll when switching rooms; smooth scroll only for new messages arriving in the same room
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!selectedRoomId) return;
+    const isRoomSwitch = lastScrolledRoomIdRef.current !== selectedRoomId;
+    lastScrolledRoomIdRef.current = selectedRoomId;
+    messagesEndRef.current?.scrollIntoView({ behavior: isRoomSwitch ? 'auto' : 'smooth' });
   }, [messages.length, selectedRoomId]);
 
   const effectiveInternalMode =
@@ -279,58 +363,68 @@ export function InboxView({
     });
   }, [desk.admins, mentionMatch]);
 
-  const handleOpenRoom = (room: Room) => {
-    onSelectRoom(room.id);
-    setMobileChatOpen(true);
-    setShowCannedMenu(false);
-  };
+  const isCannedPopoverOpen = !effectiveInternalMode && (showCannedMenu || currentDraft.startsWith('/')) && matchingCanned.length > 0;
+  const isMentionPopoverOpen = effectiveInternalMode && matchingMentionAdmins.length > 0;
 
-  const handleAccept = async () => {
+  useEffect(() => {
+    setCannedActiveIdx(0);
+  }, [matchingCanned.length, currentDraft, showCannedMenu]);
+
+  useEffect(() => {
+    setMentionActiveIdx(0);
+  }, [matchingMentionAdmins.length, mentionMatch]);
+
+  const handleOpenRoom = useCallback(
+    (room: Room) => {
+      onSelectRoom(room.id);
+      setMobileChatOpen(true);
+      setShowCannedMenu(false);
+    },
+    [onSelectRoom, setMobileChatOpen]
+  );
+
+  const handleAccept = useCallback(async () => {
     if (!selectedRoom) return;
     const roomId = selectedRoom.id;
     const customerName = selectedRoom.customer?.fullName ?? '';
-    const sent = desk.sendWs({ type: 'room:accept', roomId });
-    if (!sent) {
-      try {
-        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/accept`, { method: 'POST' });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          toast.error(err.error || 'รับแชตไม่สำเร็จ กรุณาลองใหม่');
-          return;
-        }
-        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
-      } catch {
-        toast.error('ไม่สามารถเชื่อมต่อเพื่อรับแชตได้ กรุณาลองใหม่');
+    try {
+      const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/accept`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'รับแชตไม่สำเร็จ กรุณาลองใหม่');
         return;
       }
+      if (!desk.connected) {
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId, { force: true })]);
+      }
+      setLineTab('mine');
+      toast.success(`รับแชตคุณ ${customerName} เข้า "แชตของฉัน" แล้ว`);
+    } catch {
+      toast.error('ไม่สามารถเชื่อมต่อเพื่อรับแชตได้ กรุณาลองใหม่');
     }
-    setLineTab('mine');
-    toast.success(`รับแชตคุณ ${customerName} เข้า "แชตของฉัน" แล้ว`);
-  };
+  }, [selectedRoom, desk.connected, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
 
-  const handleResolve = async () => {
+  const handleResolve = useCallback(async () => {
     if (!selectedRoom) return;
     const roomId = selectedRoom.id;
-    const sent = desk.sendWs({ type: 'room:resolve', roomId });
-    if (!sent) {
-      try {
-        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/resolve`, { method: 'POST' });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          toast.error(err.error || 'ปิดเคสไม่สำเร็จ กรุณาลองใหม่');
-          return;
-        }
-        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
-      } catch {
-        toast.error('ไม่สามารถเชื่อมต่อเพื่อปิดเคสได้ กรุณาลองใหม่');
+    try {
+      const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/resolve`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'ปิดเคสไม่สำเร็จ กรุณาลองใหม่');
         return;
       }
+      if (!desk.connected) {
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId, { force: true })]);
+      }
+      setInfoDrawerOpen(false);
+      toast.success('ปิดเคสการสนทนาเรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถเชื่อมต่อเพื่อปิดเคสได้ กรุณาลองใหม่');
     }
-    setInfoDrawerOpen(false);
-    toast.success('ปิดเคสการสนทนาเรียบร้อยแล้ว');
-  };
+  }, [selectedRoom, desk.connected, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
 
-  const openHandoffDialog = () => {
+  const openHandoffDialog = useCallback(() => {
     if (!selectedRoom) return;
     setHandoffTargetCategoryId(selectedRoom.categoryId);
     const otherAdmin = desk.admins.find((a) => a.id !== me.id);
@@ -338,7 +432,12 @@ export function InboxView({
     setHandoffNote('');
     setInfoDrawerOpen(false);
     setHandoffOpen(true);
-  };
+  }, [selectedRoom, desk.admins, me.id]);
+
+  const handleOpenResolveFromContext = useCallback(() => {
+    setInfoDrawerOpen(false);
+    setResolveConfirmOpen(true);
+  }, []);
 
   const handleConfirmHandoff = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -349,42 +448,25 @@ export function InboxView({
       toCategoryId: handoffTargetCategoryId || selectedRoom.categoryId,
       note: handoffNote.trim(),
     };
-    const sent = desk.sendWs({
-      type: 'room:handoff',
-      roomId,
-      ...payload,
-    });
-    if (!sent) {
-      try {
-        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/handoff`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          toast.error(err.error || 'โอนแชตไม่สำเร็จ กรุณาลองใหม่');
-          return;
-        }
-        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId)]);
-      } catch {
-        toast.error('ไม่สามารถเชื่อมต่อเพื่อโอนแชตได้ กรุณาลองใหม่');
+    try {
+      const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.error(err.error || 'โอนแชตไม่สำเร็จ กรุณาลองใหม่');
         return;
       }
+      if (!desk.connected) {
+        await Promise.all([desk.refreshRooms(), desk.loadRoomDetail(roomId, { force: true })]);
+      }
+      setHandoffOpen(false);
+      toast.success('โอนแชตเรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถเชื่อมต่อเพื่อโอนแชตได้ กรุณาลองใหม่');
     }
-    setHandoffOpen(false);
-    toast.success('โอนแชตเรียบร้อยแล้ว');
-  };
-
-  const emitTyping = (isTyping: boolean) => {
-    if (!selectedRoom || effectiveInternalMode) return;
-    desk.sendWs({
-      type: 'typing:update',
-      roomId: selectedRoom.id,
-      senderType: 'admin',
-      senderName: me.displayName,
-      isTyping,
-    });
   };
 
   const extractMentionedAdminIds = (text: string): string[] => {
@@ -409,16 +491,18 @@ export function InboxView({
       attachmentName: string;
       attachmentMime: string;
       attachmentSize: number;
-    } | null
+    } | null,
+    targetOverride?: { roomId: string; customerId: string } | null
   ) => {
-    if (!selectedRoom) return;
+    const roomId = targetOverride?.roomId ?? selectedRoom?.id;
+    const customerId = targetOverride?.customerId ?? selectedRoom?.customerId;
+    if (!roomId || !customerId) return;
     const text = (contentOverride ?? currentDraft).trim();
     const resolvedImageUrl = imageUrlOverride !== undefined ? imageUrlOverride : currentPendingImage;
     if (!text && !resolvedImageUrl && !attachment) return;
     const isInternal = effectiveInternalMode;
     const mentionedAdminIds = isInternal ? extractMentionedAdminIds(text) : [];
     const clientMessageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const roomId = selectedRoom.id;
     const msgPayload = {
       senderType: 'admin' as const,
       senderId: me.id,
@@ -433,13 +517,24 @@ export function InboxView({
       mentionedAdminIds,
       clientMessageId,
     };
-    const sent = desk.sendWs({
-      type: 'message:send',
-      roomId,
-      customerId: selectedRoom.customerId,
-      ...msgPayload,
-    });
+    const targetRoomObj = desk.rooms.find((r) => r.id === roomId);
+    const isLineOutbound = targetRoomObj?.channelType === 'line' && !isInternal;
+
+    // Route outbound LINE messages via Stateless Worker REST so Durable Object Hibernation is never blocked by LINE API fetches
+    const sent = isLineOutbound
+      ? false
+      : desk.sendWs({
+          type: 'message:send',
+          roomId,
+          customerId,
+          ...msgPayload,
+        });
     if (!sent) {
+      if (contentOverride === undefined) {
+        setCurrentDraft('');
+        setCurrentPendingImage(null);
+        setShowCannedMenu(false);
+      }
       try {
         const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
           method: 'POST',
@@ -448,21 +543,29 @@ export function InboxView({
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
+          if (contentOverride === undefined && text) setCurrentDraft(text);
           toast.error(err.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
           return;
         }
-        await Promise.all([desk.loadRoomDetail(roomId), desk.refreshRooms()]);
+        const data = await res.json().catch(() => ({}));
+        if (data?.lineError) {
+          toast.error(`ส่งข้อความไปยัง LINE ไม่สำเร็จ: ${data.lineError}`);
+        }
+        if (!desk.connected) {
+          await Promise.all([desk.loadRoomDetail(roomId, { force: true }), desk.refreshRooms()]);
+        }
       } catch {
+        if (contentOverride === undefined && text) setCurrentDraft(text);
         toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถส่งข้อความได้');
         return;
       }
+      return;
     }
     if (contentOverride === undefined) {
       setCurrentDraft('');
       setCurrentPendingImage(null);
       setShowCannedMenu(false);
     }
-    emitTyping(false);
   };
 
   const handleInsertMention = (adm: Admin) => {
@@ -470,24 +573,35 @@ export function InboxView({
     setCurrentDraft(replaced);
   };
 
-  const handleUploadFile = async (file: File) => {
-    if (!selectedRoom) return;
+  const handleUploadFile = async (file: File, targetOverride?: { roomId: string; customerId: string } | null) => {
+    const target =
+      targetOverride ?? (selectedRoom ? { roomId: selectedRoom.id, customerId: selectedRoom.customerId } : null);
+    if (!target) return;
     setUploading(true);
     try {
+      const targetRoomObj = desk.rooms.find((r) => r.id === target.roomId);
+      const isLineImage =
+        targetRoomObj?.channelType === 'line' && file.type.toLowerCase().startsWith('image/');
+      const uploadFile = isLineImage ? await prepareImageForLine(file) : file;
       const fd = new FormData();
-      fd.append('file', file);
-      const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+      fd.append('file', uploadFile);
+      const res = await desk.authFetch('/api/uploads', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'อัปโหลดไฟล์ไม่สำเร็จ');
       if (data.isImage) {
-        await handleSendMessage('', data.url, null);
+        await handleSendMessage('', data.url, null, target);
       } else {
-        await handleSendMessage('', null, {
-          attachmentUrl: data.url,
-          attachmentName: data.originalName || file.name,
-          attachmentMime: data.mimeType || file.type || 'application/octet-stream',
-          attachmentSize: data.size || file.size,
-        });
+        await handleSendMessage(
+          '',
+          null,
+          {
+            attachmentUrl: data.url,
+            attachmentName: data.originalName || uploadFile.name,
+            attachmentMime: data.mimeType || uploadFile.type || 'application/octet-stream',
+            attachmentSize: data.size || uploadFile.size,
+          },
+          target
+        );
       }
     } catch (err: any) {
       toast.error(err.message || 'อัปโหลดไฟล์ไม่สำเร็จ');
@@ -496,339 +610,195 @@ export function InboxView({
     }
   };
 
-  const cleanupRecording = () => {
-    if (recordingTimerRef.current) {
-      clearInterval(recordingTimerRef.current);
-      recordingTimerRef.current = null;
-    }
-    try {
-      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-    } catch {
-      // ignore
-    }
-    mediaStreamRef.current = null;
-    mediaRecorderRef.current = null;
-    setIsRecording(false);
-    setRecordingSeconds(0);
-  };
+  const handleToggleTag = useCallback(
+    async (tagId: string) => {
+      if (!selectedRoom?.customer || !canManageTags) return;
+      const current = selectedRoom.customer.tags || [];
+      const exists = current.some((t) => t.id === tagId);
+      const nextIds = exists
+        ? current.filter((t) => t.id !== tagId).map((t) => t.id)
+        : [...current.map((t) => t.id), tagId];
+      await desk.updateCustomerTags(selectedRoom.customer.id, nextIds);
+    },
+    [selectedRoom, canManageTags, desk.updateCustomerTags]
+  );
 
-  const startVoiceRecording = async () => {
-    if (!selectedRoom || isRecording || uploading) return;
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      toast.error('เบราว์เซอร์นี้ไม่รองรับการอัดข้อความเสียง');
+  // Auto-detect customer name/phone suggestion (non-destructive: always requires admin click)
+  const contactSuggestion = useMemo(() => {
+    if (!selectedRoom?.customer) return null;
+    const suggestion = detectContactSuggestion(messages, selectedRoom.customer);
+    if (!suggestion) return null;
+    if (dismissedDetectIds[`${selectedRoom.customer.id}:${suggestion.sourceMessageId}`]) return null;
+    return suggestion;
+  }, [messages, selectedRoom?.customer, dismissedDetectIds]);
+
+  const openContactEditor = useCallback(
+    (opts?: {
+      title?: string;
+      firstName?: string;
+      lastName?: string;
+      phone?: string;
+      notes?: string;
+    }) => {
+      if (!selectedRoom?.customer) return;
+      const cust = selectedRoom.customer;
+      setContactEditTitle(opts?.title || 'แก้ไขข้อมูลลูกค้า');
+      setContactFirstName(opts?.firstName !== undefined ? opts.firstName : cust.firstName || '');
+      setContactLastName(opts?.lastName !== undefined ? opts.lastName : cust.lastName || '');
+      setContactPhone(opts?.phone !== undefined ? opts.phone : cust.phone || '');
+      setContactNotes(opts?.notes !== undefined ? opts.notes : cust.notes || '');
+      setInfoDrawerOpen(false);
+      setContactEditOpen(true);
+    },
+    [selectedRoom?.customer]
+  );
+
+  const handleTagBubble = useCallback(
+    (mode: 'name' | 'phone' | 'note', msg: ChatMessage) => {
+      if (!selectedRoom?.customer) return;
+      const cust = selectedRoom.customer;
+      if (mode === 'name') {
+        const parsed = cleanManualNameSelection(msg.content);
+        openContactEditor({
+          title: 'บันทึกชื่อ-นามสกุลจากข้อความแชต',
+          firstName: parsed.firstName || cust.firstName || '',
+          lastName: parsed.lastName || '',
+        });
+      } else if (mode === 'phone') {
+        const extracted = extractPhoneFromText(msg.content) || formatThaiPhone(msg.content);
+        openContactEditor({
+          title: 'บันทึกเบอร์โทรจากข้อความแชต',
+          phone: extracted,
+        });
+      } else {
+        const existing = (cust.notes || '').trim();
+        const appended = existing ? `${existing}\n${msg.content.trim()}` : msg.content.trim();
+        openContactEditor({
+          title: 'เพิ่มข้อความเข้าโน้ตข้อมูลลูกค้า',
+          notes: appended.slice(0, 2000),
+        });
+      }
+    },
+    [selectedRoom?.customer, openContactEditor]
+  );
+
+  const saveCustomerQuickPatch = useCallback(
+    async (patch: { firstName?: string; lastName?: string; phone?: string; notes?: string }) => {
+      if (!selectedRoom?.customer) return false;
+      setSavingContact(true);
+      try {
+        const res = await desk.authFetch(`/api/customers/${encodeURIComponent(selectedRoom.customer.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast.error(data.error || 'บันทึกข้อมูลลูกค้าไม่สำเร็จ');
+          return false;
+        }
+        if (!desk.connected) await desk.refreshRooms();
+        toast.success('บันทึกข้อมูลลูกค้าเรียบร้อยแล้ว (อัปเดตในรายชื่อลูกค้าและ Export ทันที)');
+        return true;
+      } catch {
+        toast.error('ไม่สามารถบันทึกข้อมูลลูกค้าได้ กรุณาลองใหม่');
+        return false;
+      } finally {
+        setSavingContact(false);
+      }
+    },
+    [selectedRoom?.customer, desk.authFetch, desk.connected, desk.refreshRooms]
+  );
+
+  const handleConfirmContactModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRoom?.customer) return;
+    const isLine = selectedRoom.customer.channelType === 'line';
+    if (!contactFirstName.trim()) {
+      toast.error('กรุณาระบุชื่อลูกค้า');
       return;
     }
+    if (!isLine && !contactPhone.trim()) {
+      toast.error('กรุณาระบุเบอร์โทรศัพท์ลูกค้า');
+      return;
+    }
+    const ok = await saveCustomerQuickPatch({
+      firstName: contactFirstName.trim(),
+      lastName: contactLastName.trim(),
+      phone: contactPhone.trim(),
+      notes: contactNotes.trim(),
+    });
+    if (ok) {
+      setContactEditOpen(false);
+    }
+  };
+
+  const handleSendLineContactForm = useCallback(async () => {
+    if (!selectedRoom || selectedRoom.channelType !== 'line') return;
+    setSendingLineForm(true);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      recordingChunksRef.current = [];
-      cancelRecordingRef.current = false;
-
-      const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
-      const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-      const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (evt) => {
-        if (evt.data && evt.data.size > 0) recordingChunksRef.current.push(evt.data);
-      };
-
-      recorder.onstop = async () => {
-        const wasCancelled = cancelRecordingRef.current;
-        const mimeType = recorder.mimeType || chosenMime || 'audio/webm';
-        const baseMime = mimeType.split(';')[0];
-        const blob = new Blob(recordingChunksRef.current, { type: baseMime });
-        cleanupRecording();
-        if (wasCancelled || blob.size < 200) return;
-
-        const ext = baseMime.includes('mp4') ? 'm4a' : baseMime.includes('ogg') ? 'ogg' : 'webm';
-        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: baseMime });
-        await handleUploadFile(file);
-      };
-
-      recorder.start();
-      setIsRecording(true);
-      setRecordingSeconds(0);
-      recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
-      }, 1000);
+      const res = await desk.authFetch(`/api/line/rooms/${encodeURIComponent(selectedRoom.id)}/send-form`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'ส่งแบบฟอร์มขอชื่อ-เบอร์ไม่สำเร็จ');
+        return;
+      }
+      setInfoDrawerOpen(false);
+      toast.success('ส่งการ์ดแบบฟอร์มขอชื่อ-เบอร์ไปยังแชต LINE ลูกค้าแล้ว');
     } catch {
-      cleanupRecording();
-      toast.error('ไม่สามารถเข้าถึงไมโครโฟนได้ กรุณาอนุญาตสิทธิ์ไมโครโฟนในเบราว์เซอร์');
+      toast.error('ไม่สามารถส่งแบบฟอร์มได้ กรุณาลองใหม่');
+    } finally {
+      setSendingLineForm(false);
     }
-  };
+  }, [selectedRoom, desk.authFetch]);
 
-  const stopVoiceRecording = (cancel: boolean) => {
-    cancelRecordingRef.current = cancel;
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    } else {
-      cleanupRecording();
-    }
-  };
+  const handleRetryLineMessage = useCallback(
+    async (messageId: string) => {
+      try {
+        const res = await desk.authFetch(`/api/line/messages/${encodeURIComponent(messageId)}/retry`, {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast.error(data.error || 'ส่งข้อความซ้ำไปยัง LINE ไม่สำเร็จ');
+          return;
+        }
+        toast.success('ส่งข้อความไปยัง LINE เรียบร้อยแล้ว');
+      } catch {
+        toast.error('ไม่สามารถเชื่อมต่อเพื่อส่งข้อความใหม่ได้');
+      }
+    },
+    [desk.authFetch]
+  );
 
-  const handleToggleTag = async (tagId: string) => {
-    if (!selectedRoom?.customer || !canManageTags) return;
-    const current = selectedRoom.customer.tags || [];
-    const exists = current.some((t) => t.id === tagId);
-    const nextIds = exists ? current.filter((t) => t.id !== tagId).map((t) => t.id) : [...current.map((t) => t.id), tagId];
-    await desk.updateCustomerTags(selectedRoom.customer.id, nextIds);
-  };
+  const hasMultipleLineOAs = desk.lineChannels.length > 1;
 
-  const isSelectedPinned = selectedRoom ? desk.pinnedRoomIds.includes(selectedRoom.id) : false;
-  const isSelectedMuted = selectedRoom ? desk.mutedRoomIds.includes(selectedRoom.id) : false;
-
-  const renderCustomerContextContent = () => {
-    if (!selectedRoom) {
-      return <div className="p-5 text-xs text-muted-foreground">ยังไม่ได้เลือกห้องแชท</div>;
-    }
-    const assignedAdmin = selectedRoom.assignedAdmin as Admin | null | undefined;
-    return (
-      <div className="divide-y divide-border">
-        {/* Customer Profile */}
-        <div className="p-4 space-y-3">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-xs font-semibold text-muted-foreground">ข้อมูลลูกค้า</h3>
-              <p className="text-sm font-semibold text-foreground mt-1 truncate">{selectedRoom.customer?.fullName}</p>
-              <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground font-mono tabular-nums">
-                <Phone className="h-3.5 w-3.5 shrink-0" />
-                <span>{selectedRoom.customer?.phone}</span>
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <Button
-                size="sm"
-                variant={isSelectedMuted ? 'secondary' : 'outline'}
-                onClick={() => desk.toggleMuteRoom(selectedRoom.id)}
-                className="h-8 px-2 text-xs"
-                title="ปิด/เปิดเสียงแจ้งเตือนเฉพาะห้องนี้ (แยกเฉพาะบัญชีคุณ)"
-              >
-                {isSelectedMuted ? (
-                  <>
-                    <BellOff className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span>ปิดเสียงอยู่</span>
-                  </>
-                ) : (
-                  <>
-                    <Bell className="h-3.5 w-3.5" />
-                    <span>ปิดเสียง</span>
-                  </>
-                )}
-              </Button>
-              {canManageTags && (
-                <Button
-                  size="icon"
-                  variant={isSelectedPinned ? 'secondary' : 'outline'}
-                  onClick={() => desk.togglePinRoom(selectedRoom.id)}
-                  className="h-8 w-8"
-                  title={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
-                  aria-label={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
-                >
-                  <Pin className={cn('h-3.5 w-3.5', isSelectedPinned && 'text-primary')} />
-                </Button>
-              )}
-            </div>
-          </div>
-
-          <dl className="grid grid-cols-2 gap-y-2 text-xs pt-1">
-            <dt className="text-muted-foreground">ประวัติติดต่อ</dt>
-            <dd className="text-right font-mono tabular-nums text-foreground font-medium">
-              {selectedRoom.customer?.totalRooms ?? 1} รอบ
-            </dd>
-            <dt className="text-muted-foreground">หมวดหมู่เคส</dt>
-            <dd className="text-right text-foreground font-medium truncate">{selectedRoom.category?.name}</dd>
-            <dt className="text-muted-foreground">ผู้ดูแล</dt>
-            <dd className="text-right text-foreground truncate">
-              {assignedAdmin ? `${assignedAdmin.displayName || assignedAdmin.name}` : 'รอรับแชต'}
-            </dd>
-            <dt className="text-muted-foreground">เวลารอรับแชต</dt>
-            <dd className="text-right font-mono tabular-nums text-foreground">
-              {selectedRoom.acceptedAt ? (
-                formatDurationSeconds(Math.round((selectedRoom.acceptedAt - selectedRoom.createdAt) / 1000))
-              ) : (
-                <span
-                  className={cn(
-                    nowTs - selectedRoom.createdAt >= slaBreachMs
-                      ? 'text-red-600 dark:text-red-400 font-semibold'
-                      : nowTs - selectedRoom.createdAt >= slaWarnMs
-                        ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                        : ''
-                  )}
-                >
-                  {formatElapsedTimer(selectedRoom.createdAt, nowTs)}
-                  {selectedRoom.status === 'queued' && nowTs - selectedRoom.createdAt >= slaBreachMs
-                    ? ' (รอนานเกินกำหนด)'
-                    : selectedRoom.status === 'queued' && nowTs - selectedRoom.createdAt >= slaWarnMs
-                      ? ' (ใกล้ครบเวลารอ)'
-                      : ''}
-                </span>
-              )}
-            </dd>
-          </dl>
-
-          {/* Post-Resolution CSAT Rating Summary */}
-          {selectedRoom.csatRating != null && (
-            <div className="rounded-lg border border-border bg-secondary/40 p-3 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-foreground">ผลประเมินความพึงพอใจ</span>
-                <span className="font-mono tabular-nums text-xs font-semibold text-amber-600 dark:text-amber-400">
-                  {selectedRoom.csatRating}.0 / 5
-                </span>
-              </div>
-              <div className="flex items-center gap-0.5" aria-label={`คะแนน ${selectedRoom.csatRating} จาก 5 ดาว`}>
-                {[1, 2, 3, 4, 5].map((star) => (
-                  <Star
-                    key={star}
-                    className={cn(
-                      'h-3.5 w-3.5',
-                      star <= (selectedRoom.csatRating || 0)
-                        ? 'fill-amber-400 text-amber-500'
-                        : 'text-muted-foreground/30'
-                    )}
-                  />
-                ))}
-              </div>
-              {selectedRoom.csatComment && (
-                <p className="text-xs text-muted-foreground leading-relaxed">“{selectedRoom.csatComment}”</p>
-              )}
-              {selectedRoom.csatAt && (
-                <div className="text-[10.5px] text-muted-foreground font-mono tabular-nums">
-                  {formatDateTime(selectedRoom.csatAt)}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Mobile/Tablet Quick Actions inside Sheet */}
-          <div className="flex flex-wrap gap-2 pt-2 xl:hidden">
-            {selectedRoom.status === 'queued' && (
-              <Button size="sm" className="flex-1 h-10" onClick={handleAccept}>
-                <UserCheck className="h-4 w-4" />
-                รับแชตลูกค้า
-              </Button>
-            )}
-            {selectedRoom.status === 'active' && (
-              <>
-                {canTransfer && (
-                  <Button size="sm" variant="outline" className="flex-1 h-10" onClick={openHandoffDialog}>
-                    <ArrowRightLeft className="h-4 w-4" />
-                    โอนแชต
-                  </Button>
-                )}
-                <Button size="sm" variant="secondary" className="flex-1 h-10" onClick={handleResolve}>
-                  <CheckCircle2 className="h-4 w-4" />
-                  ปิดเคส
-                </Button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Customer Tags */}
-        <div className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-muted-foreground flex items-center gap-1.5">
-              <TagIcon className="h-3.5 w-3.5" />
-              <span>แท็กสถานะลูกค้า</span>
-            </h3>
-            {!canManageTags && <span className="text-[11px] text-muted-foreground">ดูอย่างเดียว</span>}
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {desk.tags.map((tag) => {
-              const active = selectedRoom.customer?.tags?.some((t) => t.id === tag.id);
-              return (
-                <button
-                  key={tag.id}
-                  type="button"
-                  disabled={!canManageTags}
-                  onClick={() => handleToggleTag(tag.id)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition-colors',
-                    canManageTags ? 'cursor-pointer' : 'cursor-default opacity-80',
-                    active
-                      ? 'bg-accent border-primary/40 text-foreground font-medium'
-                      : 'bg-background border-border text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: tag.color }} />
-                  <span>{tag.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Customer Past Sessions */}
-        <div className="p-4 space-y-2.5">
-          <h3 className="text-xs font-semibold text-muted-foreground">ประวัติรอบการสนทนา</h3>
-          {pastRooms.length === 0 ? (
-            <p className="text-xs text-muted-foreground">ยังไม่มีรอบก่อนหน้า</p>
-          ) : (
-            <ul className="space-y-2">
-              {pastRooms.map((pr) => (
-                <li key={pr.id} className="text-xs flex flex-col gap-0.5 py-1.5 border-b border-border/50 last:border-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-foreground truncate">{pr.categoryName}</span>
-                    <span className="text-[11px] text-muted-foreground shrink-0">
-                      {STATUS_LABEL[pr.status as RoomStatus] || pr.status}
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-muted-foreground font-mono tabular-nums">
-                    {formatDateTime(pr.createdAt)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        {/* Handoff Logs */}
-        <div className="p-4 space-y-2.5">
-          <h3 className="text-xs font-semibold text-muted-foreground">ประวัติการโอนแชต</h3>
-          {handoffLogs.length === 0 ? (
-            <p className="text-xs text-muted-foreground">ยังไม่มีการโอนแชตในห้องนี้</p>
-          ) : (
-            <ul className="space-y-2.5">
-              {handoffLogs.map((log) => (
-                <li key={log.id} className="text-xs space-y-0.5 border-b border-border/50 pb-2 last:border-0">
-                  <div className="font-medium text-foreground">
-                    {log.fromAdminName || 'ระบบ'} → {log.toAdminName || `คิว ${log.toCategoryName}`}
-                  </div>
-                  {log.note && <p className="text-muted-foreground">{log.note}</p>}
-                  <div className="flex items-center gap-1 text-[11px] text-muted-foreground font-mono tabular-nums">
-                    <Clock className="h-3 w-3" />
-                    <span>{formatDateTime(log.createdAt)}</span>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
-    );
-  };
+  const pinnedSet = useMemo(() => new Set(desk.pinnedRoomIds), [desk.pinnedRoomIds]);
+  const mutedSet = useMemo(() => new Set(desk.mutedRoomIds), [desk.mutedRoomIds]);
+  const isSelectedPinned = selectedRoom ? pinnedSet.has(selectedRoom.id) : false;
+  const isSelectedMuted = selectedRoom ? mutedSet.has(selectedRoom.id) : false;
 
   return (
     <div
       className={cn(
         'grid h-full min-h-0 bg-card border-border md:border md:rounded-xl overflow-hidden',
         compactMode
-          ? 'grid-cols-1 md:grid-cols-[260px_1fr]'
-          : 'grid-cols-1 md:grid-cols-[310px_1fr] xl:grid-cols-[320px_1fr_296px]'
+          ? 'grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)]'
+          : 'grid-cols-1 md:grid-cols-[276px_minmax(0,1fr)] lg:grid-cols-[300px_minmax(0,1fr)] 2xl:grid-cols-[310px_minmax(0,1fr)_296px]'
       )}
     >
       {/* Left Pane: LINE OA Multi-Chat List */}
       <aside
         className={cn(
-          'flex-col min-h-0 md:border-r border-border bg-card',
+          'flex-col min-h-0 min-w-0 md:border-r border-border bg-card',
           mobileChatOpen ? 'hidden md:flex' : 'flex'
         )}
       >
         <div className="p-3 border-b border-border space-y-2.5">
           {/* LINE OA Multi-Chat Tabs */}
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-secondary/80">
+          <div className={cn('grid gap-1 p-1 rounded-lg bg-secondary/80', compactMode ? 'grid-cols-2' : 'grid-cols-4')}>
             {[
               { id: 'mine', label: 'ของฉัน', count: counts.mine, alert: counts.mineUnread > 0 },
               { id: 'queued', label: 'รอรับแชต', count: counts.queued, alert: counts.queued > 0 },
@@ -896,27 +866,25 @@ export function InboxView({
                 ))}
               </Select>
             </div>
+            {(desk.lineChannels.length > 0 || desk.rooms.some((r) => r.channelType === 'line')) && (
+              <Select
+                value={channelFilter}
+                onChange={(e) => setChannelFilter(e.target.value)}
+                className="h-9 md:h-8 text-xs px-2"
+                aria-label="กรองตามช่องทางติดต่อ"
+              >
+                <option value="all">ทุกช่องทาง (Web + LINE OA)</option>
+                <option value="web">แชตหน้าเว็บ (Web)</option>
+                <option value="line">LINE OA ทั้งหมด</option>
+                {desk.lineChannels.map((ch) => (
+                  <option key={ch.id} value={`line:${ch.id}`}>
+                    LINE · {ch.name}
+                    {ch.botBasicId ? ` (${ch.botBasicId})` : ''}
+                  </option>
+                ))}
+              </Select>
+            )}
           </div>
-          {/* Wait-Time Alert Strip */}
-          {desk.slaBreachedRoomIds.length > 0 && (
-            <div className="rounded-lg border border-red-300/70 dark:border-red-800/70 bg-red-50 dark:bg-red-950/40 px-2.5 py-2 flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1.5 text-red-700 dark:text-red-300 font-medium min-w-0">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
-                  ลูกค้ารอนานเกินกำหนด <span className="font-mono tabular-nums font-bold">{desk.slaBreachedRoomIds.length}</span> ห้อง
-                </span>
-              </div>
-              {lineTab !== 'queued' && (
-                <button
-                  type="button"
-                  onClick={() => setLineTab('queued')}
-                  className="text-[11px] font-semibold text-red-700 dark:text-red-300 underline shrink-0 cursor-pointer"
-                >
-                  ดูคิว
-                </button>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Chat Room Rows */}
@@ -938,118 +906,20 @@ export function InboxView({
               )}
             </div>
           ) : (
-            filteredRooms.map((room) => {
-              const isSelected = room.id === selectedRoomId;
-              const isQueued = room.status === 'queued';
-              const waitMs = isQueued ? Math.max(0, nowTs - room.createdAt) : 0;
-              const isSlaBreach = isQueued && waitMs >= slaBreachMs;
-              const isSlaWarn = isQueued && !isSlaBreach && waitMs >= slaWarnMs;
-              const isPinned = desk.pinnedRoomIds.includes(room.id);
-              const isMuted = desk.mutedRoomIds.includes(room.id);
-              const roomDraft = (draftsByRoom[room.id] || '').trim();
-              const custTags = room.customer?.tags || [];
-              return (
-                <button
-                  key={room.id}
-                  type="button"
-                  onClick={() => handleOpenRoom(room)}
-                  className={cn(
-                    'w-full text-left px-4 py-3.5 md:px-3.5 md:py-3 min-h-[72px] transition-colors duration-150 cursor-pointer flex flex-col gap-1',
-                    isSelected ? 'bg-accent/70' : 'hover:bg-secondary/50 active:bg-accent/40'
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {isPinned && <Pin className="h-3 w-3 text-primary shrink-0" />}
-                      <span className="text-sm font-semibold text-foreground truncate">
-                        {room.customer?.fullName || 'ลูกค้าไม่ระบุชื่อ'}
-                      </span>
-                      {isMuted && (
-                        <BellOff
-                          className="h-3 w-3 text-muted-foreground shrink-0"
-                          aria-label="ปิดเสียงแจ้งเตือนห้องนี้แล้ว"
-                        />
-                      )}
-                    </div>
-                    <span
-                      className={cn(
-                        'font-mono tabular-nums text-[11px] shrink-0',
-                        isSlaBreach
-                          ? 'text-red-600 dark:text-red-400 font-semibold'
-                          : isSlaWarn
-                            ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                            : 'text-muted-foreground'
-                      )}
-                    >
-                      {isQueued ? formatElapsedTimer(room.createdAt, nowTs) : formatTime(room.lastMessageAt)}
-                    </span>
-                  </div>
-
-                  {/* Clean unboxed metadata + SLA text + tag dots */}
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 min-w-0 truncate text-muted-foreground">
-                      <span
-                        className={cn(
-                          'font-medium shrink-0',
-                          isSlaBreach
-                            ? 'text-red-600 dark:text-red-400'
-                            : isQueued
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : room.status === 'active'
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-muted-foreground'
-                        )}
-                      >
-                        {isQueued
-                          ? isSlaBreach
-                            ? `คิว #${room.queuePosition ?? 1} · รอนานเกินกำหนด`
-                            : isSlaWarn
-                              ? `คิว #${room.queuePosition ?? 1} · ใกล้ครบเวลารอ`
-                              : `คิว #${room.queuePosition ?? 1}`
-                          : STATUS_LABEL[room.status]}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="truncate">{room.category?.name || 'ทั่วไป'}</span>
-                      {room.csatRating != null && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-mono tabular-nums shrink-0">
-                            <Star className="h-3 w-3 fill-amber-400 text-amber-500" />
-                            <span>{room.csatRating}</span>
-                          </span>
-                        </>
-                      )}
-                      {custTags.slice(0, 2).map((t) => (
-                        <React.Fragment key={t.id}>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1 shrink-0 text-foreground">
-                            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: t.color }} />
-                            <span>{t.name}</span>
-                          </span>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                    {room.unreadByAdmin > 0 && (
-                      <span className="font-mono tabular-nums text-xs font-bold text-primary shrink-0">
-                        +{room.unreadByAdmin}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Per-Room Draft Preview OR Last Message */}
-                  <p className="text-xs truncate">
-                    {roomDraft ? (
-                      <>
-                        <span className="font-medium text-amber-600 dark:text-amber-400">ร่าง: </span>
-                        <span className="text-muted-foreground">{roomDraft}</span>
-                      </>
-                    ) : (
-                      <span className="text-muted-foreground">{room.lastMessagePreview || 'เริ่มการสนทนาใหม่'}</span>
-                    )}
-                  </p>
-                </button>
-              );
-            })
+            filteredRooms.map((room) => (
+              <RoomListRow
+                key={room.id}
+                room={room}
+                isSelected={room.id === selectedRoomId}
+                isPinned={pinnedSet.has(room.id)}
+                isMuted={mutedSet.has(room.id)}
+                roomDraft={(draftsByRoom[room.id] || '').trim()}
+                slaWarnMs={slaWarnMs}
+                slaBreachMs={slaBreachMs}
+                showLineOaName={hasMultipleLineOAs}
+                onOpenRoom={handleOpenRoom}
+              />
+            ))
           )}
         </div>
       </aside>
@@ -1057,7 +927,7 @@ export function InboxView({
       {/* Center Pane: Active Conversation */}
       <section
         className={cn(
-          'flex-col min-h-0 bg-background/50',
+          'flex-col min-h-0 min-w-0 bg-background/50',
           mobileChatOpen ? 'flex' : 'hidden md:flex'
         )}
       >
@@ -1072,253 +942,298 @@ export function InboxView({
         ) : (
           <>
             {/* Thread Header */}
-            <header className="flex items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b border-border bg-card shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setMobileChatOpen(false)}
-                  className="md:hidden inline-flex h-11 w-11 -ml-1.5 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer shrink-0"
-                  aria-label="กลับไปยังรายการแชท"
-                >
-                  <ArrowLeft className="h-5 w-5" />
-                </button>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    {isSelectedPinned && <Pin className="h-3.5 w-3.5 text-primary shrink-0" />}
-                    <h2 className="text-sm font-semibold text-foreground truncate">
-                      {selectedRoom.customer?.fullName || 'ลูกค้า'}
-                    </h2>
-                    {selectedRoom.customer && (selectedRoom.customer.totalRooms ?? 1) > 1 && (
-                      <span className="hidden sm:inline text-xs text-primary font-medium whitespace-nowrap">
-                        · ลูกค้าเดิม ({selectedRoom.customer.totalRooms} ครั้ง)
+            <header className="border-b border-border bg-card shrink-0">
+              {/* Row 1: Primary Customer Identity + Actions */}
+              <div className="flex items-center justify-between gap-2 px-3 sm:px-5 py-2.5">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => setMobileChatOpen(false)}
+                    className="md:hidden inline-flex h-9 w-9 -ml-1 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer shrink-0"
+                    aria-label="กลับไปยังรายการแชท"
+                  >
+                    <ArrowLeft className="h-5 w-5" />
+                  </button>
+                  {selectedRoom.customer?.avatarUrl && (
+                    <img
+                      src={selectedRoom.customer.avatarUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="h-9 w-9 rounded-full object-cover border border-border shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {isSelectedPinned && <Pin className="h-3.5 w-3.5 text-primary shrink-0" />}
+                      <h2 className="text-sm font-semibold text-foreground truncate">
+                        {selectedRoom.customer?.fullName || 'ลูกค้า'}
+                      </h2>
+                      {/* Web badge inline on all screens; LINE badge + form button inline on sm+ */}
+                      {selectedRoom.channelType !== 'line' && (
+                        <ChannelBadge
+                          channelType={selectedRoom.channelType}
+                          lineChannelName={selectedRoom.lineChannelName}
+                          lineChannelColor={selectedRoom.lineChannelColor}
+                        />
+                      )}
+                      {selectedRoom.channelType === 'line' && (
+                        <div className="hidden sm:inline-flex items-center gap-1.5 shrink-0">
+                          <ChannelBadge
+                            channelType={selectedRoom.channelType}
+                            lineChannelName={selectedRoom.lineChannelName}
+                            lineChannelColor={selectedRoom.lineChannelColor}
+                          />
+                          {selectedRoom.status !== 'resolved' && (() => {
+                            const hasCompleteContact = Boolean(
+                              selectedRoom.customer?.profileNameVerified && selectedRoom.customer?.phone?.trim()
+                            );
+                            return (
+                              <button
+                                type="button"
+                                disabled={sendingLineForm}
+                                onClick={handleSendLineContactForm}
+                                title="ส่งการ์ดแบบฟอร์มให้ลูกค้ากรอกชื่อ-นามสกุลและเบอร์โทรใน LINE"
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap',
+                                  hasCompleteContact
+                                    ? 'border border-border bg-secondary/70 hover:bg-secondary text-foreground'
+                                    : 'border border-[var(--line-border)] bg-[var(--line-tint)] hover:bg-[var(--line-solid)] hover:text-white text-[var(--line-text)]'
+                                )}
+                              >
+                                <FilePlus2 className="h-3 w-3 shrink-0" />
+                                <span>
+                                  {sendingLineForm
+                                    ? 'กำลังส่ง...'
+                                    : hasCompleteContact
+                                      ? 'ส่งฟอร์มอีกครั้ง'
+                                      : 'ส่งฟอร์มขอชื่อ-เบอร์'}
+                                </span>
+                              </button>
+                            );
+                          })()}
+                        </div>
+                      )}
+                      {selectedRoom.customer && (selectedRoom.customer.totalRooms ?? 1) > 1 && (
+                        <span className="hidden xl:inline text-xs text-primary font-medium whitespace-nowrap shrink-0">
+                          · ลูกค้าเดิม ({selectedRoom.customer.totalRooms} ครั้ง)
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11.5px] sm:text-xs text-muted-foreground mt-0.5 min-w-0">
+                      <span className="font-mono tabular-nums shrink-0">
+                        {selectedRoom.customer?.phone || 'ยังไม่ระบุเบอร์โทร'}
                       </span>
+                      <span aria-hidden="true" className="shrink-0">·</span>
+                      <span className="truncate">{selectedRoom.category?.name || 'ทั่วไป'}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selectedRoom.status === 'queued' && (
+                    <Button size="sm" onClick={handleAccept} className="h-9">
+                      <UserCheck className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">รับแชตลูกค้า</span>
+                      <span className="sm:hidden">รับแชต</span>
+                    </Button>
+                  )}
+                  {selectedRoom.status === 'active' && (
+                    <>
+                      {canTransfer && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={openHandoffDialog}
+                          className="hidden sm:inline-flex h-9 px-2.5 lg:px-3"
+                          title="โอนแชต"
+                          aria-label="โอนแชต"
+                        >
+                          <ArrowRightLeft className="h-3.5 w-3.5" />
+                          <span className="hidden lg:inline">โอนแชต</span>
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setResolveConfirmOpen(true)}
+                        className="hidden sm:inline-flex h-9 px-2.5 lg:px-3"
+                        title="ปิดเคส"
+                        aria-label="ปิดเคส"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span className="hidden lg:inline">ปิดเคส</span>
+                      </Button>
+                    </>
+                  )}
+
+                  {/* Per-Admin Per-Room Mute Button (Mobile, Tablet & Desktop) */}
+                  <Button
+                    size="icon"
+                    variant={isSelectedMuted ? 'secondary' : 'outline'}
+                    className="h-9 w-9"
+                    onClick={() => desk.toggleMuteRoom(selectedRoom.id)}
+                    title={
+                      isSelectedMuted
+                        ? 'เปิดเสียงแจ้งเตือนแชตนี้ (กำลังปิดเสียงเฉพาะบัญชีคุณ)'
+                        : 'ปิดเสียงแจ้งเตือนเฉพาะแชตนี้ (มีผลเฉพาะบัญชีคุณ)'
+                    }
+                    aria-label={isSelectedMuted ? 'เปิดเสียงแจ้งเตือนแชตนี้' : 'ปิดเสียงแจ้งเตือนแชตนี้'}
+                  >
+                    {isSelectedMuted ? (
+                      <BellOff className="h-4 w-4 text-muted-foreground" />
+                    ) : (
+                      <Bell className="h-4 w-4" />
                     )}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-0.5 truncate">
-                    <span className="font-mono tabular-nums">{selectedRoom.customer?.phone}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate">{selectedRoom.category?.name || 'ทั่วไป'}</span>
-                  </div>
+                  </Button>
+
+                  {canManageTags && !compactMode && (
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="hidden 2xl:inline-flex h-9 w-9"
+                      onClick={() => desk.togglePinRoom(selectedRoom.id)}
+                      title={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชต'}
+                      aria-label={isSelectedPinned ? 'ยกเลิกปักหมุดแชต' : 'ปักหมุดแชต'}
+                    >
+                      <Pin className={cn('h-4 w-4', isSelectedPinned && 'text-primary')} />
+                    </Button>
+                  )}
+
+                  {/* Mobile/Tablet/CompactMode Customer Info, Tags & Actions Sheet Trigger */}
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    className={cn('h-9 w-9', !compactMode && '2xl:hidden')}
+                    onClick={() => setInfoDrawerOpen(true)}
+                    title="ข้อมูลลูกค้า แท็ก และโอนแชต"
+                    aria-label="ข้อมูลลูกค้าและเครื่องมือ"
+                  >
+                    <Info className="h-4 w-4" />
+                  </Button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                {selectedRoom.status === 'queued' && (
-                  <Button size="sm" onClick={handleAccept} className="h-9">
-                    <UserCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">รับแชตลูกค้า</span>
-                    <span className="sm:hidden">รับแชต</span>
-                  </Button>
-                )}
-                {selectedRoom.status === 'active' && (
-                  <>
-                    {canTransfer && (
-                      <Button size="sm" variant="outline" onClick={openHandoffDialog} className="hidden sm:inline-flex">
-                        <ArrowRightLeft className="h-3.5 w-3.5" />
-                        โอนแชต
-                      </Button>
-                    )}
-                    <Button size="sm" variant="secondary" onClick={handleResolve} className="hidden sm:inline-flex">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      ปิดเคส
-                    </Button>
-                  </>
-                )}
-
-                {/* Per-Admin Per-Room Mute Button (Mobile, Tablet & Desktop) */}
-                <Button
-                  size="icon"
-                  variant={isSelectedMuted ? 'secondary' : 'outline'}
-                  className="h-10 w-10 sm:h-9 sm:w-9"
-                  onClick={() => desk.toggleMuteRoom(selectedRoom.id)}
-                  title={
-                    isSelectedMuted
-                      ? 'เปิดเสียงแจ้งเตือนแชทนี้ (กำลังปิดเสียงเฉพาะบัญชีคุณ)'
-                      : 'ปิดเสียงแจ้งเตือนเฉพาะแชทนี้ (มีผลเฉพาะบัญชีคุณ)'
-                  }
-                  aria-label={isSelectedMuted ? 'เปิดเสียงแจ้งเตือนแชทนี้' : 'ปิดเสียงแจ้งเตือนแชทนี้'}
-                >
-                  {isSelectedMuted ? (
-                    <BellOff className="h-4 w-4 text-muted-foreground" />
-                  ) : (
-                    <Bell className="h-4 w-4" />
-                  )}
-                </Button>
-
-                {canManageTags && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="hidden xl:inline-flex h-9 w-9"
-                    onClick={() => desk.togglePinRoom(selectedRoom.id)}
-                    title={isSelectedPinned ? 'ยกเลิกปักหมุด' : 'ปักหมุดแชท'}
-                  >
-                    <Pin className={cn('h-4 w-4', isSelectedPinned && 'text-primary')} />
-                  </Button>
-                )}
-
-                {/* Mobile/Tablet Customer Info, Tags & Actions Sheet Trigger */}
-                <Button
-                  size="icon"
-                  variant="outline"
-                  className="xl:hidden h-10 w-10 sm:h-9 sm:w-9"
-                  onClick={() => setInfoDrawerOpen(true)}
-                  title="ข้อมูลลูกค้า แท็ก และโอนแชต"
-                  aria-label="ข้อมูลลูกค้าและเครื่องมือ"
-                >
-                  <Info className="h-4 w-4" />
-                </Button>
-              </div>
-            </header>
-
-            {/* Messages Timeline */}
-            <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3">
-              {messages.map((m, idx) => {
-                const prevRoomId = idx > 0 ? messages[idx - 1].roomId : null;
-                const showDivider = m.roomId !== prevRoomId;
-                const isPastRoom = m.roomId !== selectedRoom.id;
-
-                return (
-                  <React.Fragment key={m.id}>
-                    {showDivider && (
-                      <div className="flex items-center gap-3 py-2 text-[11px] text-muted-foreground">
-                        <div className="h-px flex-1 bg-border" />
-                        <span className="whitespace-nowrap">
-                          {isPastRoom ? 'ประวัติก่อนหน้า · ' : 'รอบแชทปัจจุบัน · '}
-                          {formatDate(m.roomCreatedAt || m.createdAt)} · {m.roomCategoryName || 'สนทนา'}
-                        </span>
-                        <div className="h-px flex-1 bg-border" />
-                      </div>
-                    )}
-
-                    {m.senderType === 'system' ? (
-                      <div className="text-center text-xs text-muted-foreground py-1">
-                        {m.content} · <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
-                      </div>
-                    ) : m.isInternal ? (
-                      /* Admin-only Internal Whisper Note */
-                      <div className="ml-auto max-w-[88%] sm:max-w-[80%] flex flex-col items-end gap-1">
-                        <div className="flex items-center gap-1.5 text-[11px] text-amber-700 dark:text-amber-400 px-0.5 font-medium">
-                          <Lock className="h-3 w-3 shrink-0" />
-                          <span>โน้ตภายใน · ลูกค้าไม่เห็น</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{m.senderName}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
-                        </div>
-                        <div className="rounded-xl rounded-br-sm border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap break-words space-y-2">
-                          {m.content && <div>{m.content}</div>}
-                          {m.imageUrl && (
-                            <img
-                              src={m.imageUrl}
-                              alt="รูปภาพในโน้ตภายใน"
-                              referrerPolicy="no-referrer"
-                              onClick={() => setLightboxUrl(m.imageUrl)}
-                              className="max-w-[220px] max-h-[220px] rounded-lg border border-amber-300/60 object-cover cursor-zoom-in"
-                            />
-                          )}
-                          {m.attachmentUrl && (
-                            m.attachmentMime?.startsWith('audio/') ? (
-                              <audio controls src={m.attachmentUrl} className="w-60 max-w-full h-9" />
-                            ) : m.attachmentMime?.startsWith('video/') ? (
-                              <video controls src={m.attachmentUrl} className="max-w-[240px] max-h-[200px] rounded-lg border border-border bg-black" />
-                            ) : (
-                              <a
-                                href={m.attachmentUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                download={m.attachmentName || undefined}
-                                className="inline-flex items-center gap-2 rounded-lg border border-amber-300/70 dark:border-amber-700/60 bg-background/80 px-3 py-2 text-xs hover:bg-background transition-colors"
-                              >
-                                <FileText className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                                <span className="truncate max-w-[180px] font-medium">{m.attachmentName || 'ไฟล์แนบ'}</span>
-                                {m.attachmentSize ? (
-                                  <span className="text-[11px] text-muted-foreground font-mono tabular-nums shrink-0">
-                                    {formatFileSize(m.attachmentSize)}
-                                  </span>
-                                ) : null}
-                                <Download className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                              </a>
-                            )
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div
+              {/* Row 2 (Mobile-only compact LINE OA bar: Channel Badge left, Send Form button right) */}
+              {selectedRoom.channelType === 'line' && (
+                <div className="sm:hidden flex items-center justify-between gap-2 px-3 py-1.5 border-t border-border/60 bg-secondary/25">
+                  <ChannelBadge
+                    channelType={selectedRoom.channelType}
+                    lineChannelName={selectedRoom.lineChannelName}
+                    lineChannelColor={selectedRoom.lineChannelColor}
+                  />
+                  {selectedRoom.status !== 'resolved' && (() => {
+                    const hasCompleteContact = Boolean(
+                      selectedRoom.customer?.profileNameVerified && selectedRoom.customer?.phone?.trim()
+                    );
+                    return (
+                      <button
+                        type="button"
+                        disabled={sendingLineForm}
+                        onClick={handleSendLineContactForm}
+                        title="ส่งการ์ดแบบฟอร์มให้ลูกค้ากรอกชื่อ-นามสกุลและเบอร์โทรใน LINE"
                         className={cn(
-                          'flex flex-col max-w-[85%] sm:max-w-[78%] gap-1',
-                          m.senderType === 'admin' ? 'ml-auto items-end' : 'mr-auto items-start'
+                          'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0',
+                          hasCompleteContact
+                            ? 'border border-border bg-card hover:bg-secondary text-foreground'
+                            : 'border border-[var(--line-border)] bg-[var(--line-tint)] hover:bg-[var(--line-solid)] hover:text-white text-[var(--line-text)]'
                         )}
                       >
-                        <div className="text-[11px] text-muted-foreground px-0.5">
-                          <span>{m.senderName}</span>
-                          <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{formatTime(m.createdAt)}</span>
-                        </div>
-                        {m.content && (
-                          <div
-                            className={cn(
-                              'rounded-xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words',
-                              m.senderType === 'admin'
-                                ? 'bg-primary text-primary-foreground rounded-br-sm'
-                                : 'bg-card border border-border text-foreground rounded-bl-sm'
-                            )}
-                          >
-                            {m.content}
-                          </div>
-                        )}
-                        {m.imageUrl && (
-                          <img
-                            src={m.imageUrl}
-                            alt="รูปภาพประกอบการสนทนา"
-                            referrerPolicy="no-referrer"
-                            onClick={() => setLightboxUrl(m.imageUrl)}
-                            className="mt-1 max-w-[240px] max-h-[240px] rounded-xl border border-border object-cover cursor-zoom-in"
-                          />
-                        )}
-                        {m.attachmentUrl && (
-                          m.attachmentMime?.startsWith('audio/') ? (
-                            <div className="mt-1 rounded-xl border border-border bg-card px-2.5 py-1.5">
-                              <audio controls src={m.attachmentUrl} className="w-60 max-w-full h-9" />
-                            </div>
-                          ) : m.attachmentMime?.startsWith('video/') ? (
-                            <video
-                              controls
-                              src={m.attachmentUrl}
-                              className="mt-1 max-w-[260px] max-h-[220px] rounded-xl border border-border bg-black"
-                            />
-                          ) : (
-                            <a
-                              href={m.attachmentUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              download={m.attachmentName || undefined}
-                              className="mt-1 inline-flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs text-foreground hover:bg-secondary/60 transition-colors max-w-full"
-                            >
-                              <FileText className="h-4 w-4 text-primary shrink-0" />
-                              <div className="min-w-0">
-                                <div className="font-medium truncate max-w-[190px]">{m.attachmentName || 'ไฟล์แนบ'}</div>
-                                {m.attachmentSize ? (
-                                  <div className="text-[11px] text-muted-foreground font-mono tabular-nums">
-                                    {formatFileSize(m.attachmentSize)}
-                                  </div>
-                                ) : null}
-                              </div>
-                              <Download className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            </a>
-                          )
-                        )}
-                      </div>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-
-              {desk.typingByRoom[selectedRoom.id] && (
-                <div className="text-xs text-muted-foreground italic">{desk.typingByRoom[selectedRoom.id]}</div>
+                        <FilePlus2 className="h-3 w-3 shrink-0" />
+                        <span>
+                          {sendingLineForm
+                            ? 'กำลังส่ง...'
+                            : hasCompleteContact
+                              ? 'ส่งฟอร์มอีกครั้ง'
+                              : 'ส่งฟอร์มขอชื่อ-เบอร์'}
+                        </span>
+                      </button>
+                    );
+                  })()}
+                </div>
               )}
-              <div ref={messagesEndRef} />
-            </div>
+            </header>
+
+            {/* Messages Timeline (Memoized so typing in composer does not re-render messages) */}
+            <MessageTimeline
+              messages={messages}
+              selectedRoomId={selectedRoom.id}
+              messagesEndRef={messagesEndRef}
+              onOpenLightbox={setLightboxUrl}
+              onTagBubble={canEditCustomers ? handleTagBubble : undefined}
+              onRetryLineMessage={handleRetryLineMessage}
+            />
+
+            {/* Auto-Detect Contact Suggestion Banner (Non-destructive: admin confirms before saving) */}
+            {canEditCustomers && contactSuggestion && selectedRoom.customer && (
+              <div className="px-3.5 py-2 border-t border-emerald-500/25 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+                <div className="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 min-w-0">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    พบข้อมูลในแชต:
+                    {contactSuggestion.fullName && (
+                      <strong className="mx-1">ชื่อ “{contactSuggestion.fullName}”</strong>
+                    )}
+                    {contactSuggestion.phone && (
+                      <strong className="mx-1 font-mono">เบอร์ {contactSuggestion.phone}</strong>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={savingContact}
+                    onClick={async () => {
+                      const ok = await saveCustomerQuickPatch({
+                        ...(contactSuggestion.firstName !== undefined
+                          ? { firstName: contactSuggestion.firstName, lastName: contactSuggestion.lastName || '' }
+                          : {}),
+                        ...(contactSuggestion.phone ? { phone: contactSuggestion.phone } : {}),
+                      });
+                      if (ok && selectedRoom.customer) {
+                        setDismissedDetectIds((prev) => ({
+                          ...prev,
+                          [`${selectedRoom.customer!.id}:${contactSuggestion.sourceMessageId}`]: true,
+                        }));
+                      }
+                    }}
+                    className="h-7 px-2.5 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white"
+                  >
+                    บันทึกเลย
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      openContactEditor({
+                        title: 'ตรวจสอบและบันทึกข้อมูลที่ตรวจพบ',
+                        ...(contactSuggestion.firstName !== undefined
+                          ? { firstName: contactSuggestion.firstName, lastName: contactSuggestion.lastName || '' }
+                          : {}),
+                        ...(contactSuggestion.phone ? { phone: contactSuggestion.phone } : {}),
+                      })
+                    }
+                    className="h-7 px-2 text-[11px] bg-card"
+                  >
+                    แก้ไขก่อน
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDismissedDetectIds((prev) => ({
+                        ...prev,
+                        [`${selectedRoom.customer!.id}:${contactSuggestion.sourceMessageId}`]: true,
+                      }))
+                    }
+                    className="h-7 w-7 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-secondary cursor-pointer"
+                    aria-label="ปิดแถบแนะนำ"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Composer */}
             <div
@@ -1400,7 +1315,9 @@ export function InboxView({
                           )}
                         >
                           <Lock className="h-3 w-3" />
-                          <span>โน้ตภายใน (ลูกค้าไม่เห็น)</span>
+                          <span>
+                            โน้ตภายใน<span className="hidden sm:inline"> (ลูกค้าไม่เห็น)</span>
+                          </span>
                         </button>
                       </div>
                     ) : (
@@ -1419,20 +1336,34 @@ export function InboxView({
                         ปิดโน้ต
                       </button>
                     )}
+
+                    {selectedRoom.channelType === 'line' && !effectiveInternalMode && (
+                      <div className="ml-auto">
+                        <SmartReplyStatusStrip
+                          replyTokenExpiresAt={selectedRoom.lineReplyTokenExpiresAt}
+                          replyTokenAvailable={selectedRoom.lineReplyTokenAvailable}
+                        />
+                      </div>
+                    )}
                   </div>
 
                   {/* @Mention Autocomplete Popover (Internal Note Mode) */}
-                  {effectiveInternalMode && matchingMentionAdmins.length > 0 && (
+                  {isMentionPopoverOpen && (
                     <div className="absolute bottom-full left-3 right-3 mb-2 max-h-52 overflow-y-auto rounded-xl border border-amber-300/70 dark:border-amber-700/60 bg-popover shadow-lg divide-y divide-border/70 z-20">
-                      <div className="px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
-                        แท็กเรียกเพื่อนร่วมทีม (@mention)
+                      <div className="px-3 py-1.5 text-[11px] font-medium text-muted-foreground flex items-center justify-between">
+                        <span>แท็กเรียกเพื่อนร่วมทีม (@mention)</span>
+                        <span className="text-[10px]">↑↓ เลือก · Enter ยืนยัน</span>
                       </div>
-                      {matchingMentionAdmins.map((adm) => (
+                      {matchingMentionAdmins.map((adm, idx) => (
                         <button
                           key={adm.id}
                           type="button"
+                          onMouseEnter={() => setMentionActiveIdx(idx)}
                           onClick={() => handleInsertMention(adm)}
-                          className="w-full text-left px-3 py-2 hover:bg-secondary/70 transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs"
+                          className={cn(
+                            'w-full text-left px-3 py-2 transition-colors cursor-pointer flex items-center justify-between gap-2 text-xs',
+                            idx === mentionActiveIdx ? 'bg-accent text-accent-foreground' : 'hover:bg-secondary/70'
+                          )}
                         >
                           <span className="font-medium text-foreground">
                             @{adm.displayName}{' '}
@@ -1445,10 +1376,10 @@ export function InboxView({
                   )}
 
                   {/* Rich Canned Responses Menu */}
-                  {!effectiveInternalMode && (showCannedMenu || currentDraft.startsWith('/')) && matchingCanned.length > 0 && (
+                  {isCannedPopoverOpen && (
                     <div className="absolute bottom-full left-3 right-3 mb-2 max-h-64 overflow-y-auto rounded-xl border border-border bg-popover shadow-lg divide-y divide-border/70 z-20">
-                      <div className="px-3 py-2 text-[11px] font-medium text-muted-foreground flex items-center justify-between">
-                        <span>ข้อความตอบกลับด่วน (แทนค่าตัวแปรลูกค้าอัตโนมัติ)</span>
+                      <div className="px-3 py-2 text-[11px] font-medium text-muted-foreground flex items-center justify-between gap-2">
+                        <span>ข้อความตอบกลับด่วน (↑↓ เลือก · Enter ยืนยัน)</span>
                         <button
                           type="button"
                           onClick={() => setShowCannedMenu(false)}
@@ -1457,7 +1388,7 @@ export function InboxView({
                           ปิด
                         </button>
                       </div>
-                      {matchingCanned.map((c) => {
+                      {matchingCanned.map((c, idx) => {
                         const previewText = applyCannedVariables(
                           c.content,
                           selectedRoom,
@@ -1468,17 +1399,23 @@ export function InboxView({
                           <button
                             key={c.id}
                             type="button"
+                            onMouseEnter={() => setCannedActiveIdx(idx)}
                             onClick={() => {
                               setCurrentDraft(previewText);
                               setCurrentPendingImage(c.imageUrl ?? null);
                               setShowCannedMenu(false);
                             }}
-                            className="w-full text-left px-3 py-2.5 hover:bg-secondary/70 transition-colors cursor-pointer flex items-start gap-2.5"
+                            className={cn(
+                              'w-full text-left px-3 py-2.5 transition-colors cursor-pointer flex items-start gap-2.5',
+                              idx === cannedActiveIdx ? 'bg-accent/80' : 'hover:bg-secondary/70'
+                            )}
                           >
                             {c.imageUrl && (
                               <img
                                 src={c.imageUrl}
                                 alt=""
+                                loading="lazy"
+                                decoding="async"
                                 className="h-9 w-9 rounded-md border border-border object-cover shrink-0 mt-0.5"
                               />
                             )}
@@ -1522,135 +1459,169 @@ export function InboxView({
                     </div>
                   )}
 
-                  {/* Voice Recording Strip OR Input Bar */}
-                  {isRecording ? (
-                    <div className="flex items-center justify-between gap-3 rounded-xl border border-red-300/80 dark:border-red-800/70 bg-red-50 dark:bg-red-950/40 px-3 py-2">
-                      <div className="flex items-center gap-2 text-xs font-medium text-red-700 dark:text-red-300">
-                        <span className="h-2.5 w-2.5 rounded-full bg-red-600 animate-pulse" />
-                        <span>กำลังอัดข้อความเสียง</span>
-                        <span className="font-mono tabular-nums font-semibold">
-                          {String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
-                          {String(recordingSeconds % 60).padStart(2, '0')}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => stopVoiceRecording(true)}
-                          className="h-8 text-xs"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                          ยกเลิก
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          onClick={() => stopVoiceRecording(false)}
-                          className="h-8 text-xs"
-                        >
-                          <Send className="h-3.5 w-3.5" />
-                          ส่งเสียง
-                        </Button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex items-end gap-1.5 sm:gap-2">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*,video/mp4,video/webm"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            handleUploadFile(file);
-                            e.target.value = '';
-                          }
-                        }}
-                      />
-
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
-                        title="แนบรูปภาพ เอกสาร PDF/Word/Excel หรือวิดีโอ (สูงสุด 10MB)"
-                        disabled={uploading}
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Paperclip className="h-4 w-4" />
-                      </Button>
-
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
-                        title="อัดข้อความเสียง (Voice Note)"
-                        disabled={uploading}
-                        onClick={startVoiceRecording}
-                      >
-                        <Mic className="h-4 w-4" />
-                      </Button>
-
-                      {!effectiveInternalMode && (
-                        <Button
-                          type="button"
-                          variant={showCannedMenu ? 'secondary' : 'outline'}
-                          size="icon"
-                          className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
-                          title="ข้อความตอบกลับด่วน"
-                          onClick={() => setShowCannedMenu((v) => !v)}
-                        >
-                          <Zap className="h-4 w-4" />
-                        </Button>
-                      )}
+                  {/* Input Bar */}
+                  <div
+                    className={cn(
+                      'rounded-xl border transition-shadow focus-within:ring-2 focus-within:ring-ring/40',
+                      effectiveInternalMode
+                        ? 'border-amber-400/70 dark:border-amber-700/70 bg-amber-50/40 dark:bg-amber-950/30'
+                        : 'border-input bg-[var(--input-bg)]'
+                    )}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.zip,audio/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          handleUploadFile(file);
+                          e.target.value = '';
+                        }
+                      }}
+                    />
 
                       <Textarea
                         value={currentDraft}
                         onChange={(e) => {
-                          const val = e.target.value;
-                          setCurrentDraft(val);
-                          if (!effectiveInternalMode) {
-                            emitTyping(val.trim().length > 0);
-                            if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
-                            typingTimerRef.current = setTimeout(() => emitTyping(false), 1800);
-                          }
+                          setCurrentDraft(e.target.value);
                         }}
                         onKeyDown={(e) => {
+                          if (isMentionPopoverOpen) {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setMentionActiveIdx((i) => (i + 1) % matchingMentionAdmins.length);
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setMentionActiveIdx((i) => (i - 1 + matchingMentionAdmins.length) % matchingMentionAdmins.length);
+                              return;
+                            }
+                            if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                              e.preventDefault();
+                              const picked = matchingMentionAdmins[mentionActiveIdx] || matchingMentionAdmins[0];
+                              if (picked) handleInsertMention(picked);
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              return;
+                            }
+                          }
+                          if (isCannedPopoverOpen) {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setCannedActiveIdx((i) => (i + 1) % matchingCanned.length);
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setCannedActiveIdx((i) => (i - 1 + matchingCanned.length) % matchingCanned.length);
+                              return;
+                            }
+                            if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                              e.preventDefault();
+                              const picked = matchingCanned[cannedActiveIdx] || matchingCanned[0];
+                              if (picked && selectedRoom) {
+                                const previewText = applyCannedVariables(
+                                  picked.content,
+                                  selectedRoom,
+                                  me,
+                                  desk.siteSettings.siteName
+                                );
+                                setCurrentDraft(previewText);
+                                setCurrentPendingImage(picked.imageUrl ?? null);
+                                setShowCannedMenu(false);
+                              }
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setShowCannedMenu(false);
+                              return;
+                            }
+                          }
                           if (e.key === 'Enter' && !e.shiftKey) {
                             e.preventDefault();
                             handleSendMessage();
                           }
                         }}
-                        rows={1}
+                        rows={2}
                         placeholder={
                           uploading
                             ? 'กำลังอัปโหลดไฟล์...'
                             : effectiveInternalMode
                               ? 'พิมพ์โน้ตภายในถึงทีมงาน... (พิมพ์ @ เพื่อเรียกเพื่อนร่วมทีม)'
-                              : `ตอบในนาม "${me.displayName}"... (พิมพ์ / เพื่อใช้ข้อความด่วน)`
+                              : `พิมพ์ข้อความตอบในนาม "${me.displayName}"... (พิมพ์ / เพื่อใช้ตอบด่วน)`
                         }
-                        className="min-h-[40px] sm:min-h-[38px] max-h-28 resize-none py-2 text-sm"
+                        className="min-h-[48px] max-h-32 resize-none border-0 bg-transparent px-3 py-2.5 text-sm shadow-none focus-visible:ring-0"
                       />
 
-                      <Button
-                        type="button"
-                        onClick={() => handleSendMessage()}
-                        disabled={(!currentDraft.trim() && !currentPendingImage) || uploading}
-                        className="h-10 sm:h-9 px-3.5 sm:px-4 shrink-0"
-                      >
-                        {effectiveInternalMode ? (
-                          <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                        ) : (
-                          <Send className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                        )}
-                        <span className="hidden sm:inline">{effectiveInternalMode ? 'บันทึกโน้ต' : 'ส่ง'}</span>
-                      </Button>
+                      {/* Tier 2: Single-Row Labeled Thai Action Toolbar + Compact Send */}
+                      <div className="flex items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 sm:py-2 border-t border-border/70">
+                        <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
+                          <button
+                            type="button"
+                            disabled={uploading}
+                            onClick={() => fileInputRef.current?.click()}
+                            title="แนบรูปภาพ หรือเอกสาร PDF/Word/Excel/ZIP (สูงสุด 5MB)"
+                            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-border bg-card hover:bg-secondary text-xs font-medium text-foreground transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                          >
+                            <Paperclip className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            <span>แนบรูป/ไฟล์</span>
+                          </button>
+
+                          {!effectiveInternalMode && (
+                            <button
+                              type="button"
+                              onClick={() => setShowCannedMenu((v) => !v)}
+                              title="เลือกข้อความตอบกลับด่วน หรือพิมพ์ / ในช่องข้อความ"
+                              className={cn(
+                                'inline-flex items-center gap-1 sm:gap-1.5 h-8 px-2 sm:px-2.5 rounded-lg border text-[11px] sm:text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                                showCannedMenu
+                                  ? 'border-primary/40 bg-accent text-accent-foreground'
+                                  : 'border-border bg-card hover:bg-secondary text-foreground'
+                              )}
+                            >
+                              <Zap className="h-3.5 w-3.5 text-primary shrink-0" />
+                              <span>ตอบด่วน</span>
+                              <span className="hidden sm:inline font-mono text-[10.5px] text-muted-foreground">(/)</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="hidden lg:inline text-[11px] text-muted-foreground select-none whitespace-nowrap">
+                            Enter ส่ง · Shift+Enter ขึ้นบรรทัด
+                          </span>
+                          <Button
+                            type="button"
+                            onClick={() => handleSendMessage()}
+                            disabled={(!currentDraft.trim() && !currentPendingImage) || uploading}
+                            className={cn(
+                              'h-8 px-2.5 sm:px-3.5 shrink-0 text-xs gap-1.5',
+                              effectiveInternalMode && 'bg-amber-600 hover:bg-amber-700 text-white'
+                            )}
+                          >
+                            {effectiveInternalMode ? (
+                              <Lock className="h-3.5 w-3.5" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" />
+                            )}
+                            {effectiveInternalMode ? (
+                              <>
+                                <span className="sm:hidden">บันทึก</span>
+                                <span className="hidden sm:inline">บันทึกโน้ต</span>
+                              </>
+                            ) : (
+                              <span>ส่ง</span>
+                            )}
+                          </Button>
+                        </div>
+                      </div>
                     </div>
-                  )}
                 </>
               )}
             </div>
@@ -1658,10 +1629,31 @@ export function InboxView({
         )}
       </section>
 
-      {/* Right Pane (Desktop >= xl) */}
+      {/* Right Pane (Desktop >= 2xl) */}
       {!compactMode && (
-        <aside className="hidden xl:flex flex-col min-h-0 border-l border-border bg-card overflow-y-auto">
-          {renderCustomerContextContent()}
+        <aside className="hidden 2xl:flex flex-col min-h-0 min-w-0 border-l border-border bg-card overflow-y-auto">
+          <CustomerContextPane
+            selectedRoom={selectedRoom}
+            isSelectedPinned={isSelectedPinned}
+            isSelectedMuted={isSelectedMuted}
+            compactMode={compactMode}
+            canTransfer={canTransfer}
+            canManageTags={canManageTags}
+            slaWarnMs={slaWarnMs}
+            slaBreachMs={slaBreachMs}
+            tags={desk.tags}
+            pastRooms={pastRooms}
+            handoffLogs={handoffLogs}
+            onToggleMute={desk.toggleMuteRoom}
+            onTogglePin={desk.togglePinRoom}
+            onAccept={handleAccept}
+            onOpenHandoff={openHandoffDialog}
+            onOpenResolve={handleOpenResolveFromContext}
+            onToggleTag={handleToggleTag}
+            onOpenEditCustomer={canEditCustomers ? () => openContactEditor() : undefined}
+            onSendLineContactForm={handleSendLineContactForm}
+            sendingLineForm={sendingLineForm}
+          />
         </aside>
       )}
 
@@ -1687,7 +1679,30 @@ export function InboxView({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto pb-6">{renderCustomerContextContent()}</div>
+            <div className="flex-1 overflow-y-auto pb-6">
+              <CustomerContextPane
+                selectedRoom={selectedRoom}
+                isSelectedPinned={isSelectedPinned}
+                isSelectedMuted={isSelectedMuted}
+                compactMode={compactMode}
+                canTransfer={canTransfer}
+                canManageTags={canManageTags}
+                slaWarnMs={slaWarnMs}
+                slaBreachMs={slaBreachMs}
+                tags={desk.tags}
+                pastRooms={pastRooms}
+                handoffLogs={handoffLogs}
+                onToggleMute={desk.toggleMuteRoom}
+                onTogglePin={desk.togglePinRoom}
+                onAccept={handleAccept}
+                onOpenHandoff={openHandoffDialog}
+                onOpenResolve={handleOpenResolveFromContext}
+                onToggleTag={handleToggleTag}
+                onOpenEditCustomer={() => openContactEditor()}
+                onSendLineContactForm={handleSendLineContactForm}
+                sendingLineForm={sendingLineForm}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -1747,17 +1762,121 @@ export function InboxView({
         </form>
       </Dialog>
 
+      {/* Confirm Resolve Room Dialog */}
+      <Dialog
+        open={resolveConfirmOpen}
+        onClose={() => setResolveConfirmOpen(false)}
+        title="ยืนยันปิดเคสการสนทนา"
+        description="เมื่อปิดเคสแล้ว ลูกค้าจะเห็นแบบสอบถามประเมินความพึงพอใจ และไม่สามารถพิมพ์ต่อในรอบเดิมได้"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-foreground">
+            ต้องการปิดเคสของ <span className="font-semibold">{selectedRoom?.customer?.fullName || 'ลูกค้า'}</span> ใช่หรือไม่?
+          </p>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="outline" size="sm" onClick={() => setResolveConfirmOpen(false)}>
+              ยกเลิก
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                setResolveConfirmOpen(false);
+                void handleResolve();
+              }}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              ยืนยันปิดเคส
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+
+      {/* 1-Click Bubble Tagging & Quick Customer Profile Edit Dialog */}
+      <Dialog
+        open={contactEditOpen}
+        onClose={() => !savingContact && setContactEditOpen(false)}
+        title={contactEditTitle}
+        description="ตรวจสอบหรือตัดคำเกินก่อนกดยืนยัน ข้อมูลจะอัปเดตเข้าหน้ารายชื่อลูกค้าและไฟล์ Export ทันที"
+      >
+        <form onSubmit={handleConfirmContactModal} className="space-y-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">ชื่อจริง *</label>
+              <Input
+                value={contactFirstName}
+                onChange={(e) => setContactFirstName(e.target.value)}
+                placeholder="เช่น สมชาย"
+                maxLength={80}
+                required
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-foreground">นามสกุล</label>
+              <Input
+                value={contactLastName}
+                onChange={(e) => setContactLastName(e.target.value)}
+                placeholder="เช่น ใจดี"
+                maxLength={80}
+              />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">
+              เบอร์โทรศัพท์ {selectedRoom?.customer?.channelType === 'line' ? '(ไม่บังคับ)' : '*'}
+            </label>
+            <Input
+              value={contactPhone}
+              onChange={(e) => setContactPhone(e.target.value)}
+              placeholder="เช่น 081-234-5678"
+              maxLength={40}
+              required={selectedRoom?.customer?.channelType !== 'line'}
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-foreground">รายละเอียด / โน้ตลูกค้า</label>
+            <Textarea
+              value={contactNotes}
+              onChange={(e) => setContactNotes(e.target.value)}
+              rows={3}
+              maxLength={2000}
+              placeholder="ที่อยู่จัดส่ง เลขคำสั่งซื้อ หรือบันทึกเพิ่มเติม"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="outline" onClick={() => setContactEditOpen(false)} disabled={savingContact}>
+              ยกเลิก
+            </Button>
+            <Button type="submit" disabled={savingContact}>
+              {savingContact ? 'กำลังบันทึก...' : 'ยืนยันบันทึกข้อมูล'}
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+
       {/* Lightbox */}
       {lightboxUrl && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 cursor-zoom-out"
+          role="dialog"
+          aria-modal="true"
+          aria-label="ภาพขยาย"
           onClick={() => setLightboxUrl(null)}
         >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="fixed top-4 right-4 h-10 w-10 rounded-full bg-black/70 text-white hover:bg-black inline-flex items-center justify-center cursor-pointer border border-white/20"
+            aria-label="ปิดภาพขยาย"
+          >
+            <X className="h-5 w-5" />
+          </button>
           <img
             src={lightboxUrl}
             alt="ภาพขยาย"
             referrerPolicy="no-referrer"
-            className="max-h-[88vh] max-w-[92vw] rounded-xl object-contain"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88dvh] max-w-[92vw] rounded-xl object-contain cursor-default"
           />
         </div>
       )}

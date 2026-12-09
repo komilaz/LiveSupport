@@ -6,6 +6,7 @@
 let sharedCtx: AudioContext | null = null;
 let audioUnlocked = false;
 let unlockListenersInstalled = false;
+let lastChimeAt = 0;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -64,9 +65,8 @@ export function installBrowserAudioUnlock(): () => void {
 
   const handleGesture = () => {
     unlockBrowserAudio();
-    if (audioUnlocked) {
-      cleanup();
-    }
+    // Always detach listeners after first real user gesture (even while ctx.resume() is resolving asynchronously)
+    cleanup();
   };
 
   const cleanup = () => {
@@ -162,15 +162,24 @@ export function playQueueChime(variant: 'queue' | 'handoff' | 'message' = 'queue
     });
   };
 
+  // Throttle rapid back-to-back chimes (minimum 250ms spacing)
+  const nowMs = Date.now();
+  if (nowMs - lastChimeAt < 250) return;
+  lastChimeAt = nowMs;
+
+  // If suspended (e.g. first click on "ทดสอบเสียง"), resume first and then play once running
   if (ctx.state === 'suspended') {
     ctx
       .resume()
       .then(() => {
-        audioUnlocked = true;
-        trigger();
+        if (ctx.state === 'running') {
+          audioUnlocked = true;
+          trigger();
+        }
       })
       .catch(() => {});
-  } else {
-    trigger();
+    return;
   }
+
+  trigger();
 }

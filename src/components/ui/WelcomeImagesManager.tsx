@@ -1,11 +1,12 @@
 import { ArrowLeft, ArrowRight, GripVertical, ImagePlus, Trash2, UploadCloud } from 'lucide-react';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { cn } from '../../lib/utils.ts';
 
 interface WelcomeImagesManagerProps {
   images: string[];
   onChange: (nextImages: string[]) => void;
+  authFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   maxImages?: number;
   label?: string;
   helperText?: string;
@@ -15,6 +16,7 @@ interface WelcomeImagesManagerProps {
 export function WelcomeImagesManager({
   images,
   onChange,
+  authFetch,
   maxImages = 10,
   label = 'รูปภาพต้อนรับ / โปรโมชั่น (รองรับหลายรูป · ลากวางเพื่ออัปโหลดและจัดเรียง)',
   helperText,
@@ -25,6 +27,10 @@ export function WelcomeImagesManager({
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [overIndex, setOverIndex] = useState<number | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const imagesRef = useRef<string[]>(images);
+  useEffect(() => {
+    imagesRef.current = images;
+  }, [images]);
 
   const uploadFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) =>
@@ -35,7 +41,7 @@ export function WelcomeImagesManager({
       return;
     }
 
-    const remaining = maxImages - images.length;
+    const remaining = maxImages - imagesRef.current.length;
     if (remaining <= 0) {
       toast.error(`อัปโหลดได้สูงสุด ${maxImages} รูปภาพ`);
       return;
@@ -52,7 +58,15 @@ export function WelcomeImagesManager({
       for (const file of batch) {
         const fd = new FormData();
         fd.append('file', file);
-        const res = await fetch('/api/uploads', { method: 'POST', body: fd });
+        fd.append('purpose', 'branding');
+        const res = authFetch
+          ? await authFetch('/api/uploads', { method: 'POST', body: fd })
+          : await fetch('/api/uploads', {
+              method: 'POST',
+              body: fd,
+              credentials: 'same-origin',
+              headers: { 'X-Requested-With': 'ZZChat' },
+            });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           toast.error(`${file.name}: ${data.error || 'อัปโหลดไม่สำเร็จ'}`);
@@ -63,7 +77,9 @@ export function WelcomeImagesManager({
         }
       }
       if (uploadedUrls.length > 0) {
-        onChange([...images, ...uploadedUrls]);
+        const merged = [...imagesRef.current, ...uploadedUrls].slice(0, maxImages);
+        imagesRef.current = merged;
+        onChange(merged);
         toast.success(`อัปโหลดรูปภาพเพิ่ม ${uploadedUrls.length} รูปแล้ว${uploadToastSuffix}`);
       }
     } finally {
@@ -165,7 +181,7 @@ export function WelcomeImagesManager({
                 : 'ลากไฟล์รูปภาพมาวางที่นี่ หรือแตะเพื่อเลือกหลายรูป'}
           </div>
           <div className="text-[11px] text-muted-foreground">
-            รองรับ PNG, JPG, WebP, GIF สูงสุดรูปละ 5 MB (จัดเรียงลำดับส่งได้สูงสุด {maxImages} รูป)
+            รองรับ PNG, JPG, WebP, GIF สูงสุดรูปละ 10 MB (จัดเรียงลำดับส่งได้สูงสุด {maxImages} รูป)
           </div>
         </div>
       </div>
@@ -177,7 +193,7 @@ export function WelcomeImagesManager({
             {helperText ||
               `ลากรูปภาพเพื่อสลับลำดับการส่ง หรือกดลูกศรซ้าย/ขวาบนมือถือ (ระบบจะส่งเรียงตามลำดับ 1 → ${images.length})`}
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
             {images.map((url, idx) => {
               const isDragging = dragIndex === idx;
               const isOver = overIndex === idx && dragIndex !== null && dragIndex !== idx;
@@ -227,7 +243,7 @@ export function WelcomeImagesManager({
                           e.stopPropagation();
                           moveItem(idx, idx - 1);
                         }}
-                        className="h-7 w-7 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-30 cursor-pointer"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-30 cursor-pointer"
                         title="เลื่อนไปก่อนหน้า"
                         aria-label="เลื่อนลำดับไปก่อนหน้า"
                       >
@@ -240,7 +256,7 @@ export function WelcomeImagesManager({
                           e.stopPropagation();
                           moveItem(idx, idx + 1);
                         }}
-                        className="h-7 w-7 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-30 cursor-pointer"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-30 cursor-pointer"
                         title="เลื่อนไปลำดับถัดไป"
                         aria-label="เลื่อนลำดับไปถัดไป"
                       >
@@ -252,7 +268,7 @@ export function WelcomeImagesManager({
                           e.stopPropagation();
                           removeItem(idx);
                         }}
-                        className="h-7 w-7 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive cursor-pointer"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive cursor-pointer"
                         title="ลบรูปนี้"
                         aria-label="ลบรูปภาพนี้"
                       >

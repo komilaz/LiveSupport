@@ -34,13 +34,39 @@ function mixHex(hexA: string, hexB: string, weightA: number): string {
   return rgbToHex(r1 * w + r2 * (1 - w), g1 * w + g2 * (1 - w), b1 * w + b2 * (1 - w));
 }
 
-export function getContrastForeground(hex: string): '#ffffff' | '#0f172a' {
+function relativeLuminance(hex: string): number {
   const [r, g, b] = hexToRgb(hex).map((c) => {
     const s = c / 255;
     return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   });
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return luminance > 0.42 ? '#0f172a' : '#ffffff';
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const bright = Math.max(l1, l2);
+  const dark = Math.min(l1, l2);
+  return (bright + 0.05) / (dark + 0.05);
+}
+
+// WCAG 2.1 contrast-maximizing foreground selection (#ffffff vs #172030)
+export function getContrastForeground(hex: string): '#ffffff' | '#172030' {
+  const whiteRatio = contrastRatio(hex, '#ffffff');
+  const darkRatio = contrastRatio(hex, '#172030');
+  return whiteRatio >= darkRatio ? '#ffffff' : '#172030';
+}
+
+// Adjusts a custom badge hex so white text meets WCAG AA (>= 4.5:1) when used as solid badge/button
+export function getAccessibleSolidColor(hex: string, fallback = '#058B3E'): string {
+  const normalized = normalizeHexColor(hex, fallback);
+  if (contrastRatio(normalized, '#ffffff') >= 4.5) return normalized;
+  let candidate = normalized;
+  for (let i = 0; i < 6; i++) {
+    candidate = mixHex(candidate, '#0f172a', 0.82);
+    if (contrastRatio(candidate, '#ffffff') >= 4.5) return candidate;
+  }
+  return candidate;
 }
 
 function isSafeLogoHref(url: string | null | undefined): url is string {
@@ -77,19 +103,37 @@ export function applySiteBranding(settings: SiteSettings, theme: 'light' | 'dark
   const primary = normalizeHexColor(settings.primaryColor, DEFAULT_SITE_SETTINGS.primaryColor);
   const siteName = (settings.siteName || DEFAULT_SITE_SETTINGS.siteName).trim() || DEFAULT_SITE_SETTINGS.siteName;
 
+  // Enforce legible brand contrast on both Option A Light (#F9FAFC) and Dark (#1B2230) surfaces
+  let effectivePrimary = primary;
+  if (theme === 'dark') {
+    if (contrastRatio(effectivePrimary, '#1b2230') < 3.4) {
+      effectivePrimary = mixHex(effectivePrimary, '#ffffff', 0.72);
+    }
+    if (contrastRatio(effectivePrimary, '#1b2230') < 3.4) {
+      effectivePrimary = mixHex(effectivePrimary, '#ffffff', 0.65);
+    }
+  } else {
+    if (contrastRatio(effectivePrimary, '#f9fafc') < 3.4) {
+      effectivePrimary = mixHex(effectivePrimary, '#172030', 0.72);
+    }
+    if (contrastRatio(effectivePrimary, '#f9fafc') < 3.4) {
+      effectivePrimary = mixHex(effectivePrimary, '#172030', 0.65);
+    }
+  }
+
   const root = document.documentElement;
-  const activeForeground = getContrastForeground(primary);
+  const activeForeground = getContrastForeground(effectivePrimary);
 
-  const accentBg = theme === 'dark' ? mixHex(primary, '#111622', 0.22) : mixHex(primary, '#ffffff', 0.11);
-  const accentFg = theme === 'dark' ? mixHex(primary, '#ffffff', 0.45) : mixHex(primary, '#0f172a', 0.72);
+  const accentBg = theme === 'dark' ? mixHex(effectivePrimary, '#1b2230', 0.22) : mixHex(effectivePrimary, '#f9fafc', 0.13);
+  const accentFg = theme === 'dark' ? mixHex(effectivePrimary, '#e6edf7', 0.42) : mixHex(effectivePrimary, '#172030', 0.68);
 
-  root.style.setProperty('--primary', primary);
+  root.style.setProperty('--primary', effectivePrimary);
   root.style.setProperty('--primary-foreground', activeForeground);
-  root.style.setProperty('--ring', primary);
+  root.style.setProperty('--ring', effectivePrimary);
   root.style.setProperty('--accent', accentBg);
   root.style.setProperty('--accent-foreground', accentFg);
-  root.style.setProperty('--brand-primary', primary);
-  root.style.setProperty('--brand-secondary', primary);
+  root.style.setProperty('--brand-primary', effectivePrimary);
+  root.style.setProperty('--brand-secondary', effectivePrimary);
 
   document.title = `${siteName} — Live Support`;
 

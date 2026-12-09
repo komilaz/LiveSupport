@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowUpRight, Check, Download, FileSpreadsheet, Lock, Paperclip, Phone, Search, Tag as TagIcon, Users } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Check, Download, FileSpreadsheet, FileText, Lock, Paperclip, Pencil, Phone, Plus, Search, Tag as TagIcon, Users, X } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
@@ -13,15 +13,18 @@ import {
 } from '../../shared/types.ts';
 import { Button } from '../ui/button.tsx';
 import { Dialog } from '../ui/dialog.tsx';
-import { Input, Select } from '../ui/input.tsx';
+import { Input, Select, Textarea } from '../ui/input.tsx';
+import { ChannelBadge } from './inbox/InboxPanes.tsx';
 
-const EXPORT_FIELDS_STORAGE_KEY = 'edgedesk_customer_export_fields_v1';
+const EXPORT_FIELDS_STORAGE_KEY = 'zzchat_customer_export_fields_v1';
 
 function loadSavedExportFields(): CustomerExportField[] {
   const validKeys = new Set(CUSTOMER_EXPORT_COLUMNS.map((c) => c.key));
   const defaults = CUSTOMER_EXPORT_COLUMNS.filter((c) => c.defaultSelected).map((c) => c.key);
   try {
-    const raw = localStorage.getItem(EXPORT_FIELDS_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(EXPORT_FIELDS_STORAGE_KEY) ||
+      localStorage.getItem('edgedesk_customer_export_fields_v1');
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return defaults;
@@ -42,7 +45,17 @@ function formatAttachmentSize(bytes: number | null | undefined): string {
 interface CustomersViewProps {
   desk: LiveDeskState;
   onOpenInInbox: (roomId: string) => void;
+  isActive?: boolean;
 }
+
+interface CustomerHistoryDetail {
+  customer: Customer;
+  pastRooms: Array<{ id: string; categoryName: string; status: RoomStatus; createdAt: number; resolvedAt: number | null }>;
+  messages: ChatMessage[];
+}
+
+const MAX_DETAIL_CACHE = 30;
+const STALE_TTL_MS = 15_000;
 
 const STATUS_LABEL: Record<RoomStatus, string> = {
   queued: 'รอรับแชต',
@@ -50,83 +63,356 @@ const STATUS_LABEL: Record<RoomStatus, string> = {
   resolved: 'ปิดเคสแล้ว',
 };
 
-export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
+export function CustomersView({ desk, onOpenInInbox, isActive = true }: CustomersViewProps) {
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [channelFilter, setChannelFilter] = useState('all');
   const [tagId, setTagId] = useState('all');
   const [categoryId, setCategoryId] = useState('all');
   const [customers, setCustomers] = useState<CustomerDirectoryItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [exporting, setExporting] = useState<'csv' | 'xlsx' | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<boolean>(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [exportFormat, setExportFormat] = useState<'csv' | 'xlsx'>('xlsx');
   const [selectedExportFields, setSelectedExportFields] = useState<CustomerExportField[]>(loadSavedExportFields);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<{
-    customer: Customer;
-    pastRooms: Array<{ id: string; categoryName: string; status: RoomStatus; createdAt: number; resolvedAt: number | null }>;
-    messages: ChatMessage[];
-  } | null>(null);
+  const [detail, setDetail] = useState<CustomerHistoryDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const latestCustomerReqRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const listCacheRef = useRef<Map<string, { items: CustomerDirectoryItem[]; fetchedAt: number }>>(new Map());
+  const detailCacheRef = useRef<Map<string, { data: CustomerHistoryDetail; fetchedAt: number }>>(new Map());
+  const wasActiveRef = useRef(isActive);
+
+  // Edit customer profile modal state
+  const [editOpen, setEditOpen] = useState(false);
+  const [editFirstName, setEditFirstName] = useState('');
+  const [editLastName, setEditLastName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [savingCustomer, setSavingCustomer] = useState(false);
+
+  // Quick create tag inline state
+  const [quickTagOpen, setQuickTagOpen] = useState(false);
+  const [quickTagName, setQuickTagName] = useState('');
+  const [creatingTag, setCreatingTag] = useState(false);
+
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxUrl(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxUrl]);
 
   const canExport = canDo(desk.currentAdmin, 'canExportCustomers');
   const canManageTags = canDo(desk.currentAdmin, 'canManageTags');
 
-  const fetchList = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (query.trim()) params.set('q', query.trim());
-      if (tagId !== 'all') params.set('tagId', tagId);
-      if (categoryId !== 'all') params.set('categoryId', categoryId);
-      const res = await desk.authFetch(`/api/customers?${params.toString()}`);
-      if (res.ok) {
-        setCustomers(await res.json());
-      }
-    } finally {
-      setLoading(false);
+  // Debounce ONLY the free-text search input (0 ms delay on initial mount and dropdown changes)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) return;
+    const id = setTimeout(() => setDebouncedQuery(trimmed), 180);
+    return () => clearTimeout(id);
+  }, [query, debouncedQuery]);
+
+  const setCachedDetail = useCallback((custId: string, data: CustomerHistoryDetail) => {
+    const cache = detailCacheRef.current;
+    if (cache.has(custId)) cache.delete(custId);
+    cache.set(custId, { data, fetchedAt: Date.now() });
+    if (cache.size > MAX_DETAIL_CACHE) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
     }
-  }, [desk.authFetch, query, tagId, categoryId]);
+  }, []);
+
+  const fetchList = useCallback(
+    async (options?: { silent?: boolean; force?: boolean }) => {
+      const cacheKey = `${debouncedQuery}|${tagId}|${categoryId}|${channelFilter}`;
+      const cached = listCacheRef.current.get(cacheKey);
+      const now = Date.now();
+
+      if (cached) {
+        setCustomers(cached.items);
+        setLoading(false);
+        if (!options?.force && now - cached.fetchedAt < STALE_TTL_MS) {
+          return;
+        }
+      } else if (!options?.silent) {
+        setLoading(true);
+      }
+
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+
+      try {
+        setListError(null);
+        const params = new URLSearchParams();
+        if (debouncedQuery) params.set('q', debouncedQuery);
+        if (tagId !== 'all') params.set('tagId', tagId);
+        if (categoryId !== 'all') params.set('categoryId', categoryId);
+        if (channelFilter !== 'all') params.set('channel', channelFilter);
+        const res = await desk.authFetch(`/api/customers?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (res.ok) {
+          const items = (await res.json()) as CustomerDirectoryItem[];
+          listCacheRef.current.set(cacheKey, { items, fetchedAt: Date.now() });
+          setCustomers(items);
+        } else if (!cached) {
+          const err = await res.json().catch(() => ({}));
+          setListError(err.error || 'โหลดรายชื่อลูกค้าไม่สำเร็จ');
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        if (!cached) {
+          setListError('ไม่สามารถเชื่อมต่อเพื่อโหลดรายชื่อลูกค้าได้ กรุณาลองใหม่');
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [desk.authFetch, debouncedQuery, tagId, categoryId, channelFilter]
+  );
 
   useEffect(() => {
-    const id = setTimeout(fetchList, 180);
-    return () => clearTimeout(id);
+    void fetchList();
   }, [fetchList]);
 
-  const openCustomer = async (custId: string) => {
+  // Revalidate list & open detail when returning to Customers tab after being hidden (keeps Keep-Alive cache fresh)
+  useEffect(() => {
+    if (isActive && !wasActiveRef.current) {
+      listCacheRef.current.clear();
+      detailCacheRef.current.clear();
+      void fetchList({ silent: true, force: true });
+      if (selectedId) {
+        void openCustomer(selectedId, { force: true });
+      }
+    }
+    wasActiveRef.current = isActive;
+  }, [isActive, fetchList, selectedId]);
+
+  useEffect(() => {
+    return () => {
+      listAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+    };
+  }, []);
+
+  const openCustomer = async (custId: string, options?: { force?: boolean }) => {
     const reqId = ++latestCustomerReqRef.current;
     setSelectedId(custId);
-    setLoadingDetail(true);
-    try {
-      const res = await desk.authFetch(`/api/customers/${encodeURIComponent(custId)}/history`);
-      if (reqId !== latestCustomerReqRef.current) return;
-      if (res.ok) {
-        setDetail(await res.json());
-      } else {
-        const err = await res.json().catch(() => ({}));
-        toast.error(err.error || 'โหลดประวัติลูกค้าไม่สำเร็จ');
+    setDetailError(null);
+
+    const cached = detailCacheRef.current.get(custId);
+    const now = Date.now();
+    if (cached) {
+      setDetail(cached.data);
+      setLoadingDetail(false);
+      if (!options?.force && now - cached.fetchedAt < STALE_TTL_MS) {
+        return;
       }
-    } catch {
-      if (reqId === latestCustomerReqRef.current) {
-        toast.error('ไม่สามารถโหลดประวัติลูกค้าได้ กรุณาลองใหม่');
+    } else {
+      setDetail(null);
+      setLoadingDetail(true);
+    }
+
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
+
+    try {
+      const res = await desk.authFetch(`/api/customers/${encodeURIComponent(custId)}/history`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || reqId !== latestCustomerReqRef.current) return;
+      if (res.ok) {
+        const parsed = (await res.json().catch(() => null)) as CustomerHistoryDetail | null;
+        if (parsed) {
+          setCachedDetail(custId, parsed);
+          setDetail(parsed);
+        } else if (!cached) {
+          setDetailError('ข้อมูลประวัติลูกค้าไม่ถูกต้อง');
+          toast.error('โหลดประวัติลูกค้าไม่สำเร็จ');
+        }
+      } else if (!cached) {
+        const err = await res.json().catch(() => ({}));
+        const msg = err.error || 'โหลดประวัติลูกค้าไม่สำเร็จ';
+        setDetailError(msg);
+        toast.error(msg);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      if (reqId === latestCustomerReqRef.current && !cached) {
+        const msg = 'ไม่สามารถโหลดประวัติลูกค้าได้ กรุณาลองใหม่';
+        setDetailError(msg);
+        toast.error(msg);
       }
     } finally {
-      if (reqId === latestCustomerReqRef.current) {
+      if (!controller.signal.aborted && reqId === latestCustomerReqRef.current) {
         setLoadingDetail(false);
       }
     }
   };
 
+  const applyCustomerTagsLocally = (customerId: string, nextTags: Customer['tags']) => {
+    setDetail((prev) => {
+      if (!prev || prev.customer.id !== customerId) return prev;
+      const updated: CustomerHistoryDetail = { ...prev, customer: { ...prev.customer, tags: nextTags } };
+      setCachedDetail(customerId, updated);
+      return updated;
+    });
+    setCustomers((prev) => {
+      const next = prev.map((c) => (c.id === customerId ? { ...c, tags: nextTags } : c));
+      const cacheKey = `${debouncedQuery}|${tagId}|${categoryId}|${channelFilter}`;
+      const existingCache = listCacheRef.current.get(cacheKey);
+      if (existingCache) {
+        listCacheRef.current.set(cacheKey, { items: next, fetchedAt: existingCache.fetchedAt });
+      }
+      return next;
+    });
+  };
+
   const handleToggleTagOnCustomer = async (tId: string) => {
     if (!detail || !canManageTags) return;
-    const exists = detail.customer.tags.some((t) => t.id === tId);
-    const nextIds = exists
-      ? detail.customer.tags.filter((t) => t.id !== tId).map((t) => t.id)
-      : [...detail.customer.tags.map((t) => t.id), tId];
-    await desk.updateCustomerTags(detail.customer.id, nextIds);
-    await Promise.all([openCustomer(detail.customer.id), fetchList()]);
+    const customerId = detail.customer.id;
+    const prevTags = detail.customer.tags;
+    const exists = prevTags.some((t) => t.id === tId);
+    const nextTags = exists
+      ? prevTags.filter((t) => t.id !== tId)
+      : [...prevTags, ...desk.tags.filter((t) => t.id === tId)];
+    const nextIds = nextTags.map((t) => t.id);
+
+    // Optimistic UI update — instant feedback without waiting for 3 sequential fetches
+    applyCustomerTagsLocally(customerId, nextTags);
+
+    const updatedTags = await desk.updateCustomerTags(customerId, nextIds);
+    if (updatedTags) {
+      applyCustomerTagsLocally(customerId, updatedTags);
+      // Invalidate filtered tag caches if a tag filter is active
+      if (tagId !== 'all') {
+        void fetchList({ silent: true, force: true });
+      }
+    } else {
+      // Revert optimistic update on error
+      applyCustomerTagsLocally(customerId, prevTags);
+    }
+  };
+
+  const openEditModal = () => {
+    if (!detail) return;
+    setEditFirstName(detail.customer.firstName || '');
+    setEditLastName(detail.customer.lastName || '');
+    setEditPhone(detail.customer.phone || '');
+    setEditNotes(detail.customer.notes || '');
+    setEditOpen(true);
+  };
+
+  const handleSaveCustomerProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    const isLine = detail.customer.channelType === 'line';
+    if (!editFirstName.trim() || (!isLine && !editPhone.trim())) {
+      toast.error(isLine ? 'กรุณาระบุชื่อลูกค้า' : 'กรุณาระบุชื่อและเบอร์โทรศัพท์ของลูกค้า');
+      return;
+    }
+    setSavingCustomer(true);
+    try {
+      const res = await desk.authFetch(`/api/customers/${encodeURIComponent(detail.customer.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          firstName: editFirstName.trim(),
+          lastName: editLastName.trim(),
+          phone: editPhone.trim(),
+          notes: editNotes.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'บันทึกข้อมูลลูกค้าไม่สำเร็จ');
+        return;
+      }
+      if (data.customer) {
+        const updatedCustomer = data.customer as Customer;
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, customer: updatedCustomer };
+          setCachedDetail(updatedCustomer.id, next);
+          return next;
+        });
+        setCustomers((prev) =>
+          prev.map((c) =>
+            c.id === updatedCustomer.id
+              ? {
+                  ...c,
+                  firstName: updatedCustomer.firstName,
+                  lastName: updatedCustomer.lastName,
+                  fullName: updatedCustomer.fullName,
+                  phone: updatedCustomer.phone,
+                  notes: updatedCustomer.notes,
+                }
+              : c
+          )
+        );
+      }
+      setEditOpen(false);
+      listCacheRef.current.clear();
+      void fetchList({ silent: true, force: true });
+      toast.success('บันทึกข้อมูลลูกค้าเรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถบันทึกข้อมูลลูกค้าได้ กรุณาลองใหม่');
+    } finally {
+      setSavingCustomer(false);
+    }
+  };
+
+  const handleQuickCreateTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageTags || !quickTagName.trim()) return;
+    setCreatingTag(true);
+    try {
+      const res = await desk.authFetch('/api/tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: quickTagName.trim(), color: '#4F46E5' }),
+      });
+      const created = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(created.error || 'สร้างแท็กไม่สำเร็จ');
+        return;
+      }
+      setQuickTagName('');
+      setQuickTagOpen(false);
+      if (!desk.connected) {
+        await desk.refreshTags();
+      }
+      if (detail && created.id) {
+        const nextTags = [...detail.customer.tags, created];
+        applyCustomerTagsLocally(detail.customer.id, nextTags);
+        const updatedTags = await desk.updateCustomerTags(
+          detail.customer.id,
+          nextTags.map((t) => t.id)
+        );
+        if (updatedTags) {
+          applyCustomerTagsLocally(detail.customer.id, updatedTags);
+        }
+      }
+      toast.success('สร้างและติดแท็กให้ลูกค้าเรียบร้อยแล้ว');
+    } catch {
+      toast.error('ไม่สามารถสร้างแท็กได้ กรุณาลองใหม่');
+    } finally {
+      setCreatingTag(false);
+    }
   };
 
   const updateExportFields = (next: CustomerExportField[]) => {
@@ -146,29 +432,25 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
     updateExportFields(next);
   };
 
-  const openExportDialog = (format: 'csv' | 'xlsx') => {
-    setExportFormat(format);
-    setExportDialogOpen(true);
-  };
-
-  const handleExport = async (format: 'csv' | 'xlsx') => {
+  const handleExport = async () => {
     if (!canExport) return;
     if (selectedExportFields.length === 0) {
       toast.error('กรุณาเลือกข้อมูลอย่างน้อย 1 คอลัมน์ก่อนส่งออก');
       return;
     }
-    setExporting(format);
+    setExporting(true);
     try {
       const orderedFields = CUSTOMER_EXPORT_COLUMNS.map((c) => c.key).filter((k) =>
         selectedExportFields.includes(k)
       );
       const params = new URLSearchParams({
-        format,
+        format: 'csv',
         fields: orderedFields.join(','),
       });
       if (query.trim()) params.set('q', query.trim());
       if (tagId !== 'all') params.set('tagId', tagId);
       if (categoryId !== 'all') params.set('categoryId', categoryId);
+      if (channelFilter !== 'all') params.set('channel', channelFilter);
       const res = await desk.authFetch(`/api/customers/export?${params.toString()}`);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -179,19 +461,17 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
       const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 10);
       a.href = url;
-      a.download = `zzchat-customers-${stamp}.${format}`;
+      a.download = `zzchat-customers-${stamp}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       setExportDialogOpen(false);
-      toast.success(
-        `ส่งออกรายชื่อลูกค้า (${orderedFields.length} คอลัมน์) เป็นไฟล์ .${format.toUpperCase()} เรียบร้อยแล้ว`
-      );
+      toast.success(`ส่งออกรายชื่อลูกค้า (${orderedFields.length} คอลัมน์) เป็นไฟล์ .CSV เรียบร้อยแล้ว`);
     } catch (err: any) {
       toast.error(err.message || 'ส่งออกไฟล์ไม่สำเร็จ');
     } finally {
-      setExporting(null);
+      setExporting(false);
     }
   };
 
@@ -200,12 +480,12 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
   return (
     <div className="flex flex-col h-full min-h-0 space-y-4">
       {/* Header & Filters */}
-      <div className={cn('space-y-3 shrink-0', selectedId ? 'hidden lg:block' : 'block')}>
+      <div className={cn('space-y-3 shrink-0', selectedId ? 'hidden 2xl:block' : 'block')}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-lg font-semibold tracking-tight text-foreground">รายชื่อลูกค้าและประวัติแชท</h1>
             <p className="text-xs text-muted-foreground mt-0.5">
-              ดูรายชื่อลูกค้าทั้งหมด ชื่อ-นามสกุล เบอร์โทร แท็กสถานะ เปิดอ่านแชทเก่ารายคน และเลือกคอลัมน์ส่งออกไฟล์ CSV / Excel
+              ดูรายชื่อลูกค้าทั้งหมด ชื่อ-นามสกุล เบอร์โทร แท็กสถานะ เปิดอ่านแชทเก่ารายคน และเลือกคอลัมน์ส่งออกไฟล์ CSV (เปิดใน Excel ได้ทันที)
             </p>
           </div>
 
@@ -213,37 +493,37 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
             <div className="flex items-center gap-2 w-full sm:w-auto">
               <Button
                 size="sm"
-                variant="outline"
-                disabled={exporting !== null}
-                onClick={() => openExportDialog('csv')}
+                disabled={exporting}
+                onClick={() => setExportDialogOpen(true)}
                 className="flex-1 sm:flex-none h-9"
               >
                 <Download className="h-3.5 w-3.5" />
-                Export CSV
-              </Button>
-              <Button
-                size="sm"
-                disabled={exporting !== null}
-                onClick={() => openExportDialog('xlsx')}
-                className="flex-1 sm:flex-none h-9"
-              >
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-                Export Excel (.xlsx)
+                ส่งออก CSV
               </Button>
             </div>
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-[1fr_160px_170px] gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_180px_160px_160px] gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="ค้นหาชื่อ-สกุล, เบอร์โทร, แท็ก หรือข้อความในแชท..."
+              placeholder="ค้นหาชื่อ-สกุล, ชื่อ LINE, เบอร์โทร, แท็ก หรือข้อความ..."
               className="pl-9 h-10 sm:h-9"
             />
           </div>
+          <Select value={channelFilter} onChange={(e) => setChannelFilter(e.target.value)} className="h-10 sm:h-9">
+            <option value="all">ทุกช่องทาง</option>
+            <option value="web">แชตหน้าเว็บ (Web)</option>
+            <option value="line">LINE OA ทั้งหมด</option>
+            {desk.lineChannels.map((ch) => (
+              <option key={ch.id} value={`line:${ch.id}`}>
+                LINE · {ch.name}
+              </option>
+            ))}
+          </Select>
           <Select value={tagId} onChange={(e) => setTagId(e.target.value)} className="h-10 sm:h-9">
             <option value="all">ทุกแท็กสถานะ</option>
             {desk.tags.map((t) => (
@@ -263,13 +543,13 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
         </div>
       </div>
 
-      {/* Master-Detail Responsive Grid */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4">
+      {/* Master-Detail Responsive Grid (2 columns from 2xl: so 1280px laptops get spacious uncramped table) */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)] gap-4">
         {/* Customer Directory List */}
         <div
           className={cn(
-            'rounded-xl border border-border bg-card flex flex-col min-h-0 overflow-hidden',
-            selectedId ? 'hidden lg:flex' : 'flex'
+            'rounded-xl border border-border bg-card flex flex-col min-h-0 min-w-0 overflow-hidden',
+            selectedId ? 'hidden 2xl:flex' : 'flex'
           )}
         >
           <div className="px-4 py-3 border-b border-border flex items-center justify-between text-xs text-muted-foreground">
@@ -277,9 +557,16 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
             <span className="font-mono tabular-nums">{customers.length} ราย</span>
           </div>
 
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 overflow-auto">
             {loading ? (
               <div className="p-6 text-xs text-muted-foreground">กำลังโหลดรายชื่อลูกค้า...</div>
+            ) : listError ? (
+              <div className="flex flex-col items-center justify-center py-16 px-6 text-center space-y-3">
+                <p className="text-sm font-medium text-foreground">{listError}</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => fetchList({ force: true })}>
+                  ลองโหลดใหม่
+                </Button>
+              </div>
             ) : customers.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 px-6 text-center text-muted-foreground">
                 <Users className="h-8 w-8 mb-2.5 opacity-35" />
@@ -312,11 +599,35 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                           )}
                         >
                           <td className="px-4 py-3">
-                            <div className="font-medium text-foreground">{c.fullName}</div>
-                            <div className="text-xs text-muted-foreground truncate max-w-[180px]">{c.lastCategoryName}</div>
+                            <div className="flex items-center gap-2">
+                              {c.avatarUrl && (
+                                <img
+                                  src={c.avatarUrl}
+                                  alt=""
+                                  loading="lazy"
+                                  decoding="async"
+                                  referrerPolicy="no-referrer"
+                                  className="h-7 w-7 rounded-full object-cover border border-border shrink-0"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-medium text-foreground truncate">{c.fullName}</span>
+                                  <ChannelBadge
+                                    channelType={c.channelType}
+                                    lineChannelName={c.lineChannelName}
+                                    lineChannelColor={c.lineChannelColor}
+                                    compact={desk.lineChannels.length <= 1}
+                                  />
+                                </div>
+                                <div className="text-xs text-muted-foreground truncate max-w-[200px]">
+                                  {c.notes ? c.notes : c.lineDisplayName && c.lineDisplayName !== c.fullName ? `LINE: ${c.lineDisplayName}` : c.lastCategoryName}
+                                </div>
+                              </div>
+                            </div>
                           </td>
                           <td className="px-3 py-3 font-mono tabular-nums text-xs text-foreground whitespace-nowrap">
-                            {c.phone}
+                            {c.phone || <span className="text-muted-foreground">-</span>}
                           </td>
                           <td className="px-3 py-3 text-xs text-muted-foreground">
                             {c.tags.length > 0 ? (
@@ -354,18 +665,39 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                       className="w-full text-left px-4 py-3.5 min-h-[72px] hover:bg-secondary/50 active:bg-accent/50 transition-colors cursor-pointer flex flex-col gap-1"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-foreground truncate">{c.fullName}</span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {c.avatarUrl && (
+                            <img
+                              src={c.avatarUrl}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              className="h-5 w-5 rounded-full object-cover border border-border shrink-0"
+                            />
+                          )}
+                          <span className="text-sm font-semibold text-foreground truncate">{c.fullName}</span>
+                          <ChannelBadge
+                            channelType={c.channelType}
+                            lineChannelName={c.lineChannelName}
+                            lineChannelColor={c.lineChannelColor}
+                            compact={desk.lineChannels.length <= 1}
+                          />
+                        </div>
                         <span className="font-mono tabular-nums text-[11px] text-muted-foreground shrink-0">
                           {formatDate(c.lastSeenAt)}
                         </span>
                       </div>
                       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <span className="font-mono tabular-nums text-foreground">{c.phone}</span>
+                        <span className="font-mono tabular-nums text-foreground">{c.phone || 'ยังไม่ระบุเบอร์'}</span>
                         <span aria-hidden="true">·</span>
                         <span>{c.totalRooms} รอบ</span>
                         <span aria-hidden="true">·</span>
                         <span className="truncate">{c.lastCategoryName}</span>
                       </div>
+                      {c.notes && (
+                        <div className="text-xs text-muted-foreground truncate pt-0.5">{c.notes}</div>
+                      )}
                       {c.tags.length > 0 && (
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] pt-0.5">
                           {c.tags.map((t) => (
@@ -387,18 +719,30 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
         {/* Customer Detail & Full Chat History Viewer */}
         <div
           className={cn(
-            'rounded-xl border border-border bg-card flex flex-col min-h-0 overflow-hidden',
-            selectedId ? 'flex' : 'hidden lg:flex'
+            'rounded-xl border border-border bg-card flex flex-col min-h-0 min-w-0 overflow-hidden',
+            selectedId ? 'flex' : 'hidden 2xl:flex'
           )}
         >
           {!selectedId ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-muted-foreground">
-              <p className="text-sm font-medium text-foreground">เลือกลูกค้าจากรายชื่อเพื่อดูประวัติแชททั้งหมด</p>
+              <p className="text-sm font-medium text-foreground">เลือกลูกค้าจากรายชื่อเพื่อดูประวัติแชตทั้งหมด</p>
               <p className="text-xs mt-1">ระบบรวมประวัติข้อความและรูปภาพครบทุกรอบของลูกค้ารายนั้นไว้ในที่เดียว</p>
             </div>
-          ) : loadingDetail || !detail ? (
+          ) : loadingDetail ? (
             <div className="flex-1 flex items-center justify-center text-xs text-muted-foreground">
-              กำลังโหลดประวัติแชทของลูกค้า...
+              กำลังโหลดประวัติแชตของลูกค้า...
+            </div>
+          ) : !detail ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
+              <p className="text-sm font-medium text-foreground">{detailError || 'ไม่สามารถโหลดประวัติลูกค้าได้'}</p>
+              <div className="flex items-center gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => setSelectedId(null)} className="2xl:hidden">
+                  กลับหน้ารายชื่อ
+                </Button>
+                                <Button type="button" size="sm" variant="outline" onClick={() => openCustomer(selectedId, { force: true })}>
+                                  ลองโหลดใหม่
+                                </Button>
+              </div>
             </div>
           ) : (
             <>
@@ -407,56 +751,130 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                   <button
                     type="button"
                     onClick={() => setSelectedId(null)}
-                    className="lg:hidden inline-flex h-10 w-10 -ml-2 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer shrink-0"
+                    className="2xl:hidden inline-flex h-10 w-10 -ml-2 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground cursor-pointer shrink-0"
                     aria-label="กลับไปหน้ารายชื่อลูกค้า"
                   >
                     <ArrowLeft className="h-5 w-5" />
                   </button>
+                  {detail.customer.avatarUrl && (
+                    <img
+                      src={detail.customer.avatarUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="h-9 w-9 rounded-full object-cover border border-border shrink-0"
+                    />
+                  )}
                   <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-foreground truncate">{detail.customer.fullName}</h2>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h2 className="text-sm font-semibold text-foreground truncate">{detail.customer.fullName}</h2>
+                      <ChannelBadge
+                        channelType={detail.customer.channelType}
+                        lineChannelName={detail.customer.lineChannelName}
+                        lineChannelColor={detail.customer.lineChannelColor}
+                      />
+                    </div>
                     <div className="flex items-center gap-1.5 text-xs text-muted-foreground font-mono tabular-nums">
                       <Phone className="h-3 w-3 shrink-0" />
-                      <span>{detail.customer.phone}</span>
+                      <span>{detail.customer.phone || 'ยังไม่ระบุเบอร์โทร'}</span>
                       <span>·</span>
                       <span>{detail.pastRooms.length} รอบแชท</span>
                     </div>
                   </div>
                 </div>
-                {selectedListItem?.lastRoomId && (
-                  <Button size="sm" variant="outline" onClick={() => onOpenInInbox(selectedListItem.lastRoomId!)}>
-                    เปิดใน Inbox
-                    <ArrowUpRight className="h-3.5 w-3.5" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button size="sm" variant="outline" onClick={openEditModal} className="h-9 px-2.5 sm:px-3">
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>แก้ไขข้อมูล</span>
                   </Button>
-                )}
+                  {selectedListItem?.lastRoomId && (
+                    <Button size="sm" variant="outline" onClick={() => onOpenInInbox(selectedListItem.lastRoomId!)} className="h-9 px-2.5 sm:px-3">
+                      <span className="hidden sm:inline">เปิดใน Inbox</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
               </div>
 
-              {/* Inline Tag Manager */}
-              {desk.tags.length > 0 && (
-                <div className="px-4 py-2.5 border-b border-border bg-secondary/25 flex flex-wrap items-center gap-1.5 shrink-0">
-                  <TagIcon className="h-3.5 w-3.5 text-muted-foreground mr-1" />
-                  {desk.tags.map((t) => {
-                    const active = detail.customer.tags.some((ct) => ct.id === t.id);
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        disabled={!canManageTags}
-                        onClick={() => handleToggleTagOnCustomer(t.id)}
-                        className={cn(
-                          'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition-colors border',
-                          canManageTags ? 'cursor-pointer' : 'cursor-default opacity-80',
-                          active
-                            ? 'bg-card border-primary/50 text-foreground font-medium'
-                            : 'bg-transparent border-transparent text-muted-foreground hover:bg-secondary'
-                        )}
-                      >
-                        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />
-                        <span>{t.name}</span>
-                      </button>
-                    );
-                  })}
+              {/* Customer Notes Summary */}
+              {detail.customer.notes && (
+                <div className="px-4 py-2.5 border-b border-border bg-secondary/15 flex items-start justify-between gap-2 shrink-0">
+                  <div className="flex items-start gap-2 min-w-0 text-xs">
+                    <FileText className="h-3.5 w-3.5 text-muted-foreground mt-0.5 shrink-0" />
+                    <p className="text-foreground whitespace-pre-wrap break-words leading-relaxed">
+                      {detail.customer.notes}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openEditModal}
+                    className="text-[11px] text-primary hover:underline shrink-0 cursor-pointer"
+                  >
+                    แก้ไข
+                  </button>
                 </div>
               )}
+
+              {/* Inline Tag Manager (always accessible even when case is resolved) */}
+              <div className="px-4 py-2.5 border-b border-border bg-secondary/25 space-y-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <TagIcon className="h-3.5 w-3.5 text-muted-foreground mr-0.5 shrink-0" />
+                  {desk.tags.length === 0 ? (
+                    <span className="text-xs text-muted-foreground">ยังไม่มีแท็กสถานะในระบบ</span>
+                  ) : (
+                    desk.tags.map((t) => {
+                      const active = detail.customer.tags.some((ct) => ct.id === t.id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          disabled={!canManageTags}
+                          onClick={() => handleToggleTagOnCustomer(t.id)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition-colors border',
+                            canManageTags ? 'cursor-pointer' : 'cursor-default opacity-80',
+                            active
+                              ? 'bg-card border-primary/60 text-foreground font-medium shadow-xs'
+                              : 'bg-transparent border-border/60 text-muted-foreground hover:bg-secondary'
+                          )}
+                        >
+                          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: t.color }} />
+                          <span>{t.name}</span>
+                          {active && <Check className="h-3 w-3 text-primary" />}
+                        </button>
+                      );
+                    })
+                  )}
+                  {canManageTags && !quickTagOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickTagOpen(true)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs border border-dashed border-border text-muted-foreground hover:text-foreground hover:border-primary/50 cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>สร้างแท็ก</span>
+                    </button>
+                  )}
+                </div>
+
+                {canManageTags && quickTagOpen && (
+                  <form onSubmit={handleQuickCreateTag} className="flex items-center gap-1.5 max-w-xs">
+                    <Input
+                      value={quickTagName}
+                      onChange={(e) => setQuickTagName(e.target.value)}
+                      placeholder="ชื่อแท็กใหม่ เช่น VIP, รอโอนเงิน"
+                      className="h-8 text-xs"
+                      maxLength={40}
+                      autoFocus
+                    />
+                    <Button type="submit" size="sm" disabled={creatingTag || !quickTagName.trim()} className="h-8 px-2.5 text-xs">
+                      เพิ่ม
+                    </Button>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setQuickTagOpen(false)} className="h-8 px-2 text-xs">
+                      ยกเลิก
+                    </Button>
+                  </form>
+                )}
+              </div>
 
               {/* Cross-Session Complete Chat Transcript */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/40">
@@ -517,6 +935,8 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                               <img
                                 src={m.imageUrl}
                                 alt="ภาพประกอบแชท"
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 onClick={() => setLightboxUrl(m.imageUrl)}
                                 className="max-w-[220px] rounded-lg border border-border object-cover cursor-zoom-in"
@@ -524,17 +944,24 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
                             )}
                             {m.attachmentUrl && (
                               m.attachmentMime?.startsWith('audio/') ? (
-                                <div className="rounded-xl border border-border bg-card px-2.5 py-2 max-w-[280px]">
-                                  <audio controls preload="metadata" src={m.attachmentUrl} className="w-full h-8" />
-                                  {m.attachmentName && (
-                                    <div className="mt-1 text-[11px] text-muted-foreground truncate">
-                                      {m.attachmentName}
-                                    </div>
-                                  )}
+                                <div className="rounded-xl border border-border bg-card px-2.5 py-2 max-w-[280px] space-y-1">
+                                  <audio controls preload="metadata" src={m.attachmentUrl} className="w-full" />
+                                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                                    <span className="truncate">{m.attachmentName || 'ข้อความเสียง'}</span>
+                                    <a
+                                      href={m.attachmentUrl}
+                                      download={m.attachmentName || 'voice-note'}
+                                      className="inline-flex items-center gap-1 text-primary hover:underline shrink-0"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      ดาวน์โหลด
+                                    </a>
+                                  </div>
                                 </div>
                               ) : m.attachmentMime?.startsWith('video/') ? (
                                 <video
                                   controls
+                                  playsInline
                                   preload="metadata"
                                   src={m.attachmentUrl}
                                   className="max-w-[260px] max-h-[220px] rounded-lg border border-border bg-black"
@@ -570,47 +997,79 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
         </div>
       </div>
 
+      {/* Edit Customer Profile Dialog */}
       <Dialog
-        open={exportDialogOpen}
-        onClose={() => !exporting && setExportDialogOpen(false)}
-        title="เลือกข้อมูลที่ต้องการส่งออก (Export ลูกค้า)"
-        description={`จะส่งออกรายชื่อลูกค้าตามตัวกรองปัจจุบันทั้งหมด ${customers.length} ราย`}
-        className="max-w-xl"
+        open={editOpen}
+        onClose={() => !savingCustomer && setEditOpen(false)}
+        title="แก้ไขข้อมูลลูกค้า"
+        description="แก้ไขชื่อ นามสกุล เบอร์โทรศัพท์ และรายละเอียดเพิ่มเติมของลูกค้า (ใช้ได้แม้ปิดเคสแล้ว)"
       >
-        <div className="space-y-4">
-          {/* Format Toggle */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">รูปแบบไฟล์</label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setExportFormat('xlsx')}
-                className={cn(
-                  'flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer',
-                  exportFormat === 'xlsx'
-                    ? 'border-primary bg-primary/10 text-primary'
-                    : 'border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
-                )}
-              >
-                <FileSpreadsheet className="h-4 w-4" />
-                Excel (.xlsx)
-              </button>
-              <button
-                type="button"
-                onClick={() => setExportFormat('csv')}
-                className={cn(
-                  'flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer',
-                  exportFormat === 'csv'
-                    ? 'border-primary bg-primary/10 text-primary'
-                    : 'border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
-                )}
-              >
-                <Download className="h-4 w-4" />
-                CSV (.csv)
-              </button>
+        <form onSubmit={handleSaveCustomerProfile} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">ชื่อ</label>
+              <Input
+                value={editFirstName}
+                onChange={(e) => setEditFirstName(e.target.value)}
+                required
+                maxLength={80}
+                placeholder="ชื่อจริงลูกค้า"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-foreground">นามสกุล</label>
+              <Input
+                value={editLastName}
+                onChange={(e) => setEditLastName(e.target.value)}
+                maxLength={80}
+                placeholder="นามสกุลลูกค้า"
+              />
             </div>
           </div>
 
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">
+              เบอร์โทรศัพท์ {detail?.customer.channelType === 'line' ? '(ไม่บังคับสำหรับลูกค้า LINE)' : ''}
+            </label>
+            <Input
+              value={editPhone}
+              onChange={(e) => setEditPhone(e.target.value)}
+              required={detail?.customer.channelType !== 'line'}
+              maxLength={40}
+              placeholder="เช่น 081-234-5678"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground">รายละเอียดลูกค้า / หมายเหตุเพิ่มเติม</label>
+            <Textarea
+              value={editNotes}
+              onChange={(e) => setEditNotes(e.target.value)}
+              rows={4}
+              maxLength={2000}
+              placeholder="เช่น ที่อยู่จัดส่ง, ข้อมูลใบกำกับภาษี, รหัสสมาชิก, ความต้องการพิเศษ..."
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="outline" size="sm" disabled={savingCustomer} onClick={() => setEditOpen(false)}>
+              ยกเลิก
+            </Button>
+            <Button type="submit" size="sm" disabled={savingCustomer}>
+              {savingCustomer ? 'กำลังบันทึก...' : 'บันทึกข้อมูลลูกค้า'}
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+
+      <Dialog
+        open={exportDialogOpen}
+        onClose={() => !exporting && setExportDialogOpen(false)}
+        title="เลือกข้อมูลที่ต้องการส่งออกเป็น CSV"
+        description={`จะส่งออกรายชื่อลูกค้าตามตัวกรองปัจจุบันทั้งหมด ${customers.length} ราย (รองรับภาษาไทยใน Excel / Google Sheets)`}
+        className="max-w-xl"
+      >
+        <div className="space-y-4">
           {/* Column Selection Header & Quick Actions */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -688,7 +1147,7 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
               type="button"
               variant="outline"
               size="sm"
-              disabled={exporting !== null}
+              disabled={exporting}
               onClick={() => setExportDialogOpen(false)}
             >
               ยกเลิก
@@ -696,17 +1155,11 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
             <Button
               type="button"
               size="sm"
-              disabled={exporting !== null || selectedExportFields.length === 0}
-              onClick={() => handleExport(exportFormat)}
+              disabled={exporting || selectedExportFields.length === 0}
+              onClick={handleExport}
             >
-              {exportFormat === 'xlsx' ? (
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              {exporting
-                ? 'กำลังสร้างไฟล์...'
-                : `ดาวน์โหลด ${exportFormat === 'xlsx' ? 'Excel (.xlsx)' : 'CSV (.csv)'}`}
+              <Download className="h-3.5 w-3.5" />
+              {exporting ? 'กำลังสร้างไฟล์...' : 'ดาวน์โหลด CSV (.csv)'}
             </Button>
           </div>
         </div>
@@ -715,13 +1168,25 @@ export function CustomersView({ desk, onOpenInInbox }: CustomersViewProps) {
       {lightboxUrl && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 cursor-zoom-out"
+          role="dialog"
+          aria-modal="true"
+          aria-label="ภาพขยาย"
           onClick={() => setLightboxUrl(null)}
         >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="fixed top-4 right-4 h-10 w-10 rounded-full bg-black/70 text-white hover:bg-black inline-flex items-center justify-center cursor-pointer border border-white/20"
+            aria-label="ปิดภาพขยาย"
+          >
+            <X className="h-5 w-5" />
+          </button>
           <img
             src={lightboxUrl}
             alt="ภาพขยาย"
             referrerPolicy="no-referrer"
-            className="max-h-[88vh] max-w-[92vw] rounded-xl object-contain"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88dvh] max-w-[92vw] rounded-xl object-contain cursor-default"
           />
         </div>
       )}

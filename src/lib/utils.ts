@@ -5,19 +5,23 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+const TH_TIME_FMT = new Intl.DateTimeFormat('th-TH', {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
+const TH_DATE_FMT = new Intl.DateTimeFormat('th-TH', {
+  day: 'numeric',
+  month: 'short',
+  year: '2-digit',
+});
+
 export function formatTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString('th-TH', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return TH_TIME_FMT.format(ts);
 }
 
 export function formatDate(ts: number): string {
-  return new Date(ts).toLocaleDateString('th-TH', {
-    day: 'numeric',
-    month: 'short',
-    year: '2-digit',
-  });
+  return TH_DATE_FMT.format(ts);
 }
 
 export function formatDateTime(ts: number): string {

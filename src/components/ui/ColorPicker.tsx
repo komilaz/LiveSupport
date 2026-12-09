@@ -146,6 +146,35 @@ export function ColorPicker({
     updateFromHuePointer(e.clientX);
   };
 
+  const handleSvKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 10 : 3;
+    let nextS = hsv.s;
+    let nextV = hsv.v;
+    if (e.key === 'ArrowRight') nextS = Math.min(100, hsv.s + step);
+    else if (e.key === 'ArrowLeft') nextS = Math.max(0, hsv.s - step);
+    else if (e.key === 'ArrowUp') nextV = Math.min(100, hsv.v + step);
+    else if (e.key === 'ArrowDown') nextV = Math.max(0, hsv.v - step);
+    else return;
+    e.preventDefault();
+    const nextHex = hsvToHex(hsv.h, nextS, nextV);
+    setHsv((prev) => ({ ...prev, s: nextS, v: nextV }));
+    setHexDraft(nextHex);
+    onChange(nextHex);
+  };
+
+  const handleHueKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 15 : 5;
+    let nextH = hsv.h;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextH = (hsv.h + step) % 360;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextH = (hsv.h - step + 360) % 360;
+    else return;
+    e.preventDefault();
+    const nextHex = hsvToHex(nextH, hsv.s, hsv.v);
+    setHsv((prev) => ({ ...prev, h: nextH }));
+    setHexDraft(nextHex);
+    onChange(nextHex);
+  };
+
   const handleHexInput = (raw: string) => {
     const cleaned = raw.startsWith('#') ? raw.toUpperCase() : `#${raw.toUpperCase()}`;
     setHexDraft(cleaned);
@@ -172,7 +201,8 @@ export function ColorPicker({
             aria-valuetext={safeHex}
             onPointerDown={handleSvPointerDown}
             onPointerMove={handleSvPointerMove}
-            className="relative h-44 sm:h-48 w-full rounded-xl overflow-hidden border border-border cursor-crosshair select-none touch-none"
+            onKeyDown={handleSvKeyDown}
+            className="relative h-44 sm:h-48 w-full rounded-xl overflow-hidden border border-border cursor-crosshair select-none touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             style={{ backgroundColor: huePureHex }}
           >
             <div
@@ -204,7 +234,8 @@ export function ColorPicker({
             aria-valuenow={hsv.h}
             onPointerDown={handleHuePointerDown}
             onPointerMove={handleHuePointerMove}
-            className="relative h-4 w-full rounded-full cursor-pointer select-none touch-none border border-border"
+            onKeyDown={handleHueKeyDown}
+            className="relative h-6 w-full rounded-full cursor-pointer select-none touch-none border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             style={{
               background:
                 'linear-gradient(to right, #FF0000 0%, #FFFF00 17%, #00FF00 33%, #00FFFF 50%, #0000FF 67%, #FF00FF 83%, #FF0000 100%)',
@@ -256,7 +287,9 @@ export function ColorPicker({
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">รหัสสี HEX</label>
+            <label htmlFor="color-picker-hex" className="text-xs font-medium text-foreground">
+              รหัสสี HEX
+            </label>
             <div className="flex items-center gap-2">
               <span
                 className="h-10 w-10 rounded-lg border border-border shrink-0"
@@ -264,6 +297,7 @@ export function ColorPicker({
                 aria-hidden="true"
               />
               <Input
+                id="color-picker-hex"
                 value={hexDraft}
                 onChange={(e) => handleHexInput(e.target.value)}
                 onBlur={() => setHexDraft(safeHex)}

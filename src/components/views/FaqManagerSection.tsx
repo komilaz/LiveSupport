@@ -35,6 +35,8 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
   const [imageUrls, setImageUrls] = useState<string[]>([]);
   const [isActive, setIsActive] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteFaq, setConfirmDeleteFaq] = useState<FaqItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     setLocalFaqs(desk.faqs);
@@ -94,8 +96,10 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
         return;
       }
       setDialogOpen(false);
-      await desk.refreshFaqs();
+      if (!desk.connected) await desk.refreshFaqs();
       toast.success(editingFaq ? 'อัปเดตคำถามที่พบบ่อยแล้ว' : 'เพิ่มคำถามที่พบบ่อยใหม่เรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกคำถามที่พบบ่อยได้');
     } finally {
       setSaving(false);
     }
@@ -116,22 +120,34 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
         toast.error('ไม่สามารถเปลี่ยนสถานะการแสดงผลได้');
         return;
       }
-      await desk.refreshFaqs();
+      if (!desk.connected) await desk.refreshFaqs();
       toast.success(nextActive ? 'เปิดแสดงคำถามนี้ให้ลูกค้าเห็นแล้ว' : 'ซ่อนคำถามนี้จากหน้าแชทลูกค้าแล้ว');
+    } catch {
+      setLocalFaqs(desk.faqs);
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถเปลี่ยนสถานะการแสดงผลได้');
     } finally {
       setTogglingId(null);
     }
   };
 
-  const handleDeleteFaq = async (faq: FaqItem) => {
-    const res = await desk.authFetch(`/api/faqs/${encodeURIComponent(faq.id)}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      toast.error(data.error || 'ลบคำถามที่พบบ่อยไม่สำเร็จ');
-      return;
+  const handleDeleteFaq = async () => {
+    if (!confirmDeleteFaq) return;
+    setDeleting(true);
+    try {
+      const res = await desk.authFetch(`/api/faqs/${encodeURIComponent(confirmDeleteFaq.id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        toast.error(data.error || 'ลบคำถามที่พบบ่อยไม่สำเร็จ');
+        return;
+      }
+      setConfirmDeleteFaq(null);
+      if (!desk.connected) await desk.refreshFaqs();
+      toast.success('ลบคำถามที่พบบ่อยเรียบร้อยแล้ว');
+    } catch {
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถลบคำถามที่พบบ่อยได้');
+    } finally {
+      setDeleting(false);
     }
-    await desk.refreshFaqs();
-    toast.success('ลบคำถามที่พบบ่อยเรียบร้อยแล้ว');
   };
 
   const persistOrder = async (nextList: FaqItem[]) => {
@@ -149,7 +165,10 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
         toast.error('บันทึกลำดับคำถามไม่สำเร็จ');
         return;
       }
-      await desk.refreshFaqs();
+      if (!desk.connected) await desk.refreshFaqs();
+    } catch {
+      setLocalFaqs(previous);
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถบันทึกลำดับคำถามได้');
     } finally {
       setReordering(false);
     }
@@ -323,6 +342,8 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
                               key={`${url}-${imgIdx}`}
                               src={url}
                               alt={`รูปประกอบคำตอบข้อ ${idx + 1} ลำดับ ${imgIdx + 1}`}
+                              loading="lazy"
+                              decoding="async"
                               referrerPolicy="no-referrer"
                               className="h-12 w-12 rounded-lg border border-border object-cover bg-secondary/30"
                             />
@@ -386,7 +407,7 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
                       size="icon"
                       variant="ghost"
                       className="h-10 w-10 sm:h-8 sm:w-8"
-                      onClick={() => handleDeleteFaq(faq)}
+                      onClick={() => setConfirmDeleteFaq(faq)}
                       title="ลบ"
                       aria-label="ลบคำถามที่พบบ่อย"
                     >
@@ -400,15 +421,15 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
         )}
       </div>
 
-      {/* Add / Edit FAQ Modal */}
+      {/* Add / Edit FAQ Modal (uses Dialog's own 100dvh scroll container to prevent double scrollbars) */}
       <Dialog
         open={dialogOpen}
         onClose={() => !saving && setDialogOpen(false)}
         title={editingFaq ? 'แก้ไขคำถามที่พบบ่อย (FAQ)' : 'เพิ่มคำถามที่พบบ่อยใหม่'}
         description="กำหนดหัวข้อคำถาม คำตอบอัตโนมัติ และรูปภาพประกอบคำตอบที่ลูกค้าจะได้รับทันทีเมื่อกดเลือก"
-        className="max-w-3xl max-h-[92vh] flex flex-col overflow-hidden"
+        className="max-w-3xl"
       >
-        <form onSubmit={handleSaveFaq} className="space-y-5 overflow-y-auto max-h-[76vh] pr-1">
+        <form onSubmit={handleSaveFaq} className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-[1.3fr_1fr] gap-5 items-start">
             <div className="space-y-4">
               <div className="space-y-1.5">
@@ -436,6 +457,7 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
               <WelcomeImagesManager
                 images={imageUrls}
                 onChange={setImageUrls}
+                authFetch={desk.authFetch}
                 maxImages={6}
                 label="รูปภาพประกอบคำตอบ (ไม่บังคับ · รองรับหลายรูป)"
                 helperText={`ลากสลับลำดับรูปภาพคำตอบได้ตามต้องการ (ระบบจะแสดงเรียง 1 → ${imageUrls.length})`}
@@ -516,6 +538,28 @@ export function FaqManagerSection({ desk }: { desk: LiveDeskState }) {
             </Button>
           </div>
         </form>
+      </Dialog>
+
+      {/* Confirm Delete FAQ Dialog */}
+      <Dialog
+        open={Boolean(confirmDeleteFaq)}
+        onClose={() => !deleting && setConfirmDeleteFaq(null)}
+        title="ยืนยันการลบคำถามที่พบบ่อย"
+        description="คำถามนี้จะถูกลบออกจากหน้าแชตลูกค้าทันทีและไม่สามารถกู้คืนได้"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-foreground">
+            ต้องการลบคำถาม <span className="font-semibold">"{confirmDeleteFaq?.question}"</span> ใช่หรือไม่?
+          </p>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="outline" size="sm" disabled={deleting} onClick={() => setConfirmDeleteFaq(null)}>
+              ยกเลิก
+            </Button>
+            <Button type="button" variant="destructive" size="sm" disabled={deleting} onClick={handleDeleteFaq}>
+              {deleting ? 'กำลังลบ...' : 'ยืนยันลบ'}
+            </Button>
+          </div>
+        </div>
       </Dialog>
     </div>
   );
