@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { canDo, type LiveDeskState } from '../../hooks/useLiveDesk.ts';
 import { getContrastForeground, normalizeHexColor } from '../../lib/branding.ts';
+import { prepareImageForLine } from '../../lib/lineImagePrep.ts';
 import { cn } from '../../lib/utils.ts';
 import type {
   AccountRole,
@@ -502,8 +503,10 @@ export function SettingsView({
   const handleUploadCannedImage = async (file: File) => {
     setUploadingCannedImg(true);
     try {
+      // Ensure Canned Response images are JPEG/PNG <= 1MB so they send cleanly to LINE OA too
+      const readyFile = await prepareImageForLine(file);
       const fd = new FormData();
-      fd.append('file', file);
+      fd.append('file', readyFile);
       fd.append('purpose', 'branding');
       const res = await desk.authFetch('/api/uploads', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({}));

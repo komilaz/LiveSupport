@@ -1,6 +1,7 @@
 import { ArrowLeft, ArrowRight, GripVertical, ImagePlus, Trash2, UploadCloud } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { prepareImageForLine } from '../../lib/lineImagePrep.ts';
 import { cn } from '../../lib/utils.ts';
 
 interface WelcomeImagesManagerProps {
@@ -56,8 +57,10 @@ export function WelcomeImagesManager({
     const uploadedUrls: string[] = [];
     try {
       for (const file of batch) {
+        // Resize/prepare JPEG/PNG <= 1MB so FAQ & Welcome images load fast and work natively with LINE
+        const readyFile = await prepareImageForLine(file);
         const fd = new FormData();
-        fd.append('file', file);
+        fd.append('file', readyFile);
         fd.append('purpose', 'branding');
         const res = authFetch
           ? await authFetch('/api/uploads', { method: 'POST', body: fd })

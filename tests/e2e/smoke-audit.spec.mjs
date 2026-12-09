@@ -230,7 +230,12 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
     });
     page.on('request', (req) => {
       const url = req.url();
-      if (url.includes('/api/settings/public') || url.includes('/api/categories') || url.includes('/api/faqs/public')) {
+      if (
+        url.includes('/api/settings/public') ||
+        url.includes('/api/categories') ||
+        url.includes('/api/faqs/public') ||
+        url.includes('/api/widget/bootstrap')
+      ) {
         demoApiCalls.push(url);
       }
     });
@@ -241,11 +246,16 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
     await expect(widgetHost).toBeVisible({ timeout: 15_000 });
     expect(demoApiCalls, 'Bootstrapped /demo should not re-fetch public APIs at boot').toEqual([]);
 
-    // 2. Embedded host page (without bootstrap): closed launcher must NOT fetch /api/categories or /api/faqs/public
+    // 2. Embedded host page (without bootstrap): closed launcher must NOT fetch /api/widget/bootstrap, /api/categories or /api/faqs/public
     const passiveApiCalls = [];
     const listener = (req) => {
       const url = req.url();
-      if (url.includes('/api/settings/public') || url.includes('/api/categories') || url.includes('/api/faqs/public')) {
+      if (
+        url.includes('/api/settings/public') ||
+        url.includes('/api/categories') ||
+        url.includes('/api/faqs/public') ||
+        url.includes('/api/widget/bootstrap')
+      ) {
         passiveApiCalls.push(new URL(url).pathname);
       }
     };
@@ -259,12 +269,14 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
     );
     page.on('request', listener);
     try {
-      // First pageview: only /api/settings/public (0 categories, 0 faqs)
+      // First pageview: only /api/settings/public (0 bootstrap/categories/faqs, 0 Google Fonts)
       await page.goto(embedUrl, { waitUntil: 'networkidle' });
       const launcher = page.locator('#zzchat-widget-host button.ed-launcher');
       await expect(launcher).toBeVisible({ timeout: 10_000 });
-      expect(passiveApiCalls.filter((p) => p === '/api/categories' || p === '/api/faqs/public')).toEqual([]);
+      expect(passiveApiCalls.filter((p) => p !== '/api/settings/public')).toEqual([]);
       expect(passiveApiCalls.filter((p) => p === '/api/settings/public').length).toBe(1);
+      const injectedGoogleFonts = await page.locator('#zzchat-widget-fonts').count();
+      expect(injectedGoogleFonts).toBe(0);
 
       // Second pageview within 5 min: sessionStorage cache hits -> 0 public API requests at all!
       passiveApiCalls.length = 0;
@@ -272,10 +284,10 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       await expect(launcher).toBeVisible({ timeout: 10_000 });
       expect(passiveApiCalls).toEqual([]);
 
-      // Clicking the floating launcher triggers lazy-load of categories & FAQs
+      // Clicking the floating launcher triggers 1 single unified /api/widget/bootstrap call (instead of 2)
       await launcher.click();
-      await expect.poll(() => passiveApiCalls.includes('/api/categories')).toBe(true);
-      await expect.poll(() => passiveApiCalls.includes('/api/faqs/public')).toBe(true);
+      await expect.poll(() => passiveApiCalls.includes('/api/widget/bootstrap')).toBe(true);
+      expect(passiveApiCalls.filter((p) => p === '/api/categories' || p === '/api/faqs/public')).toEqual([]);
 
       // 3. Pre-chat FAQ tab: customer can open & read FAQ answers BEFORE entering a chat room
       const faqTab = page.locator('#zzchat-widget-host button.ed-pre-tab', { hasText: 'คำถามที่พบบ่อย' });
@@ -327,6 +339,53 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
     expect(endedRoom, 'Expected ended room in Admin room list').toBeTruthy();
     expect(endedRoom.status).toBe('resolved');
     expect(endedRoom.lastMessagePreview).toContain('ออกจากห้องแชต จบการสนทนาแล้ว');
+
+    // 5. P0-1 Ghost Room Prevention: start chat -> admin resolves room -> visitor reloads page -> 0 new queued rooms & 0 WS!
+    const ghostFirst = `กันห้องผี${Date.now().toString().slice(-4)}`;
+    await page.goto(`${LOCAL_URL}/demo`, { waitUntil: 'networkidle' });
+    await page.locator('#zzchat-widget-host button.ed-launcher').click();
+    await page.locator('#zzchat-widget-host #ed-fn').fill(ghostFirst);
+    await page.locator('#zzchat-widget-host #ed-ln').fill('ทดสอบ');
+    await page.locator('#zzchat-widget-host #ed-phone').fill('0812345678');
+    await page.locator('#zzchat-widget-host button.ed-submit').click();
+    await expect(page.locator('#zzchat-widget-host button.ed-exit-btn')).toBeVisible({ timeout: 10_000 });
+
+    const beforeRooms = await (
+      await page.request.get(`${LOCAL_URL}/api/rooms`, {
+        headers: { Authorization: `Bearer ${token}`, 'X-Requested-With': 'ZZChat' },
+      })
+    ).json();
+    const ghostRoom = beforeRooms.find((r) => r.customer?.firstName === ghostFirst);
+    expect(ghostRoom).toBeTruthy();
+
+    // Admin resolves the room while customer still holds token in localStorage
+    const resResolve = await page.request.post(`${LOCAL_URL}/api/rooms/${ghostRoom.id}/resolve`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Requested-With': 'ZZChat' },
+    });
+    expect(resResolve.status()).toBe(200);
+
+    // Track WS connections on reload — after admin resolved, reloading page must NOT open WS or create a ghost room!
+    let wsOpenedAfterResolve = 0;
+    const onWs = () => {
+      wsOpenedAfterResolve++;
+    };
+    page.on('websocket', onWs);
+    try {
+      await page.goto(`${LOCAL_URL}/demo`, { waitUntil: 'networkidle' });
+      await page.waitForTimeout(500);
+    } finally {
+      page.off('websocket', onWs);
+    }
+    expect(wsOpenedAfterResolve).toBe(0);
+
+    const afterRooms = await (
+      await page.request.get(`${LOCAL_URL}/api/rooms`, {
+        headers: { Authorization: `Bearer ${token}`, 'X-Requested-With': 'ZZChat' },
+      })
+    ).json();
+    const ghostRoomsAfter = afterRooms.filter((r) => r.customer?.firstName === ghostFirst);
+    expect(ghostRoomsAfter.length).toBe(1);
+    expect(ghostRoomsAfter[0].status).toBe('resolved');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

@@ -500,10 +500,12 @@ export interface AnalyticsSummary {
 }
 
 export interface WidgetSessionResponse {
+  hasActiveRoom?: boolean;
   customer: Customer;
   isReturning: boolean;
   room: Room;
   messages: ChatMessage[];
+  hasMoreMessages?: boolean;
   pastRooms: Array<{
     id: string;
     categoryName: string;
@@ -543,10 +545,11 @@ export type WsClientEvent =
       isInternal?: boolean;
       mentionedAdminIds?: string[];
       clientMessageId?: string;
+      requestId?: string;
     }
-  | { type: 'room:accept'; roomId: string }
-  | { type: 'room:handoff'; roomId: string; toAdminId: string | null; toCategoryId: string | null; note: string }
-  | { type: 'room:resolve'; roomId: string }
+  | { type: 'room:accept'; roomId: string; requestId?: string }
+  | { type: 'room:handoff'; roomId: string; toAdminId: string | null; toCategoryId: string | null; note: string; requestId?: string }
+  | { type: 'room:resolve'; roomId: string; requestId?: string }
   | { type: 'room:mark_read'; roomId: string }
   | { type: 'ping' };
 
@@ -568,17 +571,18 @@ export type WsServerEvent =
       type: 'init:customer';
       room: Room;
       messages: ChatMessage[];
+      hasMoreMessages?: boolean;
       queuePosition: number | null;
       siteSettings: SiteSettings;
       faqs: FaqItem[];
     }
-  | { type: 'room:updated'; room: Room }
+  | { type: 'room:updated'; room: Room; isNewQueued?: boolean }
   | { type: 'queue:updated'; rooms: Room[]; newQueuedRoomId?: string }
   | { type: 'message:created'; message: ChatMessage; room: Room }
   | { type: 'message:updated'; message: ChatMessage; room: Room }
   | { type: 'admin:mentioned'; roomId: string; fromAdminName: string; content: string; room: Room }
-  | { type: 'room:csat_submitted'; room: Room; rating: number; comment: string }
   | { type: 'room:handoff_notice'; roomId: string; handoff: HandoffLog; room: Room; systemMessage: ChatMessage }
+  | { type: 'action:ack'; requestId: string; ok: boolean; error?: string; room?: Room; message?: ChatMessage }
   | { type: 'admins:updated'; admins: Admin[] }
   | { type: 'categories:updated'; categories: Category[] }
   | { type: 'tags:updated'; tags: Tag[] }

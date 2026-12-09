@@ -12,43 +12,51 @@ import type {
 } from '../src/shared/types.ts';
 import { getEffectiveWelcomeBlocks } from '../src/shared/types.ts';
 import {
+  claimRoomMarkAsReadToken,
   claimRoomReplyToken,
   createLineBroadcastRecord,
   findOrOpenLineRoom,
-  getExistingLineCustomerMeta,
+  getExistingLineCustomerRow,
   getLineChannelPublicById,
   getLineChannelRawById,
+  getMessageById,
   getRoomById,
   getSiteSettings,
-  hasExternalMessageInRoom,
+  incrementLineBroadcastProgress,
   incrementLineReplySaved,
   listMulticastRecipientUserIds,
   markLineCustomerUnfollowed,
+  recordLineWebhookEventIfNew,
   saveMessage,
   touchLineChannelWebhook,
   updateLineBroadcastRecord,
   updateLineChannelHealth,
   updateMessageLineDelivery,
+  updateMessageMediaInDb,
   upsertLineCustomer,
   type LineChannelRawRow,
 } from './db.ts';
 import {
   broadcastMessage,
   clearStatelessTokenCache,
-  downloadLineMessageContent,
   getBotInfo,
   getMessageQuota,
   getMessageQuotaConsumption,
   getUserProfile,
   getWebhookEndpoint,
   issueStatelessAccessToken,
+  LINE_MAX_INBOUND_BYTES,
+  markChatAsRead,
   multicastMessage,
   pushMessage,
   replyMessage,
   setWebhookEndpoint,
+  startLoadingAnimation,
+  streamLineMessageContentToR2,
   testWebhookEndpoint,
   type LineOutboundMessage,
 } from './lineApi.ts';
+import type { LineQueueJob } from './env.d.ts';
 import {
   decryptLineSecretWithFallbacks,
   getLineMasterSecret,
@@ -57,10 +65,21 @@ import {
 } from './lineCrypto.ts';
 
 const REPLY_TOKEN_SAFE_TTL_MS = 50_000; // 50s safe buffer inside LINE's ~60s reply window
+const REPLY_TOKEN_REDELIVERY_MAX_AGE_MS = 19 * 60 * 1000; // LINE spec: redelivered replyToken expires 20 min after original event
+const WEBHOOK_TOUCH_THROTTLE_MS = 10 * 60 * 1000; // Write last_webhook_at at most every 10 minutes (>95% fewer D1 writes)
 const MULTICAST_CHUNK_SIZE = 500; // LINE API hard limit per multicast call
-const MAX_MULTICAST_CHUNKS_PER_REQUEST = 40; // Guard against Worker timeout (40 * 500 = 20,000 recipients/request)
+const MAX_MULTICAST_CHUNKS_PER_REQUEST = 40; // Guard against Worker timeout when LINE_QUEUE is not bound
 const LINE_PROFILE_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // Refresh LINE display name/avatar at most every 12 hours
 export const LINE_CONTACT_FORM_MARKER = '[ส่งแบบฟอร์มขอชื่อ-นามสกุล และเบอร์ติดต่อกลับไปยัง LINE ลูกค้า]';
+
+export function resolvePublicMediaUrl(env: Env, r2Key: string): string {
+  const e = env as unknown as Record<string, string | undefined>;
+  const mediaOrigin = (e.PUBLIC_MEDIA_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (mediaOrigin && mediaOrigin.startsWith('https://')) {
+    return `${mediaOrigin}/${r2Key.replace(/^\/+/, '')}`;
+  }
+  return `/uploads/${r2Key.replace(/^\/+/, '')}`;
+}
 
 async function deriveDeterministicRetryUuid(seed: string): Promise<string> {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`zzchat-line-retry:${seed}`));
@@ -90,6 +109,7 @@ export interface LineWebhookEvent {
     id: string;
     type: string;
     text?: string;
+    markAsReadToken?: string;
     fileName?: string;
     fileSize?: number;
     duration?: number;
@@ -99,6 +119,11 @@ export interface LineWebhookEvent {
     address?: string;
     latitude?: number;
     longitude?: number;
+    contentProvider?: {
+      type?: 'line' | 'external' | string;
+      originalContentUrl?: string;
+      previewImageUrl?: string;
+    };
   };
 }
 
@@ -174,9 +199,34 @@ export async function resolveChannelAccessToken(
   if (!secret) {
     return { ok: false, error: 'ไม่สามารถถอดรหัส Channel Secret ได้ กรุณากรอกและบันทึกใหม่' };
   }
+
+  // L2 Shared Token Cache in ChatHub DO SQLite (eliminates OAuth cold-miss across Worker isolates)
+  const sharedKey = `${row.id}:${row.channel_id.trim()}:${secret.trim().slice(-8)}:${secret.trim().length}`;
+  const hubStub = env.CHAT_HUB?.getByName?.('hub', { locationHint: 'apac-se' }) as
+    | {
+        getCachedLineToken?: (k: string) => Promise<string | null>;
+        setCachedLineToken?: (k: string, tok: string, ttlMs: number) => Promise<void>;
+      }
+    | undefined;
+
+  if (!forceRefresh && hubStub?.getCachedLineToken) {
+    try {
+      const sharedTok = await hubStub.getCachedLineToken(sharedKey);
+      if (sharedTok) {
+        return { ok: true, token: sharedTok };
+      }
+    } catch {
+      // Fall through to normal OAuth issuance
+    }
+  }
+
   const issued = await issueStatelessAccessToken(row.channel_id, secret, row.id, forceRefresh);
   if (!issued.ok || !issued.data?.accessToken) {
     return { ok: false, error: issued.error || 'ไม่สามารถยืนยันตัวตนกับ LINE OAuth ได้' };
+  }
+  if (hubStub?.setCachedLineToken) {
+    const ttlMs = Math.max(60_000, (issued.data.expiresIn || 900) * 1000 - 180_000);
+    void hubStub.setCachedLineToken(sharedKey, issued.data.accessToken, ttlMs).catch(() => {});
   }
   return { ok: true, token: issued.data.accessToken };
 }
@@ -694,14 +744,64 @@ export async function deliverAdminMessageToLine(
     retryKey,
   });
   const updatedMsg =
-    (await updateMessageLineDelivery(env.DB, message.id, result.method, result.error ?? null)) ?? message;
-  const refreshedRoom = (await getRoomById(env.DB, room.id)) ?? room;
+    (await updateMessageLineDelivery(env.DB, message.id, result.method, result.error ?? null, message)) ?? message;
+  // Derive updated room reply-token state in memory (eliminates redundant 8-SQL getRoomById round-trip!)
+  const updatedRoom: Room =
+    result.method === 'reply'
+      ? { ...room, lineReplyTokenAvailable: false, lineReplyTokenExpiresAt: null }
+      : room;
   return {
     delivered: result.ok,
     message: updatedMsg,
-    room: refreshedRoom,
+    room: updatedRoom,
     error: result.error,
   };
+}
+
+// Free 0-quota LINE Mark as Read API: marks customer messages as "Read" when admin opens/reads the room
+export async function markLineRoomAsReadAsync(env: Env, roomId: string): Promise<void> {
+  try {
+    const claimed = await claimRoomMarkAsReadToken(env.DB, roomId);
+    if (!claimed) return;
+    const channelRow = await getLineChannelRawById(env.DB, claimed.lineChannelId);
+    if (!channelRow || !channelRow.enabled) return;
+    const tokenRes = await resolveChannelAccessToken(env, channelRow);
+    if (!tokenRes.ok) return;
+    let res = await markChatAsRead(tokenRes.token, claimed.markAsReadToken);
+    if (!res.ok && res.status === 401 && channelRow.auth_mode === 'stateless') {
+      const refreshed = await resolveChannelAccessToken(env, channelRow, true);
+      if (refreshed.ok) {
+        await markChatAsRead(refreshed.token, claimed.markAsReadToken);
+      }
+    }
+  } catch {
+    // Non-critical UX enhancement; never fail room read flow
+  }
+}
+
+// Free 0-quota LINE Loading Animation API: displays 3-dot animation on customer's LINE chat when admin accepts
+export async function sendLineLoadingAnimationAsync(
+  env: Env,
+  lineChannelId: string | null | undefined,
+  lineUserId: string | null | undefined,
+  loadingSeconds = 15
+): Promise<void> {
+  if (!lineChannelId || !lineUserId) return;
+  try {
+    const channelRow = await getLineChannelRawById(env.DB, lineChannelId);
+    if (!channelRow || !channelRow.enabled) return;
+    const tokenRes = await resolveChannelAccessToken(env, channelRow);
+    if (!tokenRes.ok) return;
+    let res = await startLoadingAnimation(tokenRes.token, lineUserId, loadingSeconds);
+    if (!res.ok && res.status === 401 && channelRow.auth_mode === 'stateless') {
+      const refreshed = await resolveChannelAccessToken(env, channelRow, true);
+      if (refreshed.ok) {
+        await startLoadingAnimation(refreshed.token, lineUserId, loadingSeconds);
+      }
+    }
+  } catch {
+    // Non-critical UX enhancement
+  }
 }
 
 export async function sendLineContactFormToRoom(
@@ -735,6 +835,10 @@ export async function sendLineContactFormToRoom(
   const flex = buildContactFormFlexMessage(settings.siteName, formUrl, settings.primaryColor);
 
   const sendRes = await sendSmartToLineRoom(env, channelRow, room.id, room.customer.lineUserId, [flex]);
+  const updatedBaseRoom: Room =
+    sendRes.method === 'reply'
+      ? { ...room, lineReplyTokenAvailable: false, lineReplyTokenExpiresAt: null }
+      : room;
   const saved = await saveMessage(env.DB, {
     roomId: room.id,
     customerId: room.customerId,
@@ -745,6 +849,8 @@ export async function sendLineContactFormToRoom(
     channelType: 'line',
     lineDeliveryMethod: sendRes.method,
     lineDeliveryError: sendRes.error ?? null,
+    skipAdminLookup: true,
+    preloadedRoom: updatedBaseRoom,
   });
 
   if (!sendRes.ok) {
@@ -806,6 +912,129 @@ function sanitizeInboundFileExt(contentType: string, fileName?: string, msgType?
 
 export interface LineWebhookHubNotifier {
   onMessageCreated: (message: ChatMessage, room: Room, newQueuedRoomId?: string) => Promise<void>;
+  onMessageUpdated?: (message: ChatMessage, room: Room) => Promise<void>;
+}
+
+interface PendingMediaSyncTask {
+  channelRow: LineChannelRawRow;
+  room: Room;
+  message: ChatMessage;
+  lineMessageId: string;
+  msgType: string;
+  fileName?: string;
+  requestOrigin: string;
+}
+
+export async function syncSingleLineMediaJob(
+  env: Env,
+  task: {
+    channelRow: LineChannelRawRow;
+    room: Room;
+    message: ChatMessage;
+    lineMessageId: string;
+    msgType: string;
+    fileName?: string;
+    accessToken?: string;
+  },
+  onMessageUpdated?: (message: ChatMessage, room: Room) => Promise<void>
+): Promise<void> {
+  const { channelRow, room, message, lineMessageId, msgType, fileName } = task;
+  let accessToken = task.accessToken || '';
+  if (!accessToken) {
+    const tokenRes = await resolveChannelAccessToken(env, channelRow);
+    if (tokenRes.ok) accessToken = tokenRes.token;
+  }
+  if (!accessToken) {
+    const fallbackText = `[ส่ง${msgType === 'image' ? 'รูปภาพ' : msgType === 'video' ? 'วิดีโอ' : msgType === 'audio' ? 'ข้อความเสียง' : 'ไฟล์'}]`;
+    const updated = await updateMessageMediaInDb(env.DB, message.id, { content: fallbackText }, message);
+    if (updated && onMessageUpdated) await onMessageUpdated(updated, room);
+    return;
+  }
+
+  const runStream = async (tok: string, previewOnly: boolean) =>
+    streamLineMessageContentToR2(
+      tok,
+      lineMessageId,
+      env.UPLOADS,
+      (contentType) => {
+        const info = sanitizeInboundFileExt(contentType, fileName, previewOnly ? 'image' : msgType);
+        if (info.ext === '.bin') return null;
+        return {
+          key: `line/${crypto.randomUUID()}${info.ext}`,
+          mime: info.mime,
+          ext: info.ext,
+          isImage: previewOnly ? true : info.isImage,
+        };
+      },
+      { maxBytes: LINE_MAX_INBOUND_BYTES, previewOnly }
+    );
+
+  // For video: fetch lightweight JPEG preview thumbnail instead of storing large video files in R2 (protects 10GB free R2 tier)
+  const isVideoPreviewOnly = msgType === 'video';
+  let dl = await runStream(accessToken, isVideoPreviewOnly);
+  if (!dl.ok && dl.status === 401 && channelRow.auth_mode === 'stateless') {
+    const refreshed = await resolveChannelAccessToken(env, channelRow, true);
+    if (refreshed.ok) {
+      accessToken = refreshed.token;
+      dl = await runStream(accessToken, isVideoPreviewOnly);
+    }
+  }
+
+  // Fallback for oversized images (>5MB): grab lightweight LINE preview thumbnail instead of failing completely
+  let usedPreviewFallback = isVideoPreviewOnly;
+  if (!dl.ok && dl.tooLarge && msgType === 'image') {
+    const prevDl = await runStream(accessToken, true);
+    if (prevDl.ok) {
+      dl = prevDl;
+      usedPreviewFallback = true;
+    }
+  }
+
+  let updated: ChatMessage | null = null;
+  if (dl.ok) {
+    const mediaUrl = resolvePublicMediaUrl(env, dl.key);
+    if (dl.isImage) {
+      const caption = isVideoPreviewOnly
+        ? '[วิดีโอจาก LINE — แสดงภาพตัวอย่างเพื่อประหยัดพื้นที่]'
+        : usedPreviewFallback
+          ? '[รูปภาพขนาดใหญ่เกิน 5MB — แสดงภาพตัวอย่าง]'
+          : '';
+      updated = await updateMessageMediaInDb(
+        env.DB,
+        message.id,
+        { content: caption, imageUrl: mediaUrl },
+        message
+      );
+    } else {
+      const attName = (
+        fileName ||
+        (msgType === 'audio' ? 'ข้อความเสียงจาก LINE.m4a' : `ไฟล์จาก LINE${dl.ext}`)
+      ).slice(0, 180);
+      updated = await updateMessageMediaInDb(
+        env.DB,
+        message.id,
+        {
+          content: '',
+          attachmentUrl: mediaUrl,
+          attachmentName: attName,
+          attachmentMime: dl.mime,
+          attachmentSize: dl.size,
+        },
+        message
+      );
+    }
+  } else {
+    const errText = dl.unsupported
+      ? `[ส่งไฟล์: ${fileName || 'ไม่รองรับประเภทไฟล์นี้'}]`
+      : isVideoPreviewOnly
+        ? '[ส่งวิดีโอจาก LINE (ไม่รองรับการจัดเก็บไฟล์วิดีโอขนาดใหญ่)]'
+        : `[ไม่สามารถโหลดสื่อจาก LINE: ${dl.error}]`;
+    updated = await updateMessageMediaInDb(env.DB, message.id, { content: errText }, message);
+  }
+
+  if (updated && onMessageUpdated) {
+    await onMessageUpdated(updated, room);
+  }
 }
 
 export async function processLineWebhookEvents(
@@ -820,7 +1049,11 @@ export async function processLineWebhookEvents(
   if (!channelRow.enabled) {
     return { processed: 0, shouldNotifyChannels: false };
   }
-  await touchLineChannelWebhook(env.DB, channelRow.id, now, false);
+  // Throttle last_webhook_at writes to at most once every 10 minutes (>95% fewer D1 writes on line_channels!)
+  const lastTouch = typeof channelRow.last_webhook_at === 'number' ? channelRow.last_webhook_at : 0;
+  if (webhookWasInactive || now - lastTouch > WEBHOOK_TOUCH_THROTTLE_MS) {
+    await touchLineChannelWebhook(env.DB, channelRow.id, now, false);
+  }
   if (events.length === 0) {
     return { processed: 0, shouldNotifyChannels: webhookWasInactive };
   }
@@ -830,6 +1063,7 @@ export async function processLineWebhookEvents(
   let accessToken = tokenRes.ok ? tokenRes.token : '';
   let processed = 0;
   let shouldNotifyChannels = webhookWasInactive;
+  const pendingMediaTasks: PendingMediaSyncTask[] = [];
 
   const fetchProfileWithRefresh = async (userId: string) => {
     if (!accessToken) return null;
@@ -848,6 +1082,17 @@ export async function processLineWebhookEvents(
     const userId = ev.source?.userId;
     if (!userId || ev.source?.type !== 'user') continue;
     const eventTs = typeof ev.timestamp === 'number' && ev.timestamp > 0 ? ev.timestamp : Date.now();
+    const isStandby = ev.mode === 'standby';
+    const isRedelivery = Boolean(ev.deliveryContext?.isRedelivery);
+
+    // Deduplicate all event types (follow/unfollow/message) by webhookEventId (ULID)
+    if (ev.webhookEventId) {
+      const isNewEvent = await recordLineWebhookEventIfNew(env.DB, ev.webhookEventId, channelRow.id, now);
+      if (!isNewEvent) {
+        processed++;
+        continue;
+      }
+    }
 
     if (ev.type === 'unfollow') {
       await markLineCustomerUnfollowed(env.DB, channelRow.id, userId, eventTs);
@@ -877,8 +1122,8 @@ export async function processLineWebhookEvents(
       });
       shouldNotifyChannels = true;
 
-      // Optionally send ZZChat welcome blocks via free Reply API on follow
-      if (channelRow.welcome_on_follow && ev.replyToken && accessToken) {
+      // Optionally send ZZChat welcome blocks via free Reply API on follow (skip if standby mode or redelivery!)
+      if (!isStandby && !isRedelivery && channelRow.welcome_on_follow && ev.replyToken && accessToken) {
         const settings = await getSiteSettings(env.DB);
         if (settings.welcomeEnabled) {
           const blocks = getEffectiveWelcomeBlocks(settings);
@@ -904,13 +1149,18 @@ export async function processLineWebhookEvents(
 
     if (ev.type === 'message' && ev.message) {
       const m = ev.message;
-      // Only fetch LINE profile when customer is new, has no display name, or cache expired (>12h)
-      const existingMeta = await getExistingLineCustomerMeta(env.DB, channelRow.id, userId);
+      // Single customer SELECT reused by upsertLineCustomer (eliminates duplicate customer read + duplicate last_seen_at write!)
+      const existingRow = await getExistingLineCustomerRow(env.DB, channelRow.id, userId);
+      const existingDisplay = existingRow ? String(existingRow.line_display_name ?? '') : '';
+      const existingSyncedAt =
+        existingRow && typeof existingRow.line_profile_synced_at === 'number'
+          ? existingRow.line_profile_synced_at
+          : null;
       const needsProfileFetch =
-        !existingMeta ||
-        !existingMeta.lineDisplayName ||
-        !existingMeta.profileSyncedAt ||
-        Date.now() - existingMeta.profileSyncedAt > LINE_PROFILE_CACHE_TTL_MS;
+        !existingRow ||
+        !existingDisplay ||
+        !existingSyncedAt ||
+        Date.now() - existingSyncedAt > LINE_PROFILE_CACHE_TTL_MS;
 
       let displayName = '';
       let pictureUrl: string | null = null;
@@ -931,10 +1181,17 @@ export async function processLineWebhookEvents(
         avatarUrl: pictureUrl,
         followStatus: 'following',
         profileSyncedAt,
+        existingRow,
+        skipLastSeenUpdateIfUnchanged: true,
         now: eventTs,
       });
 
-      const replyExpiresAt = ev.replyToken ? Date.now() + REPLY_TOKEN_SAFE_TTL_MS : null;
+      // Only store replyToken if not standby and (for redelivery) still within LINE's 20-min absolute ceiling
+      const replyTokenUsable =
+        !isStandby &&
+        Boolean(ev.replyToken) &&
+        (!isRedelivery || Date.now() - eventTs < REPLY_TOKEN_REDELIVERY_MAX_AGE_MS);
+      const replyExpiresAt = replyTokenUsable ? Date.now() + REPLY_TOKEN_SAFE_TTL_MS : null;
       const initialPreview =
         m.type === 'text'
           ? m.text || ''
@@ -954,17 +1211,12 @@ export async function processLineWebhookEvents(
         customerId: cust.customerId,
         lineChannelId: channelRow.id,
         defaultCategoryId: channelRow.default_category_id || 'cat_general',
-        replyToken: ev.replyToken ?? null,
+        replyToken: replyTokenUsable ? (ev.replyToken ?? null) : null,
         replyTokenExpiresAt: replyExpiresAt,
+        markAsReadToken: typeof m.markAsReadToken === 'string' && m.markAsReadToken.trim() ? m.markAsReadToken.trim() : null,
         previewText: initialPreview,
         now: eventTs,
       });
-
-      // Deduplicate BEFORE downloading LINE media & writing to R2 (prevents orphan R2 objects on redelivery)
-      if (m.id && (await hasExternalMessageInRoom(env.DB, roomInfo.roomId, m.id))) {
-        processed++;
-        continue;
-      }
 
       let content = '';
       let imageUrl: string | null = null;
@@ -973,6 +1225,7 @@ export async function processLineWebhookEvents(
       let attachmentMime: string | null = null;
       let attachmentSize: number | null = null;
       let allowExternalImageUrl = false;
+      let needsAsyncMediaSync = false;
 
       if (m.type === 'text') {
         content = m.text || '';
@@ -988,43 +1241,30 @@ export async function processLineWebhookEvents(
             : '';
         content = `[ตำแหน่งที่ตั้ง] ${parts || 'แชร์พิกัด'}${mapLink ? `\n${mapLink}` : ''}`;
       } else if (m.type === 'image' || m.type === 'video' || m.type === 'audio' || m.type === 'file') {
-        if (accessToken) {
-          let dl = await downloadLineMessageContent(accessToken, m.id);
-          if (!dl.ok && dl.status === 401 && channelRow.auth_mode === 'stateless') {
-            const refreshed = await resolveChannelAccessToken(env, channelRow, true);
-            if (refreshed.ok) {
-              accessToken = refreshed.token;
-              dl = await downloadLineMessageContent(accessToken, m.id);
-            }
-          }
-          if (dl.ok) {
-            const info = sanitizeInboundFileExt(dl.contentType, m.fileName, m.type);
-            if (info.ext !== '.bin') {
-              const key = `line/${crypto.randomUUID()}${info.ext}`;
-              await env.UPLOADS.put(key, dl.data, {
-                httpMetadata: { contentType: info.mime },
-              });
-              const r2Path = `/uploads/${key}`;
-              if (info.isImage) {
-                imageUrl = r2Path;
-              } else {
-                attachmentUrl = r2Path;
-                attachmentName =
-                  (m.fileName || (m.type === 'audio' ? 'ข้อความเสียงจาก LINE.m4a' : m.type === 'video' ? 'วิดีโอจาก LINE.mp4' : `ไฟล์จาก LINE${info.ext}`)).slice(
-                    0,
-                    180
-                  );
-                attachmentMime = info.mime;
-                attachmentSize = dl.data.byteLength;
-              }
+        // LINE Spec: external contentProvider (e.g. LIFF share) must NEVER call api-data.line.me/.../content
+        if (m.contentProvider?.type === 'external' && m.contentProvider.originalContentUrl) {
+          const extUrl = m.contentProvider.originalContentUrl.trim();
+          if (extUrl.startsWith('https://')) {
+            if (m.type === 'image') {
+              imageUrl = extUrl;
+              allowExternalImageUrl = true;
             } else {
-              content = `[ส่งไฟล์: ${m.fileName || 'ไม่รองรับประเภทไฟล์นี้'}]`;
+              content = `[${m.type === 'video' ? 'วิดีโอ' : m.type === 'audio' ? 'ข้อความเสียง' : 'ไฟล์'}ภายนอก] ${extUrl}`;
             }
           } else {
-            content = `[ไม่สามารถโหลดสื่อจาก LINE: ${dl.error}]`;
+            content = `[ส่งสื่อภายนอก (${m.type})]`;
           }
         } else {
-          content = `[ส่ง${m.type === 'image' ? 'รูปภาพ' : m.type === 'video' ? 'วิดีโอ' : m.type === 'audio' ? 'ข้อความเสียง' : 'ไฟล์'}]`;
+          // 2-Phase Real-time: save placeholder & push to Admin Inbox IMMEDIATELY (<150ms), sync media in Phase 2!
+          content =
+            m.type === 'image'
+              ? '[กำลังโหลดรูปภาพจาก LINE...]'
+              : m.type === 'video'
+                ? '[กำลังโหลดตัวอย่างวิดีโอจาก LINE...]'
+                : m.type === 'audio'
+                  ? '[กำลังโหลดข้อความเสียงจาก LINE...]'
+                  : `[กำลังโหลดไฟล์: ${m.fileName || 'เอกสาร'}...]`;
+          needsAsyncMediaSync = true;
         }
       } else {
         content = `[ข้อความประเภท ${m.type} จาก LINE]`;
@@ -1045,14 +1285,29 @@ export async function processLineWebhookEvents(
         channelType: 'line',
         externalMessageId: m.id,
         allowExternalImageUrl,
+        skipExternalDedupCheck: true,
+        skipCustomerLastSeenUpdate: cust.wroteCustomer,
       });
 
       if (saved.created) {
-        // Composite DO RPC when opening a new room (saves 1 DO RPC per new LINE room)
+        // Phase 1: Push to Admin Inbox IMMEDIATELY (even before media finishes downloading!)
         await notifier.onMessageCreated(saved.message, saved.room, roomInfo.isNewRoom ? roomInfo.roomId : undefined);
 
-        // Send free outside-business-hours auto-reply once when opening a new room after hours
+        if (needsAsyncMediaSync) {
+          pendingMediaTasks.push({
+            channelRow,
+            room: saved.room,
+            message: saved.message,
+            lineMessageId: m.id,
+            msgType: m.type,
+            fileName: m.fileName,
+            requestOrigin,
+          });
+        }
+
+        // Send free outside-business-hours auto-reply once when opening a new room after hours (skip in standby mode)
         if (
+          !isStandby &&
           roomInfo.isNewRoom &&
           !roomInfo.isOpenBusinessHours &&
           channelRow.send_offline_auto_reply &&
@@ -1082,6 +1337,8 @@ export async function processLineWebhookEvents(
                 lineDeliveryMethod: 'reply',
                 preserveUnread: true,
                 preservePreview: true,
+                skipAdminLookup: true,
+                preloadedRoom: { ...saved.room, lineReplyTokenAvailable: false, lineReplyTokenExpiresAt: null },
               });
               await notifier.onMessageCreated(awaySaved.message, awaySaved.room);
             }
@@ -1089,6 +1346,44 @@ export async function processLineWebhookEvents(
         }
       }
       processed++;
+    }
+  }
+
+  // Phase 2: Media download — enqueue to Cloudflare Queues if bound (15-min timeout + DLQ), else stream in PARALLEL!
+  if (pendingMediaTasks.length > 0) {
+    if (env.LINE_QUEUE) {
+      await env.LINE_QUEUE.sendBatch(
+        pendingMediaTasks.map((t) => ({
+          body: {
+            kind: 'line_media_sync',
+            channelId: t.channelRow.id,
+            roomId: t.room.id,
+            messageId: t.message.id,
+            lineMessageId: t.lineMessageId,
+            msgType: t.msgType,
+            fileName: t.fileName,
+            requestOrigin: t.requestOrigin,
+          } satisfies LineQueueJob,
+        }))
+      );
+    } else {
+      await Promise.allSettled(
+        pendingMediaTasks.map((t) =>
+          syncSingleLineMediaJob(
+            env,
+            {
+              channelRow: t.channelRow,
+              room: t.room,
+              message: t.message,
+              lineMessageId: t.lineMessageId,
+              msgType: t.msgType,
+              fileName: t.fileName,
+              accessToken,
+            },
+            notifier.onMessageUpdated
+          )
+        )
+      );
     }
   }
 
@@ -1198,6 +1493,37 @@ export async function executeLineBroadcast(
     createdByAdminId: params.adminId,
   });
 
+  // Phase C: When Cloudflare Queue (LINE_QUEUE) is bound, fan out 500-recipient chunks asynchronously
+  // (removes 20,000-recipient HTTP cap, respects 200 req/s rate limit, 15-min timeout + automatic retries)
+  if (env.LINE_QUEUE) {
+    const chunks: string[][] = [];
+    for (let i = 0; i < recipients.length; i += MULTICAST_CHUNK_SIZE) {
+      chunks.push(recipients.slice(i, i + MULTICAST_CHUNK_SIZE));
+    }
+    const jobs = chunks.map((chunk, idx) => ({
+      body: {
+        kind: 'line_multicast_chunk' as const,
+        broadcastId,
+        lineChannelId: row.id,
+        chunkIdx: idx + 1,
+        totalChunks: chunks.length,
+        recipients: chunk,
+        messages: built.messages as unknown as Array<Record<string, unknown>>,
+        requestOrigin: params.requestOrigin || '',
+      } satisfies LineQueueJob,
+    }));
+    // Cloudflare Queues sendBatch accepts up to 100 messages per call
+    for (let i = 0; i < jobs.length; i += 100) {
+      await env.LINE_QUEUE.sendBatch(jobs.slice(i, i + 100));
+    }
+    return {
+      ok: true,
+      broadcastId,
+      sentRecipients: recipients.length,
+      failedChunks: 0,
+    };
+  }
+
   let sentRecipients = 0;
   let failedChunks = 0;
   let lastError = '';
@@ -1266,6 +1592,108 @@ export async function executeLineBroadcast(
       failedChunks: Math.max(1, failedChunks),
       error: errMsg,
     };
+  }
+}
+
+export async function processLineQueueBatch(
+  batch: MessageBatch<LineQueueJob>,
+  env: Env,
+  onMessageUpdated: (message: ChatMessage, room: Room) => Promise<void>
+): Promise<void> {
+  for (const qMsg of batch.messages) {
+    const job = qMsg.body;
+    try {
+      if (job.kind === 'line_media_sync') {
+        const [channelRow, room, message] = await Promise.all([
+          getLineChannelRawById(env.DB, job.channelId),
+          getRoomById(env.DB, job.roomId),
+          getMessageById(env.DB, job.messageId),
+        ]);
+        if (!channelRow || !room || !message) {
+          qMsg.ack();
+          continue;
+        }
+        await syncSingleLineMediaJob(
+          env,
+          {
+            channelRow,
+            room,
+            message,
+            lineMessageId: job.lineMessageId,
+            msgType: job.msgType,
+            fileName: job.fileName,
+          },
+          onMessageUpdated
+        );
+        qMsg.ack();
+      } else if (job.kind === 'line_multicast_chunk') {
+        const channelRow = await getLineChannelRawById(env.DB, job.lineChannelId);
+        if (!channelRow || !channelRow.enabled) {
+          qMsg.ack();
+          continue;
+        }
+        const tokenRes = await resolveChannelAccessToken(env, channelRow);
+        if (!tokenRes.ok) {
+          qMsg.retry({ delaySeconds: 10 });
+          continue;
+        }
+        let accessToken = tokenRes.token;
+        const chunkRetryKey = await deriveDeterministicRetryUuid(`${job.broadcastId}:chunk:${job.chunkIdx}`);
+        let res = await multicastMessage(
+          accessToken,
+          job.recipients,
+          job.messages as unknown as LineOutboundMessage[],
+          chunkRetryKey
+        );
+        if (!res.ok && res.status === 401 && channelRow.auth_mode === 'stateless') {
+          const refreshed = await resolveChannelAccessToken(env, channelRow, true);
+          if (refreshed.ok) {
+            accessToken = refreshed.token;
+            res = await multicastMessage(
+              accessToken,
+              job.recipients,
+              job.messages as unknown as LineOutboundMessage[],
+              chunkRetryKey
+            );
+          }
+        }
+        // Retry transient 5xx / 429 rate-limit errors via Cloudflare Queues exponential backoff
+        if (!res.ok && !res.quotaExceeded && (res.status === 0 || res.status === 429 || res.status >= 500)) {
+          qMsg.retry({ delaySeconds: 15 });
+          continue;
+        }
+        const prog = await incrementLineBroadcastProgress(
+          env.DB,
+          job.broadcastId,
+          res.ok ? job.recipients.length : 0,
+          res.ok ? 0 : 1,
+          res.ok ? '' : res.error || 'ส่ง Multicast ไม่สำเร็จ'
+        );
+        if (prog && (prog.sentRecipients + prog.failedChunks * MULTICAST_CHUNK_SIZE >= prog.estimatedRecipients || job.chunkIdx >= job.totalChunks)) {
+          const finalStatus =
+            prog.failedChunks === 0 ? 'completed' : prog.sentRecipients > 0 ? 'partial_failed' : 'failed';
+          await updateLineBroadcastRecord(env.DB, job.broadcastId, {
+            sentRecipients: prog.sentRecipients,
+            failedChunks: prog.failedChunks,
+            status: finalStatus,
+            errorMessage: res.ok ? '' : res.error || '',
+          });
+          await refreshLineChannelQuota(env, channelRow.id, job.requestOrigin).catch(() => {});
+        }
+        qMsg.ack();
+      } else {
+        qMsg.ack();
+      }
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          message: 'line_queue_job_error',
+          kind: job?.kind,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+      qMsg.retry({ delaySeconds: 10 });
+    }
   }
 }
 

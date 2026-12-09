@@ -20,6 +20,7 @@ export interface LineApiResult<T = unknown> {
   data?: T;
   error?: string;
   rawError?: string;
+  duplicate?: boolean;
   invalidReplyToken?: boolean;
   quotaExceeded?: boolean;
   unverifiedAccount?: boolean;
@@ -113,7 +114,7 @@ function translateLineError(status: number, bodyMessage: string): string {
   return bodyMessage || `LINE API ตอบกลับข้อผิดพลาด (HTTP ${status})`;
 }
 
-async function parseLineJsonResponse<T>(res: Response): Promise<LineApiResult<T>> {
+async function parseLineJsonResponse<T>(res: Response, hasRetryKey = false): Promise<LineApiResult<T>> {
   const status = res.status;
   const text = await res.text().catch(() => '');
   let parsed: Record<string, unknown> | null = null;
@@ -127,6 +128,11 @@ async function parseLineJsonResponse<T>(res: Response): Promise<LineApiResult<T>
 
   if (res.ok) {
     return { ok: true, status, data: (parsed as T) ?? ({} as T) };
+  }
+
+  // Per LINE Messaging API spec: HTTP 409 Conflict with X-Line-Retry-Key means the request was already accepted & delivered
+  if (status === 409 && hasRetryKey) {
+    return { ok: true, status: 409, duplicate: true, data: (parsed as T) ?? ({} as T) };
   }
 
   const msg =
@@ -239,7 +245,7 @@ async function lineRequest<T>(
       body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    return parseLineJsonResponse<T>(res);
+    return parseLineJsonResponse<T>(res, Boolean(options?.retryKey));
   } catch (err) {
     return {
       ok: false,
@@ -292,14 +298,39 @@ export async function getUserProfile(accessToken: string, userId: string): Promi
   return lineRequest<LineUserProfile>(`/v2/bot/profile/${encodeURIComponent(userId)}`, accessToken);
 }
 
-export async function getFollowerIds(
+// Free 0-quota LINE Messaging API: marks customer messages as "Read" in LINE app
+export async function markChatAsRead(
   accessToken: string,
-  start?: string,
-  limit = 1000
-): Promise<LineApiResult<{ userIds: string[]; next?: string }>> {
-  const params = new URLSearchParams({ limit: String(Math.max(1, Math.min(1000, limit))) });
-  if (start) params.set('start', start);
-  return lineRequest<{ userIds: string[]; next?: string }>(`/v2/bot/followers/ids?${params.toString()}`, accessToken);
+  markAsReadToken: string
+): Promise<LineApiResult<Record<string, unknown>>> {
+  return lineRequest('/v2/bot/chat/markAsRead', accessToken, {
+    method: 'POST',
+    body: { markAsReadToken },
+  });
+}
+
+// Free 0-quota LINE Messaging API: shows typing/loading dots (5-60s, multiple of 5) in customer's LINE chat
+export async function startLoadingAnimation(
+  accessToken: string,
+  chatId: string,
+  loadingSeconds = 15
+): Promise<LineApiResult<Record<string, unknown>>> {
+  const clamped = Math.max(5, Math.min(60, Math.round(loadingSeconds / 5) * 5));
+  return lineRequest('/v2/bot/chat/loading/start', accessToken, {
+    method: 'POST',
+    body: { chatId, loadingSeconds: clamped },
+  });
+}
+
+export async function getLineTranscodingStatus(
+  accessToken: string,
+  messageId: string
+): Promise<LineApiResult<{ status: 'processing' | 'succeeded' | 'failed' }>> {
+  return lineRequest<{ status: 'processing' | 'succeeded' | 'failed' }>(
+    `/v2/bot/message/${encodeURIComponent(messageId)}/content/transcoding`,
+    accessToken,
+    { baseUrl: LINE_DATA_API_BASE }
+  );
 }
 
 export async function replyMessage(
@@ -351,30 +382,92 @@ export async function multicastMessage(
   });
 }
 
-export async function downloadLineMessageContent(
+export const LINE_MAX_INBOUND_BYTES = 5 * 1024 * 1024; // 5 MB (matches ZZChat R2 storage policy)
+
+export async function streamLineMessageContentToR2(
   accessToken: string,
   messageId: string,
-  maxBytes = 10 * 1024 * 1024
-): Promise<{ ok: true; data: Uint8Array; contentType: string } | { ok: false; status?: number; error: string }> {
+  bucket: R2Bucket,
+  resolveKeyAndMeta: (contentType: string) => { key: string; mime: string; ext: string; isImage: boolean } | null,
+  options?: { maxBytes?: number; previewOnly?: boolean }
+): Promise<
+  | { ok: true; key: string; mime: string; ext: string; isImage: boolean; size: number }
+  | { ok: false; status?: number; tooLarge?: boolean; unsupported?: boolean; error: string }
+> {
+  const maxBytes = options?.maxBytes ?? LINE_MAX_INBOUND_BYTES;
+  const suffix = options?.previewOnly ? '/content/preview' : '/content';
   try {
-    const res = await fetch(`${LINE_DATA_API_BASE}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+    const res = await fetch(`${LINE_DATA_API_BASE}/v2/bot/message/${encodeURIComponent(messageId)}${suffix}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${accessToken}` },
       signal: AbortSignal.timeout(20_000),
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
       return { ok: false, status: res.status, error: `ดาวน์โหลดไฟล์จาก LINE ไม่สำเร็จ (HTTP ${res.status})` };
     }
-    const contentLength = Number(res.headers.get('content-length') || '0');
-    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      return { ok: false, error: 'ขนาดไฟล์จาก LINE เกิน 10MB' };
-    }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
-      return { ok: false, error: 'ขนาดไฟล์จาก LINE ไม่ถูกต้องหรือเกิน 10MB' };
-    }
     const contentType = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
-    return { ok: true, data: buf, contentType };
+    const contentLengthHeader = res.headers.get('content-length');
+    const contentLength = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      void res.body?.cancel().catch(() => {});
+      return { ok: false, tooLarge: true, error: `ขนาดไฟล์เกิน ${Math.round(maxBytes / (1024 * 1024))}MB` };
+    }
+
+    const meta = resolveKeyAndMeta(contentType);
+    if (!meta) {
+      void res.body?.cancel().catch(() => {});
+      return { ok: false, unsupported: true, error: 'ไม่รองรับประเภทไฟล์นี้' };
+    }
+
+    // Fast 0-copy streaming path into R2 when Content-Length is known (avoids buffering MBs into Worker V8 RAM!)
+    if (Number.isFinite(contentLength) && contentLength > 0 && res.body) {
+      const fixed = new FixedLengthStream(contentLength);
+      const pipePromise = res.body.pipeTo(fixed.writable);
+      const putPromise = bucket.put(meta.key, fixed.readable, {
+        httpMetadata: { contentType: meta.mime },
+      });
+      await Promise.all([pipePromise, putPromise]);
+      return { ok: true, ...meta, size: contentLength };
+    }
+
+    // Chunked fallback without Content-Length: read stream incrementally and abort immediately if > maxBytes
+    if (!res.body) {
+      return { ok: false, error: 'ไม่พบเนื้อหาไฟล์จาก LINE' };
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, tooLarge: true, error: `ขนาดไฟล์เกิน ${Math.round(maxBytes / (1024 * 1024))}MB` };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (total === 0) {
+      return { ok: false, error: 'ไฟล์จาก LINE ว่างเปล่า' };
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    await bucket.put(meta.key, merged, {
+      httpMetadata: { contentType: meta.mime },
+    });
+    return { ok: true, ...meta, size: total };
   } catch (err) {
     return {
       ok: false,

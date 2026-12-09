@@ -1,10 +1,8 @@
-import nodeCrypto from 'node:crypto';
 import type { Admin, AdminPermissions } from '../src/shared/types.ts';
 import { ALL_PERMISSIONS } from '../src/shared/types.ts';
 
 const PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_KEY_BITS = 256;
-const SCRYPT_KEYLEN = 64;
 const MAX_PASSWORD_LENGTH = 128;
 const CUSTOMER_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const encoder = new TextEncoder();
@@ -113,20 +111,6 @@ export async function verifyPassword(password: string, storedHash: string): Prom
     if (!salt || !expected) return false;
     const derived = await derivePbkdf2(password, salt, iterations);
     return timingSafeEqualBytes(derived, expected);
-  }
-
-  // Legacy Node.js scrypt format (`saltHex:derivedHex`)
-  if (storedHash.includes(':')) {
-    const [salt, keyHex] = storedHash.split(':');
-    if (!salt || !keyHex) return false;
-    const expected = hexToBytes(keyHex);
-    if (!expected) return false;
-    try {
-      const derived = nodeCrypto.scryptSync(password, salt, SCRYPT_KEYLEN);
-      return timingSafeEqualBytes(new Uint8Array(derived), expected);
-    } catch {
-      return false;
-    }
   }
 
   return false;

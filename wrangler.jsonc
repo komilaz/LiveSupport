@@ -3,13 +3,11 @@
   "name": "zzchat-chat1",
   "main": "workers/index.ts",
   "compatibility_date": "2026-12-03",
-  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
   "upload_source_maps": true,
-  "placement": {
-    "mode": "smart"
-  },
+  // Edge-first placement near Thai users (BKK) + ChatHub DO pinned to apac-se + D1 in APAC
+  // (avoids Smart Placement conflict with run_worker_first & Static Assets)
   // Uncomment and set your Custom Domain when deploying chat1 to Cloudflare:
   // "routes": [
   //   { "pattern": "chat1.yourdomain.com", "custom_domain": true }
@@ -18,7 +16,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/", "/api/*", "/ws/*", "/widget.js", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
+    "run_worker_first": ["/api/*", "/ws/*", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
   },
   "d1_databases": [
     {

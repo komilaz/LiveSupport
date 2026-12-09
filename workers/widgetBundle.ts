@@ -118,21 +118,9 @@ export function buildWidgetScript(): string {
     errorText: '',
     chatDraft: '',
     submitting: false,
-    csatSelected: 0,
-    csatComment: '',
-    csatSubmitting: false,
+    hasMoreMessages: false,
+    loadingOlderMessages: false,
   };
-
-  // Inject Google Fonts <link> into host document.head once (@import inside Shadow DOM is ignored by Chrome/Safari)
-  try {
-    if (!document.getElementById('zzchat-widget-fonts')) {
-      var fontLink = document.createElement('link');
-      fontLink.id = 'zzchat-widget-fonts';
-      fontLink.rel = 'stylesheet';
-      fontLink.href = 'https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap';
-      document.head.appendChild(fontLink);
-    }
-  } catch (e) {}
 
   var host = document.createElement('div');
   host.id = 'zzchat-widget-host';
@@ -170,7 +158,7 @@ export function buildWidgetScript(): string {
       --ed-bubble-in: #f1f5f9;
       --ed-bubble-in-fg: #0f172a;
       --ed-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(15, 23, 42, 0.06);
-      font-family: "Plus Jakarta Sans", "IBM Plex Sans Thai", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", "Leelawadee UI", "Tahoma", sans-serif;
     }
 
     .ed-root[data-theme="dark"] {
@@ -1250,69 +1238,83 @@ export function buildWidgetScript(): string {
       .catch(function () {});
   }
 
-  function fetchCategories() {
-    return fetchWithTimeout(apiBase + '/api/categories', {}, 8000)
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (data) {
-        if (isDestroyed) return;
-        if (Array.isArray(data) && data.length > 0) {
-          categoriesLoaded = true;
-          state.categories = data;
-          if (!state.formDraft.categoryId) {
-            state.formDraft.categoryId = data[0].id;
-          }
-          // Update category <select> in place without stealing focus from pre-chat inputs
-          var sel = bodySlot.querySelector('.ed-select');
-          if (sel && !state.room) {
-            sel.innerHTML = '';
-            data.forEach(function (c) {
-              var opt = document.createElement('option');
-              opt.value = c.id;
-              opt.textContent = c.name;
-              sel.appendChild(opt);
-            });
-            sel.value = state.formDraft.categoryId || data[0].id;
-          }
-        }
-      })
-      .catch(function () {});
+  function applyBootstrapCategories(data) {
+    if (!Array.isArray(data) || data.length === 0) return;
+    categoriesLoaded = true;
+    state.categories = data;
+    if (!state.formDraft.categoryId) {
+      state.formDraft.categoryId = data[0].id;
+    }
+    var sel = bodySlot.querySelector('.ed-select');
+    if (sel && !state.room) {
+      sel.innerHTML = '';
+      data.forEach(function (c) {
+        var opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = c.name;
+        sel.appendChild(opt);
+      });
+      sel.value = state.formDraft.categoryId || data[0].id;
+    }
   }
 
-  function fetchPublicFaqs() {
-    return fetchWithTimeout(apiBase + '/api/faqs/public', {}, 8000)
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (data) {
-        if (isDestroyed) return;
-        if (Array.isArray(data)) {
-          faqsLoaded = true;
-          state.faqs = data;
-          if (!state.submitting) {
-            if (state.room) {
-              renderFooterSlot();
-              renderOverlaySlot();
-            } else {
-              // Reveal the pre-chat FAQ tab in statusSlot without disturbing form inputs in bodySlot
-              renderStatusSlot();
-              if (state.preChatTab === 'faq') {
-                renderBodySlot(false);
-              }
-            }
-          }
+  function applyBootstrapFaqs(data) {
+    if (!Array.isArray(data)) return;
+    faqsLoaded = true;
+    state.faqs = data;
+    if (!state.submitting) {
+      if (state.room) {
+        renderFooterSlot();
+        renderOverlaySlot();
+      } else {
+        renderStatusSlot();
+        if (state.preChatTab === 'faq') {
+          renderBodySlot(false);
         }
-      })
-      .catch(function () {});
+      }
+    }
   }
 
-  // Lazy-load categories & FAQs only when visitor actually opens the chat panel (saves 2-3 Worker reqs per passive pageview)
+  // Lazy-load categories & FAQs in ONE unified /api/widget/bootstrap request when visitor opens the chat panel
+  var bootstrapLoading = false;
   function ensurePanelDataLoaded() {
-    if (!categoriesLoaded && !categoriesLoading) {
-      categoriesLoading = true;
-      fetchCategories().finally(function () { categoriesLoading = false; });
-    }
-    if (!faqsLoaded && !faqsLoading) {
-      faqsLoading = true;
-      fetchPublicFaqs().finally(function () { faqsLoading = false; });
-    }
+    if (categoriesLoaded && faqsLoaded) return;
+    if (bootstrapLoading) return;
+    bootstrapLoading = true;
+    categoriesLoading = true;
+    faqsLoading = true;
+    fetchWithTimeout(apiBase + '/api/widget/bootstrap', {}, 8000)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (isDestroyed || !data || typeof data !== 'object') return;
+        if (data.siteSettings && data.siteSettings.siteName) {
+          state.siteSettings = data.siteSettings;
+          writeCachedSiteSettings(data.siteSettings);
+          if (!explicitTitleAttr) {
+            brandTitle = data.siteSettings.siteName + ' Support';
+          }
+          applyBrandingVars();
+          renderHeaderSlot();
+        }
+        if (Array.isArray(data.categories)) applyBootstrapCategories(data.categories);
+        if (Array.isArray(data.faqs)) applyBootstrapFaqs(data.faqs);
+      })
+      .catch(function () {})
+      .finally(function () {
+        bootstrapLoading = false;
+        categoriesLoading = false;
+        faqsLoading = false;
+      });
+  }
+
+  function persistSavedSession(sessionToken, roomStatus) {
+    if (!sessionToken) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        sessionToken: sessionToken,
+        roomStatus: roomStatus || 'queued'
+      }));
+    } catch (e) {}
   }
 
   function loadLocalFaqItems(roomId) {
@@ -1445,7 +1447,11 @@ export function buildWidgetScript(): string {
 
       state.room = event.room;
       state.messages = Array.isArray(event.messages) ? event.messages : [];
+      state.hasMoreMessages = !!event.hasMoreMessages;
       state.localFaqItems = loadLocalFaqItems(event.room && event.room.id);
+      if (state.sessionToken && event.room && event.room.status) {
+        persistSavedSession(state.sessionToken, event.room.status);
+      }
       if (event.siteSettings) {
         state.siteSettings = event.siteSettings;
         writeCachedSiteSettings(event.siteSettings);
@@ -1481,6 +1487,9 @@ export function buildWidgetScript(): string {
         if (event.room.status === 'resolved') {
           state.confirmEndOpen = false;
         }
+        if (state.sessionToken && event.room.status) {
+          persistSavedSession(state.sessionToken, event.room.status);
+        }
         renderHeaderSlot();
         renderStatusSlot();
         if (prevStatus !== event.room.status) {
@@ -1496,6 +1505,9 @@ export function buildWidgetScript(): string {
           state.room = event.room;
           if (event.room.status === 'resolved') {
             state.confirmEndOpen = false;
+          }
+          if (state.sessionToken && event.room.status) {
+            persistSavedSession(state.sessionToken, event.room.status);
           }
         }
         if (!state.open && event.message.senderType === 'admin') {
@@ -1639,7 +1651,7 @@ export function buildWidgetScript(): string {
       });
   }
 
-  function startSession(firstName, lastName, phone, categoryId, forceNewRoom, resumeToken) {
+  function startSession(firstName, lastName, phone, categoryId, forceNewRoom, resumeToken, resumeOnly) {
     if (!resumeToken) {
       state.leftNotice = '';
       state.preChatTab = 'form';
@@ -1662,6 +1674,7 @@ export function buildWidgetScript(): string {
       categoryId: categoryId || state.formDraft.categoryId || 'cat_general',
       forceNewRoom: !!forceNewRoom
     };
+    if (resumeOnly) reqBody.resumeOnly = true;
     if (tokenToSend) reqBody.sessionToken = tokenToSend;
     if (!resumeToken) {
       reqBody.firstName = firstName;
@@ -1681,6 +1694,9 @@ export function buildWidgetScript(): string {
           if (!r.ok) {
             throw new Error((parsed && parsed.error) || ('ไม่สามารถเริ่มแชตได้ (รหัส ' + r.status + ')'));
           }
+          if (parsed && parsed.hasActiveRoom === false) {
+            return parsed;
+          }
           if (!parsed || !parsed.room || !parsed.customer) {
             throw new Error('ข้อมูลห้องแชตจากเซิร์ฟเวอร์ไม่สมบูรณ์ กรุณาลองใหม่');
           }
@@ -1690,20 +1706,30 @@ export function buildWidgetScript(): string {
       .then(function (data) {
         if (isDestroyed) return;
         state.submitting = false;
+        // P0-1 Ghost Room Prevention: if auto-resume found no open queued/active room, stay idle & never open WS
+        if (data && data.hasActiveRoom === false) {
+          if (tokenToSend) {
+            persistSavedSession(tokenToSend, 'resolved');
+          } else {
+            try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+          }
+          return;
+        }
         state.customer = data.customer;
         state.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : (tokenToSend || '');
         state.isReturning = !!data.isReturning;
         state.room = data.room;
         state.messages = Array.isArray(data.messages) ? data.messages : [];
+        state.hasMoreMessages = !!data.hasMoreMessages;
         state.localFaqItems = loadLocalFaqItems(data.room && data.room.id);
         state.faqDrawerOpen = false;
         if (state.sessionToken) {
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify({ sessionToken: state.sessionToken }));
-          } catch (e) {}
+          persistSavedSession(state.sessionToken, data.room && data.room.status ? data.room.status : 'queued');
         }
         closeWsSafely();
-        connectWs();
+        if (!data.room || data.room.status !== 'resolved') {
+          connectWs();
+        }
         render(true);
       })
       .catch(function (err) {
@@ -1718,6 +1744,42 @@ export function buildWidgetScript(): string {
           ? 'การเชื่อมต่อหมดเวลา กรุณากดเริ่มการสนทนาอีกครั้ง'
           : ((err && err.message) || 'เกิดข้อผิดพลาดในการเชื่อมต่อ กรุณาลองใหม่');
         render(false);
+      });
+  }
+
+  function loadOlderCustomerMessages() {
+    if (!state.room || !state.sessionToken || state.loadingOlderMessages || !state.hasMoreMessages) return;
+    var oldestTs = state.messages.length > 0 ? state.messages[0].createdAt : 0;
+    if (!oldestTs) return;
+    state.loadingOlderMessages = true;
+    var btn = bodySlot.querySelector('.ed-load-older-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'กำลังโหลด...';
+    }
+    var headers = {};
+    if (state.sessionToken) headers['X-Customer-Token'] = state.sessionToken;
+    fetchWithTimeout(
+      apiBase + '/api/widget/rooms/' + encodeURIComponent(state.room.id) + '/messages?before=' + encodeURIComponent(String(oldestTs)) + '&limit=50',
+      { method: 'GET', headers: headers },
+      10000
+    )
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (isDestroyed || !data || !Array.isArray(data.messages)) return;
+        var seen = {};
+        state.messages.forEach(function (m) { if (m && m.id) seen[m.id] = true; });
+        var prepended = data.messages.filter(function (m) { return m && m.id && !seen[m.id]; });
+        state.messages = prepended.concat(state.messages);
+        state.hasMoreMessages = !!data.hasMoreMessages;
+        // Force full redraw when prepending older messages
+        var existingList = bodySlot.querySelector('.ed-messages');
+        if (existingList) existingList.removeAttribute('data-room-id');
+        renderBodySlot(false);
+      })
+      .catch(function () {})
+      .finally(function () {
+        state.loadingOlderMessages = false;
       });
   }
 
@@ -2174,9 +2236,9 @@ export function buildWidgetScript(): string {
   function renderBodySlot(scrollToBottom) {
     var prevMsgList = bodySlot.querySelector('.ed-messages');
     var prevScrollTop = prevMsgList ? prevMsgList.scrollTop : null;
-    bodySlot.innerHTML = '';
 
     if (!state.room) {
+      bodySlot.innerHTML = '';
       var preActiveFaqs = (state.faqs || []).filter(function (f) { return f && f.isActive !== false; });
       if (state.preChatTab === 'faq' && preActiveFaqs.length > 0) {
         var faqWrap = document.createElement('div');
@@ -2418,9 +2480,6 @@ export function buildWidgetScript(): string {
     }
 
     var catName = (state.room.category && state.room.category.name) ? state.room.category.name : 'ทั่วไป';
-    var msgList = document.createElement('div');
-    msgList.className = 'ed-messages';
-
     var activeFaqs = (state.faqs || []).filter(function (f) { return f && f.isActive !== false; });
 
     function buildFaqCardNode() {
@@ -2462,8 +2521,8 @@ export function buildWidgetScript(): string {
     }
 
     var merged = [];
-    (state.messages || []).forEach(function (m) { merged.push({ kind: 'server', msg: m, ts: m.createdAt || 0 }); });
-    (state.localFaqItems || []).forEach(function (item) { merged.push({ kind: 'local', item: item, ts: item.createdAt || 0 }); });
+    (state.messages || []).forEach(function (m) { merged.push({ kind: 'server', id: 's:' + m.id, msg: m, ts: m.createdAt || 0 }); });
+    (state.localFaqItems || []).forEach(function (item) { merged.push({ kind: 'local', id: 'l:' + item.id, item: item, ts: item.createdAt || 0 }); });
     merged.sort(function (a, b) { return a.ts - b.ts; });
 
     var lastWelcomeIdx = -1;
@@ -2477,11 +2536,10 @@ export function buildWidgetScript(): string {
     });
     var faqAnchorIdx = lastWelcomeIdx !== -1 ? lastWelcomeIdx : (firstSystemIdx !== -1 ? firstSystemIdx : firstRoomIdx);
 
-    var lastRoomId = null;
-    merged.forEach(function (entry, idx) {
+    function appendEntryToList(targetList, entry, idx, roomTracker) {
       var entryRoomId = entry.kind === 'server' ? entry.msg.roomId : entry.item.roomId;
-      if (entryRoomId !== lastRoomId) {
-        lastRoomId = entryRoomId;
+      if (entryRoomId !== roomTracker.lastRoomId) {
+        roomTracker.lastRoomId = entryRoomId;
         var divider = document.createElement('div');
         divider.className = 'ed-divider';
         var dCreated = entry.kind === 'server' ? (entry.msg.roomCreatedAt || entry.msg.createdAt) : (state.room.createdAt || entry.item.createdAt);
@@ -2491,7 +2549,7 @@ export function buildWidgetScript(): string {
           labelText = 'ประวัติเดิม · ' + labelText;
         }
         divider.textContent = labelText;
-        msgList.appendChild(divider);
+        targetList.appendChild(divider);
       }
 
       if (entry.kind === 'server') {
@@ -2500,7 +2558,7 @@ export function buildWidgetScript(): string {
           var sys = document.createElement('div');
           sys.className = 'ed-sys-msg';
           sys.textContent = m.content;
-          msgList.appendChild(sys);
+          targetList.appendChild(sys);
         } else {
           var row = document.createElement('div');
           row.className = 'ed-msg-row ' + (m.senderType === 'customer' ? 'out' : 'in');
@@ -2523,6 +2581,7 @@ export function buildWidgetScript(): string {
             img.className = 'ed-img';
             img.src = resolvedImg;
             img.alt = 'รูปภาพที่แนบ';
+            img.loading = 'lazy';
             img.onclick = function () {
               state.lightboxUrl = resolvedImg;
               renderLightboxSlot();
@@ -2584,7 +2643,7 @@ export function buildWidgetScript(): string {
             }
           }
 
-          msgList.appendChild(row);
+          targetList.appendChild(row);
         }
       } else {
         var loc = entry.item;
@@ -2610,6 +2669,7 @@ export function buildWidgetScript(): string {
           lImg.className = 'ed-img';
           lImg.src = safeU;
           lImg.alt = 'รูปภาพคำตอบอัตโนมัติ';
+          lImg.loading = 'lazy';
           lImg.onclick = function () {
             state.lightboxUrl = safeU;
             renderLightboxSlot();
@@ -2617,19 +2677,86 @@ export function buildWidgetScript(): string {
           lRow.appendChild(lImg);
         });
 
-        msgList.appendChild(lRow);
+        targetList.appendChild(lRow);
       }
 
       if (idx === faqAnchorIdx) {
         var cardAfter = buildFaqCardNode();
-        if (cardAfter) msgList.appendChild(cardAfter);
+        if (cardAfter) targetList.appendChild(cardAfter);
       }
+    }
+
+    // Incremental DOM append when staying in the same room & new entries only append at the tail (avoids image flicker)
+    if (
+      prevMsgList &&
+      prevMsgList.getAttribute('data-room-id') === state.room.id &&
+      Array.isArray(prevMsgList.__zzRenderedIds) &&
+      prevMsgList.__zzFaqCount === activeFaqs.length &&
+      prevMsgList.__zzHasMore === !!state.hasMoreMessages &&
+      prevMsgList.__zzFaqAnchorIdx === faqAnchorIdx &&
+      merged.length >= prevMsgList.__zzRenderedIds.length
+    ) {
+      var prevIds = prevMsgList.__zzRenderedIds;
+      var isPrefix = true;
+      for (var p = 0; p < prevIds.length; p++) {
+        if (merged[p].id !== prevIds[p]) {
+          isPrefix = false;
+          break;
+        }
+      }
+      if (isPrefix) {
+        if (merged.length > prevIds.length) {
+          var incTracker = { lastRoomId: prevMsgList.__zzLastRoomId || null };
+          for (var n = prevIds.length; n < merged.length; n++) {
+            appendEntryToList(prevMsgList, merged[n], n, incTracker);
+            prevIds.push(merged[n].id);
+          }
+          prevMsgList.__zzLastRoomId = incTracker.lastRoomId;
+        }
+        if (scrollToBottom) {
+          requestAnimationFrame(function () {
+            prevMsgList.scrollTop = prevMsgList.scrollHeight;
+          });
+        }
+        return;
+      }
+    }
+
+    bodySlot.innerHTML = '';
+    var msgList = document.createElement('div');
+    msgList.className = 'ed-messages';
+    msgList.setAttribute('data-room-id', state.room.id);
+
+    if (state.hasMoreMessages) {
+      var olderWrap = document.createElement('div');
+      olderWrap.style.textAlign = 'center';
+      olderWrap.style.padding = '4px 0 8px';
+      var olderBtn = document.createElement('button');
+      olderBtn.type = 'button';
+      olderBtn.className = 'ed-load-older-btn';
+      olderBtn.textContent = state.loadingOlderMessages ? 'กำลังโหลด...' : 'โหลดข้อความก่อนหน้า';
+      olderBtn.style.cssText = 'font-size:12px;padding:5px 12px;border-radius:999px;border:1px solid var(--ed-border);background:var(--ed-surface);color:var(--ed-muted);cursor:pointer;font-family:inherit;';
+      olderBtn.disabled = state.loadingOlderMessages;
+      olderBtn.onclick = loadOlderCustomerMessages;
+      olderWrap.appendChild(olderBtn);
+      msgList.appendChild(olderWrap);
+    }
+
+    var roomTracker = { lastRoomId: null };
+    merged.forEach(function (entry, idx) {
+      appendEntryToList(msgList, entry, idx, roomTracker);
     });
 
     if (faqAnchorIdx === -1) {
       var fallbackCard = buildFaqCardNode();
       if (fallbackCard) msgList.appendChild(fallbackCard);
     }
+
+    msgList.__zzRenderedIds = merged.map(function (e) { return e.id; });
+    msgList.__zzLastRoomId = roomTracker.lastRoomId;
+    msgList.__zzFaqCount = activeFaqs.length;
+    msgList.__zzHasMore = !!state.hasMoreMessages;
+    msgList.__zzFaqAnchorIdx = faqAnchorIdx;
 
     bodySlot.appendChild(msgList);
 
@@ -2777,14 +2904,6 @@ export function buildWidgetScript(): string {
           try { restoredTextarea.setSelectionRange(prevSelStart, prevSelEnd); } catch (e) {}
         }
       }
-    } else if (prevClass.indexOf('ed-csat-input') !== -1) {
-      var restoredCsat = footerSlot.querySelector('.ed-csat-input');
-      if (restoredCsat) {
-        restoredCsat.focus();
-        if (prevSelStart !== null && prevSelEnd !== null) {
-          try { restoredCsat.setSelectionRange(prevSelStart, prevSelEnd); } catch (e) {}
-        }
-      }
     }
   }
 
@@ -2806,7 +2925,9 @@ export function buildWidgetScript(): string {
       if (!raw) return;
       var parsed = JSON.parse(raw);
       if (parsed && typeof parsed.sessionToken === 'string' && parsed.sessionToken.length > 20) {
-        startSession('', '', '', '', false, parsed.sessionToken);
+        // P0-1 Ghost Room Prevention: never ping server on passive page load if last room was already resolved
+        if (parsed.roomStatus === 'resolved') return;
+        startSession('', '', '', '', false, parsed.sessionToken, true);
       }
     } catch (e) {}
   }

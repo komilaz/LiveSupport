@@ -52,10 +52,12 @@ interface CustomerHistoryDetail {
   customer: Customer;
   pastRooms: Array<{ id: string; categoryName: string; status: RoomStatus; createdAt: number; resolvedAt: number | null }>;
   messages: ChatMessage[];
+  hasMoreMessages?: boolean;
 }
 
 const MAX_DETAIL_CACHE = 30;
-const STALE_TTL_MS = 15_000;
+const STALE_TTL_MS = 60_000;
+const CUSTOMERS_PAGE_SIZE = 50;
 
 const STATUS_LABEL: Record<RoomStatus, string> = {
   queued: 'รอรับแชต',
@@ -70,6 +72,8 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
   const [tagId, setTagId] = useState('all');
   const [categoryId, setCategoryId] = useState('all');
   const [customers, setCustomers] = useState<CustomerDirectoryItem[]>([]);
+  const [hasMoreCustomers, setHasMoreCustomers] = useState(false);
+  const [loadingMoreCustomers, setLoadingMoreCustomers] = useState(false);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<boolean>(false);
@@ -79,12 +83,13 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<CustomerHistoryDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingOlderDetailMsgs, setLoadingOlderDetailMsgs] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const latestCustomerReqRef = useRef(0);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
-  const listCacheRef = useRef<Map<string, { items: CustomerDirectoryItem[]; fetchedAt: number }>>(new Map());
+  const listCacheRef = useRef<Map<string, { items: CustomerDirectoryItem[]; hasMore: boolean; fetchedAt: number }>>(new Map());
   const detailCacheRef = useRef<Map<string, { data: CustomerHistoryDetail; fetchedAt: number }>>(new Map());
   const wasActiveRef = useRef(isActive);
 
@@ -139,6 +144,7 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
 
       if (cached) {
         setCustomers(cached.items);
+        setHasMoreCustomers(cached.hasMore);
         setLoading(false);
         if (!options?.force && now - cached.fetchedAt < STALE_TTL_MS) {
           return;
@@ -158,14 +164,19 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
         if (tagId !== 'all') params.set('tagId', tagId);
         if (categoryId !== 'all') params.set('categoryId', categoryId);
         if (channelFilter !== 'all') params.set('channel', channelFilter);
+        params.set('limit', String(CUSTOMERS_PAGE_SIZE + 1));
+        params.set('offset', '0');
         const res = await desk.authFetch(`/api/customers?${params.toString()}`, {
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
         if (res.ok) {
-          const items = (await res.json()) as CustomerDirectoryItem[];
-          listCacheRef.current.set(cacheKey, { items, fetchedAt: Date.now() });
+          const raw = (await res.json()) as CustomerDirectoryItem[];
+          const hasMore = raw.length > CUSTOMERS_PAGE_SIZE;
+          const items = hasMore ? raw.slice(0, CUSTOMERS_PAGE_SIZE) : raw;
+          listCacheRef.current.set(cacheKey, { items, hasMore, fetchedAt: Date.now() });
           setCustomers(items);
+          setHasMoreCustomers(hasMore);
         } else if (!cached) {
           const err = await res.json().catch(() => ({}));
           setListError(err.error || 'โหลดรายชื่อลูกค้าไม่สำเร็จ');
@@ -184,18 +195,45 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
     [desk.authFetch, debouncedQuery, tagId, categoryId, channelFilter]
   );
 
+  const handleLoadMoreCustomers = useCallback(async () => {
+    if (loadingMoreCustomers || !hasMoreCustomers) return;
+    setLoadingMoreCustomers(true);
+    try {
+      const params = new URLSearchParams();
+      if (debouncedQuery) params.set('q', debouncedQuery);
+      if (tagId !== 'all') params.set('tagId', tagId);
+      if (categoryId !== 'all') params.set('categoryId', categoryId);
+      if (channelFilter !== 'all') params.set('channel', channelFilter);
+      params.set('limit', String(CUSTOMERS_PAGE_SIZE + 1));
+      params.set('offset', String(customers.length));
+      const res = await desk.authFetch(`/api/customers?${params.toString()}`);
+      if (!res.ok) return;
+      const raw = (await res.json()) as CustomerDirectoryItem[];
+      const hasMore = raw.length > CUSTOMERS_PAGE_SIZE;
+      const pageItems = hasMore ? raw.slice(0, CUSTOMERS_PAGE_SIZE) : raw;
+      const cacheKey = `${debouncedQuery}|${tagId}|${categoryId}|${channelFilter}`;
+      setCustomers((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        const merged = [...prev, ...pageItems.filter((c) => !seen.has(c.id))];
+        listCacheRef.current.set(cacheKey, { items: merged, hasMore, fetchedAt: Date.now() });
+        return merged;
+      });
+      setHasMoreCustomers(hasMore);
+    } finally {
+      setLoadingMoreCustomers(false);
+    }
+  }, [loadingMoreCustomers, hasMoreCustomers, debouncedQuery, tagId, categoryId, channelFilter, customers.length, desk.authFetch]);
+
   useEffect(() => {
     void fetchList();
   }, [fetchList]);
 
-  // Revalidate list & open detail when returning to Customers tab after being hidden (keeps Keep-Alive cache fresh)
+  // Respect 60s SWR cache when returning to Customers tab (do NOT wipe cache & fire 21 SQL on every tab switch!)
   useEffect(() => {
     if (isActive && !wasActiveRef.current) {
-      listCacheRef.current.clear();
-      detailCacheRef.current.clear();
-      void fetchList({ silent: true, force: true });
+      void fetchList({ silent: true, force: false });
       if (selectedId) {
-        void openCustomer(selectedId, { force: true });
+        void openCustomer(selectedId, { force: false });
       }
     }
     wasActiveRef.current = isActive;
@@ -276,10 +314,39 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
       const cacheKey = `${debouncedQuery}|${tagId}|${categoryId}|${channelFilter}`;
       const existingCache = listCacheRef.current.get(cacheKey);
       if (existingCache) {
-        listCacheRef.current.set(cacheKey, { items: next, fetchedAt: existingCache.fetchedAt });
+        listCacheRef.current.set(cacheKey, { items: next, hasMore: existingCache.hasMore, fetchedAt: existingCache.fetchedAt });
       }
       return next;
     });
+  };
+
+  const handleLoadOlderDetailMessages = async () => {
+    if (!detail || loadingOlderDetailMsgs || !detail.hasMoreMessages || detail.messages.length === 0) return;
+    const custId = detail.customer.id;
+    const oldestTs = detail.messages[0].createdAt;
+    setLoadingOlderDetailMsgs(true);
+    try {
+      const res = await desk.authFetch(
+        `/api/customers/${encodeURIComponent(custId)}/messages?before=${encodeURIComponent(String(oldestTs))}&limit=50`
+      );
+      if (!res.ok) return;
+      const page = (await res.json().catch(() => null)) as { messages?: ChatMessage[]; hasMoreMessages?: boolean } | null;
+      if (!page || !Array.isArray(page.messages)) return;
+      setDetail((prev) => {
+        if (!prev || prev.customer.id !== custId) return prev;
+        const seen = new Set(prev.messages.map((m) => m.id));
+        const prepended = page.messages!.filter((m) => !seen.has(m.id));
+        const next: CustomerHistoryDetail = {
+          ...prev,
+          messages: [...prepended, ...prev.messages],
+          hasMoreMessages: Boolean(page.hasMoreMessages),
+        };
+        setCachedDetail(custId, next);
+        return next;
+      });
+    } finally {
+      setLoadingOlderDetailMsgs(false);
+    }
   };
 
   const handleToggleTagOnCustomer = async (tId: string) => {
@@ -711,6 +778,20 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
                     </button>
                   ))}
                 </div>
+                {hasMoreCustomers && (
+                  <div className="p-3 border-t border-border/70 flex justify-center">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={loadingMoreCustomers}
+                      onClick={handleLoadMoreCustomers}
+                      className="text-xs"
+                    >
+                      {loadingMoreCustomers ? 'กำลังโหลดเพิ่มเติม...' : 'โหลดลูกค้าเพิ่มเติม'}
+                    </Button>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -878,6 +959,20 @@ export function CustomersView({ desk, onOpenInInbox, isActive = true }: Customer
 
               {/* Cross-Session Complete Chat Transcript */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-background/40">
+                {detail.hasMoreMessages && (
+                  <div className="flex justify-center pb-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={loadingOlderDetailMsgs}
+                      onClick={handleLoadOlderDetailMessages}
+                      className="h-7 rounded-full text-xs"
+                    >
+                      {loadingOlderDetailMsgs ? 'กำลังโหลดข้อความก่อนหน้า...' : 'โหลดข้อความก่อนหน้า'}
+                    </Button>
+                  </div>
+                )}
                 {detail.messages.length === 0 ? (
                   <p className="text-xs text-muted-foreground text-center py-8">ยังไม่มีข้อความสนทนา</p>
                 ) : (

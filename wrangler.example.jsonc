@@ -15,16 +15,14 @@
   "name": "zzchat-chat1",
   "main": "workers/index.ts",
   "compatibility_date": "2026-12-03",
-  "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
   "upload_source_maps": true,
-  "placement": { "mode": "smart" },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/", "/api/*", "/ws/*", "/widget.js", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
+    "run_worker_first": ["/api/*", "/ws/*", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
   },
   "d1_databases": [
     {
@@ -61,7 +59,12 @@
       "name": "zzchat-staging",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
+      "assets": {
+        "directory": "./dist",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": ["/", "/api/*", "/ws/*", "/uploads/*", "/demo", "/demo/", "/line-form/*"]
+      },
       "routes": [
         { "pattern": "staging.yourdomain.com", "custom_domain": true },
         { "pattern": "demo-staging.yourdomain.com", "custom_domain": true }
@@ -96,7 +99,6 @@
       "name": "zzchat-chat1",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat1.yourdomain.com", "custom_domain": true }
       ],
@@ -118,15 +120,14 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     },
     "chat2": {
       "name": "zzchat-chat2",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat2.yourdomain.com", "custom_domain": true }
       ],
@@ -148,15 +149,14 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     },
     "chat3": {
       "name": "zzchat-chat3",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat3.yourdomain.com", "custom_domain": true }
       ],
@@ -178,15 +178,14 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     },
     "chat4": {
       "name": "zzchat-chat4",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat4.yourdomain.com", "custom_domain": true }
       ],
@@ -208,15 +207,14 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     },
     "chat5": {
       "name": "zzchat-chat5",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat5.yourdomain.com", "custom_domain": true }
       ],
@@ -238,15 +236,14 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     },
     "chat6": {
       "name": "zzchat-chat6",
       "workers_dev": false,
       "preview_urls": false,
-      "placement": { "mode": "smart" },
       "routes": [
         { "pattern": "chat6.yourdomain.com", "custom_domain": true }
       ],
@@ -268,8 +265,8 @@
       "triggers": { "crons": ["0 3 * * *"] },
       "observability": {
         "enabled": true,
-        "logs": { "enabled": true, "head_sampling_rate": 0.2 },
-        "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+        "logs": { "enabled": true, "head_sampling_rate": 0.1 },
+        "traces": { "enabled": false }
       }
     }
   }

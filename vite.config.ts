@@ -1,14 +1,36 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { transformSync } from 'esbuild';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import { buildWidgetScript } from './workers/widgetBundle.ts';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Emit minified static dist/widget.js at build time so Cloudflare Static Assets
+      // serves /widget.js directly with 0 Worker Requests (unlimited free CDN bandwidth).
+      {
+        name: 'emit-static-widget-js',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          if (!fs.existsSync(distDir)) return;
+          const rawWidget = buildWidgetScript();
+          const minified = transformSync(rawWidget, {
+            loader: 'js',
+            minify: true,
+            target: 'es2018',
+          });
+          fs.writeFileSync(path.join(distDir, 'widget.js'), minified.code, 'utf8');
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

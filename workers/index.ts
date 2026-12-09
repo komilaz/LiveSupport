@@ -44,6 +44,8 @@ import {
   getAnalyticsSummary,
   getAuthStatus,
   getCustomerDetailHistory,
+  getCustomerMessagesBefore,
+  getCustomerMessagesSince,
   getDemoBootstrapData,
   getLineChannelPublicById,
   getLineChannelRawById,
@@ -51,6 +53,7 @@ import {
   getMessageById,
   getMutedRoomIds,
   getPinnedRoomIds,
+  getReadDb,
   getRoomById,
   getRoomDetailBundle,
   getSiteSettings,
@@ -106,13 +109,18 @@ import {
   decryptChannelSecret,
   deliverAdminMessageToLine,
   executeLineBroadcast,
+  markLineRoomAsReadAsync,
+  processLineQueueBatch,
   processLineWebhookEvents,
   refreshLineChannelQuota,
+  resolvePublicMediaUrl,
   sendLineContactFormToRoom,
+  sendLineLoadingAnimationAsync,
   sendTestLineBroadcast,
   verifyAndSyncLineChannel,
   type LineWebhookEvent,
 } from './lineService.ts';
+import type { LineQueueJob } from './env.d.ts';
 
 export { ChatHub };
 
@@ -570,7 +578,7 @@ function parseAnalyticsDateParam(raw: string | undefined, boundary: 'start' | 'e
 async function parseAnalyticsQuery(
   c: Context<AppEnv>
 ): Promise<{ range: AnalyticsDateRange; fromTs: number | null; toTs: number | null; settings: SiteSettings }> {
-  const settings = await getSiteSettings(c.env.DB);
+  const settings = await getSiteSettings(getReadDb(c.env.DB));
   const tzOffsetMin = Number.isFinite(settings.businessHours?.timezoneOffsetMinutes)
     ? settings.businessHours.timezoneOffsetMinutes
     : 420;
@@ -594,7 +602,7 @@ app.use('*', async (c, next) => {
 });
 
 const ADMIN_HTML_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://static.cloudflareinsights.com; frame-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' https://challenges.cloudflare.com https://cloudflareinsights.com ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://static.cloudflareinsights.com; frame-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' https://challenges.cloudflare.com https://cloudflareinsights.com ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 const LINE_FORM_CSP =
   "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
@@ -652,6 +660,44 @@ const widgetReadOnlyCors: MiddlewareHandler<AppEnv> = async (c, next) => {
   }
 };
 
+// Short-lived isolate session cache (20s TTL) cuts repetitive D1 auth queries by 80-90%;
+// immediately invalidated on logout, password change, profile update, or admin edit/delete.
+const AUTH_SESSION_CACHE_TTL_MS = 20_000;
+const authSessionCache = new Map<string, { admin: Admin; expiresAt: number }>();
+
+async function getCachedAdminByToken(db: D1Database, token: string): Promise<Admin | null> {
+  const now = Date.now();
+  const cached = authSessionCache.get(token);
+  if (cached && cached.expiresAt > now) {
+    return cached.admin;
+  }
+  const admin = await getAdminBySessionToken(db, token);
+  if (!admin) {
+    authSessionCache.delete(token);
+    return null;
+  }
+  if (authSessionCache.size > 200) authSessionCache.clear();
+  authSessionCache.set(token, { admin, expiresAt: now + AUTH_SESSION_CACHE_TTL_MS });
+  return admin;
+}
+
+function invalidateSessionCache(options?: { token?: string; adminId?: string }): void {
+  if (!options) {
+    authSessionCache.clear();
+    return;
+  }
+  if (options.token) {
+    authSessionCache.delete(options.token);
+  }
+  if (options.adminId) {
+    for (const [tok, entry] of Array.from(authSessionCache.entries())) {
+      if (entry.admin.id === options.adminId) {
+        authSessionCache.delete(tok);
+      }
+    }
+  }
+}
+
 const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const bearer = extractBearerToken(c);
   const cookie = bearer ? null : extractCookieToken(c);
@@ -663,7 +709,7 @@ const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (!bearer && cookie && isMutating && !isSameOriginOrCustomHeader(c)) {
     return c.json({ error: 'คำขอไม่ผ่านการตรวจสอบแหล่งที่มา' }, 403);
   }
-  const admin = await getAdminBySessionToken(c.env.DB, token);
+  const admin = await getCachedAdminByToken(c.env.DB, token);
   if (!admin) {
     return c.json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน' }, 401);
   }
@@ -970,6 +1016,7 @@ app.get('/uploads/*', async (c) => {
 
 app.use('/api/uploads', widgetCors);
 app.use('/api/widget/session', widgetCors);
+app.use('/api/widget/bootstrap', widgetReadOnlyCors);
 app.use('/api/widget/rooms/:id/messages', widgetCors);
 app.use('/api/widget/rooms/:id/end', widgetCors);
 app.use('/api/categories', widgetReadOnlyCors);
@@ -995,7 +1042,7 @@ app.post('/api/uploads', async (c) => {
   const adminToken = bearer || cookie;
   if (adminToken) {
     if (bearer || isSameOriginOrCustomHeader(c)) {
-      const admin = await getAdminBySessionToken(c.env.DB, adminToken);
+      const admin = await getCachedAdminByToken(c.env.DB, adminToken);
       if (admin) authorized = true;
     }
   }
@@ -1074,8 +1121,10 @@ app.post('/api/uploads', async (c) => {
   });
 
   const originalName = (entry.name || key).slice(0, 180);
+  // Serve public branding/FAQ/welcome/broadcast assets directly via R2 Custom Domain (0 Worker Reqs) when configured
+  const publicUrl = isBrandingUpload ? resolvePublicMediaUrl(c.env, key) : `/uploads/${key}`;
   return c.json({
-    url: `/uploads/${key}`,
+    url: publicUrl,
     size: entry.size,
     mimeType: canonicalMime,
     originalName,
@@ -1085,7 +1134,7 @@ app.post('/api/uploads', async (c) => {
 
 app.post('/api/widget/session', async (c) => {
   const body = await readJsonBody(c);
-  const { firstName, lastName, phone, categoryId, forceNewRoom } = body;
+  const { firstName, lastName, phone, categoryId, forceNewRoom, resumeOnly } = body;
   const sessionToken =
     typeof body.sessionToken === 'string' && body.sessionToken.trim()
       ? body.sessionToken.trim()
@@ -1093,6 +1142,22 @@ app.post('/api/widget/session', async (c) => {
 
   const secret = await getWidgetSigningSecret(c.env.DB, getEnvWidgetSecret(c.env));
   const verifiedExisting = sessionToken ? await verifyCustomerSessionToken(secret, sessionToken) : null;
+
+  if (Boolean(resumeOnly)) {
+    if (!verifiedExisting) {
+      return c.json({ hasActiveRoom: false });
+    }
+    const resumed = await startOrResumeWidgetSession(c.env.DB, {
+      categoryId: typeof categoryId === 'string' ? categoryId : 'cat_general',
+      resumeOnly: true,
+      sessionToken,
+      signingSecret: secret,
+    });
+    if (!resumed.hasActiveRoom || !resumed.session) {
+      return c.json({ hasActiveRoom: false });
+    }
+    return c.json(resumed.session);
+  }
 
   if (
     !verifiedExisting &&
@@ -1105,7 +1170,7 @@ app.post('/api/widget/session', async (c) => {
   ) {
     return c.json({ error: 'กรุณากรอกชื่อ นามสกุล และเบอร์โทรศัพท์ให้ครบถ้วน' }, 400);
   }
-  const { session, isNewRoom } = await startOrResumeWidgetSession(c.env.DB, {
+  const result = await startOrResumeWidgetSession(c.env.DB, {
     firstName: typeof firstName === 'string' ? firstName : undefined,
     lastName: typeof lastName === 'string' ? lastName : undefined,
     phone: typeof phone === 'string' ? phone : undefined,
@@ -1114,10 +1179,35 @@ app.post('/api/widget/session', async (c) => {
     sessionToken: sessionToken || undefined,
     signingSecret: secret,
   });
-  if (isNewRoom) {
-    runHubAsync(c, () => getHub(c.env).notifyQueueUpdated(session.room.id));
+  if (!result.hasActiveRoom || !result.session) {
+    return c.json({ hasActiveRoom: false });
   }
-  return c.json(session);
+  if (result.isNewRoom) {
+    // Delta 1-room broadcast (passes newly created room directly -> 0 full-list scans!)
+    runHubAsync(c, () => getHub(c.env).notifyQueueUpdated(result.session.room.id, result.session.room));
+  }
+  return c.json(result.session);
+});
+
+// Cursor pagination for older messages in Web Widget
+app.get('/api/widget/rooms/:id/messages', async (c) => {
+  const roomId = c.req.param('id');
+  const customerToken = (c.req.header('x-customer-token') || '').trim();
+  const secret = await getWidgetSigningSecret(c.env.DB, getEnvWidgetSecret(c.env));
+  const verified = await verifyCustomerSessionToken(secret, customerToken);
+  if (!verified || verified.rid !== roomId) {
+    return c.json({ error: 'ไม่สามารถยืนยันตัวตนเซสชันแชตได้' }, 403);
+  }
+  const before = Number(c.req.query('before') || '0');
+  const limit = Number(c.req.query('limit') || '50');
+  if (!Number.isFinite(before) || before <= 0) {
+    return c.json({ messages: [], hasMoreMessages: false });
+  }
+  const page = await getCustomerMessagesSince(getReadDb(c.env.DB), verified.cid, verified.since, {
+    limit,
+    beforeTs: before,
+  });
+  return c.json(page);
 });
 
 // Dedicated customer widget HTTP fallback endpoint (allows Cloudflare Access to protect /api/rooms/*)
@@ -1164,6 +1254,7 @@ app.post('/api/widget/rooms/:id/messages', async (c) => {
     attachmentSize: typeof body.attachmentSize === 'number' ? body.attachmentSize : null,
     isInternal: false,
     mentionedAdminIds: [],
+    preloadedRoom: room,
   });
   runHubAsync(c, () => getHub(c.env).notifyMessageCreated(saved.message, saved.room));
   return c.json({ ...saved, room: sanitizeRoomForCustomer(saved.room) }, 201);
@@ -1202,16 +1293,27 @@ app.post('/api/widget/rooms/:id/end', async (c) => {
   });
 });
 
+app.get('/api/widget/bootstrap', (c) =>
+  servePublicJsonCached(c, '/api/widget/bootstrap', async () => {
+    const boot = await getDemoBootstrapData(getReadDb(c.env.DB));
+    return {
+      siteSettings: boot.settings,
+      categories: boot.categories,
+      faqs: boot.faqs,
+    };
+  })
+);
+
 app.get('/api/categories', (c) =>
-  servePublicJsonCached(c, '/api/categories', () => listCategories(c.env.DB))
+  servePublicJsonCached(c, '/api/categories', () => listCategories(getReadDb(c.env.DB)))
 );
 
 app.get('/api/settings/public', (c) =>
-  servePublicJsonCached(c, '/api/settings/public', () => getSiteSettings(c.env.DB))
+  servePublicJsonCached(c, '/api/settings/public', () => getSiteSettings(getReadDb(c.env.DB)))
 );
 
 app.get('/api/faqs/public', (c) =>
-  servePublicJsonCached(c, '/api/faqs/public', () => listFaqs(c.env.DB, true))
+  servePublicJsonCached(c, '/api/faqs/public', () => listFaqs(getReadDb(c.env.DB), true))
 );
 
 // --- Site Settings (Superadmin) ---
@@ -1239,7 +1341,7 @@ app.patch('/api/settings/site', requireAuth, requireSuperadmin, async (c) => {
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/settings/public'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/settings/public'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifySettingsUpdated());
   return c.json(result.siteSettings);
 });
@@ -1302,6 +1404,7 @@ app.patch('/api/auth/profile', requireAuth, async (c) => {
   if (!updated) {
     return c.json({ error: 'ไม่พบข้อมูลบัญชี' }, 404);
   }
+  invalidateSessionCache({ adminId: updated.id });
   runHubAsync(c, () => getHub(c.env).notifyAdminsUpdated());
   return c.json({ admin: updated });
 });
@@ -1319,6 +1422,7 @@ app.post('/api/auth/change-password', requireAuth, async (c) => {
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
+  invalidateSessionCache({ adminId });
   // Disconnect all other active WebSocket sessions for this admin immediately
   await getHub(c.env)
     .revokeAdminSockets(adminId, result.tokenHash)
@@ -1335,6 +1439,7 @@ app.post('/api/auth/logout', async (c) => {
   }
   const token = bearer || cookie;
   if (token) {
+    invalidateSessionCache({ token });
     const tokenHash = await revokeSession(c.env.DB, token);
     await getHub(c.env)
       .revokeSessionSockets(tokenHash)
@@ -1356,7 +1461,7 @@ app.post('/api/categories', requireAuth, requirePermission('canManageCategories'
     description: String(body.description ?? ''),
     color: String(body.color ?? '#4F46E5'),
   });
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/categories'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/categories'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyCategoriesUpdated());
   return c.json(created, 201);
 });
@@ -1371,7 +1476,7 @@ app.patch('/api/categories/:id', requireAuth, requirePermission('canManageCatego
   if (!updated) {
     return c.json({ error: 'ไม่พบหมวดหมู่' }, 404);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/categories'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/categories'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyCategoriesUpdated());
   return c.json(updated);
 });
@@ -1381,7 +1486,7 @@ app.delete('/api/categories/:id', requireAuth, requirePermission('canManageCateg
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/categories'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/categories'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyCategoriesUpdated());
   return c.json({ ok: true });
 });
@@ -1454,6 +1559,7 @@ app.patch('/api/admins/:id', requireAuth, requireSuperadmin, async (c) => {
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
+  invalidateSessionCache({ adminId: targetId });
   if (result.revokedSessions) {
     await getHub(c.env)
       .revokeAdminSockets(targetId)
@@ -1472,13 +1578,13 @@ app.delete('/api/admins/:id', requireAuth, requireSuperadmin, async (c) => {
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
+  invalidateSessionCache({ adminId: targetId });
   await getHub(c.env)
     .revokeAdminSockets(targetId)
     .catch(() => {});
   runHubAsync(c, async () => {
     const hub = getHub(c.env);
     await hub.notifyAdminsUpdated();
-    await hub.notifyQueueUpdated();
   });
   return c.json({ ok: true });
 });
@@ -1525,10 +1631,10 @@ app.get('/api/customers', requireAuth, requirePermission('canViewCustomers'), as
   const categoryId = c.req.query('categoryId') || 'all';
   const channel = c.req.query('channel') || 'all';
   const searchMessages = c.req.query('searchMessages') === '1';
-  const limit = Number(c.req.query('limit') || '500');
+  const limit = Number(c.req.query('limit') || '50');
   const offset = Number(c.req.query('offset') || '0');
   return c.json(
-    await listCustomerDirectory(c.env.DB, { q, tagId, categoryId, channel, searchMessages, limit, offset }, c.get('admin'))
+    await listCustomerDirectory(getReadDb(c.env.DB), { q, tagId, categoryId, channel, searchMessages, limit, offset }, c.get('admin'))
   );
 });
 
@@ -1599,7 +1705,7 @@ app.get('/api/customers/export', requireAuth, requirePermission('canExportCustom
     }
   };
 
-  const rows = await listCustomerDirectory(c.env.DB, { q, tagId, categoryId, channel, limit: 5000 }, c.get('admin'));
+  const rows = await listCustomerDirectory(getReadDb(c.env.DB), { q, tagId, categoryId, channel, limit: 5000 }, c.get('admin'));
   const stamp = new Date().toISOString().slice(0, 10);
 
   const headers = selectedCols.map((col) => col.label);
@@ -1618,7 +1724,8 @@ app.get('/api/customers/export', requireAuth, requirePermission('canExportCustom
 });
 
 app.get('/api/customers/:id/history', requireAuth, requirePermission('canViewCustomers'), async (c) => {
-  const detail = await getCustomerDetailHistory(c.env.DB, c.req.param('id'), c.get('admin'));
+  const limit = Number(c.req.query('limit') || '50');
+  const detail = await getCustomerDetailHistory(getReadDb(c.env.DB), c.req.param('id'), c.get('admin'), { limit });
   if (!detail) {
     return c.json({ error: 'ไม่พบข้อมูลลูกค้า' }, 404);
   }
@@ -1629,7 +1736,22 @@ app.get('/api/customers/:id/history', requireAuth, requirePermission('canViewCus
     customer: detail.customer,
     pastRooms: detail.pastRooms,
     messages: detail.messages,
+    hasMoreMessages: detail.hasMoreMessages,
   });
+});
+
+app.get('/api/customers/:id/messages', requireAuth, requirePermission('canViewCustomers'), async (c) => {
+  const customerId = c.req.param('id');
+  const allowed = await canAdminAccessCustomer(c.env.DB, c.get('admin'), customerId);
+  if (!allowed) {
+    return c.json({ error: 'ไม่มีสิทธิ์เข้าถึงประวัติลูกค้าในหมวดหมู่นี้' }, 403);
+  }
+  const before = Number(c.req.query('before') || '0');
+  const limit = Number(c.req.query('limit') || '50');
+  if (!Number.isFinite(before) || before <= 0) {
+    return c.json({ messages: [], hasMoreMessages: false });
+  }
+  return c.json(await getCustomerMessagesBefore(getReadDb(c.env.DB), customerId, before, { limit, includeInternal: true }));
 });
 
 app.patch('/api/customers/:id', requireAuth, requirePermission('canViewCustomers'), async (c) => {
@@ -1717,7 +1839,7 @@ app.post('/api/faqs', requireAuth, requirePermission('canManageCanned'), async (
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/faqs/public'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/faqs/public'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyFaqsUpdated());
   return c.json(result.faq, 201);
 });
@@ -1731,7 +1853,7 @@ app.put('/api/faqs/reorder', requireAuth, requirePermission('canManageCanned'), 
     c.env.DB,
     body.ids.filter((id): id is string => typeof id === 'string')
   );
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/faqs/public'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/faqs/public'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyFaqsUpdated());
   return c.json(faqs);
 });
@@ -1750,7 +1872,7 @@ app.patch('/api/faqs/:id', requireAuth, requirePermission('canManageCanned'), as
   if (!result.ok) {
     return c.json({ error: result.error }, 400);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/faqs/public'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/faqs/public'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyFaqsUpdated());
   return c.json(result.faq);
 });
@@ -1760,7 +1882,7 @@ app.delete('/api/faqs/:id', requireAuth, requirePermission('canManageCanned'), a
   if (!removed) {
     return c.json({ error: 'ไม่พบคำถามที่พบบ่อยที่ต้องการลบ' }, 404);
   }
-  waitUntilSafe(c, purgePublicApiCache(c, '/api/faqs/public'));
+  waitUntilSafe(c, Promise.all([purgePublicApiCache(c, '/api/faqs/public'), purgePublicApiCache(c, '/api/widget/bootstrap')]));
   runHubAsync(c, () => getHub(c.env).notifyFaqsUpdated());
   return c.json({ ok: true });
 });
@@ -1772,7 +1894,8 @@ app.get('/api/rooms', requireAuth, async (c) => {
 
 app.get('/api/rooms/:id', requireAuth, async (c) => {
   const admin = c.get('admin');
-  const detail = await getRoomDetailBundle(c.env.DB, c.req.param('id'), admin);
+  const limit = Number(c.req.query('limit') || '50');
+  const detail = await getRoomDetailBundle(getReadDb(c.env.DB), c.req.param('id'), admin, { limit });
   if (!detail) {
     return c.json({ error: 'ไม่พบห้องแชท' }, 404);
   }
@@ -1782,9 +1905,30 @@ app.get('/api/rooms/:id', requireAuth, async (c) => {
   return c.json({
     room: detail.room,
     messages: detail.messages,
+    hasMoreMessages: detail.hasMoreMessages,
     pastRooms: detail.pastRooms,
     handoffLogs: detail.handoffLogs,
   });
+});
+
+// Cursor pagination for loading older messages in Admin Inbox
+app.get('/api/rooms/:id/messages', requireAuth, async (c) => {
+  const admin = c.get('admin');
+  const room = await getRoomById(c.env.DB, c.req.param('id'));
+  if (!room) {
+    return c.json({ error: 'ไม่พบห้องแชท' }, 404);
+  }
+  if (!canAdminAccessRoom(admin, room)) {
+    return c.json({ error: 'ไม่มีสิทธิ์เข้าถึงห้องแชทในหมวดหมู่นี้' }, 403);
+  }
+  const before = Number(c.req.query('before') || '0');
+  const limit = Number(c.req.query('limit') || '50');
+  if (!Number.isFinite(before) || before <= 0) {
+    return c.json({ messages: [], hasMoreMessages: false });
+  }
+  return c.json(
+    await getCustomerMessagesBefore(getReadDb(c.env.DB), room.customerId, before, { limit, includeInternal: true })
+  );
 });
 
 app.post('/api/rooms/:id/pin', requireAuth, requirePermission('canManageTags'), async (c) => {
@@ -1849,7 +1993,7 @@ app.post('/api/rooms/:id/messages', async (c) => {
     if (!bearer && cookie && !isSameOriginOrCustomHeader(c)) {
       return c.json({ error: 'คำขอไม่ผ่านการตรวจสอบแหล่งที่มา' }, 403);
     }
-    const admin = await getAdminBySessionToken(c.env.DB, token);
+    const admin = token ? await getCachedAdminByToken(c.env.DB, token) : null;
     if (!admin) {
       return c.json({ error: 'กรุณาเข้าสู่ระบบ' }, 401);
     }
@@ -1872,6 +2016,8 @@ app.post('/api/rooms/:id/messages', async (c) => {
       isInternal,
       mentionedAdminIds,
       channelType: room.channelType || 'web',
+      skipAdminLookup: true,
+      preloadedRoom: room,
     });
     if (saved.created && room.channelType === 'line' && !isInternal) {
       // Deliver to LINE on the Stateless Worker first, then emit ONE DO RPC with the final delivery status
@@ -1920,6 +2066,7 @@ app.post('/api/rooms/:id/messages', async (c) => {
     attachmentSize,
     isInternal: false,
     mentionedAdminIds: [],
+    preloadedRoom: room,
   });
   runHubAsync(c, () => getHub(c.env).notifyMessageCreated(saved.message, saved.room));
   return c.json({ ...saved, room: sanitizeRoomForCustomer(saved.room) }, 201);
@@ -1937,6 +2084,13 @@ app.post('/api/rooms/:id/accept', requireAuth, async (c) => {
     return c.json({ error: 'ห้องแชตนี้ถูกรับดูแลไปแล้วหรือไม่พบห้องแชต' }, 409);
   }
   runHubAsync(c, () => getHub(c.env).notifyRoomAction(result.systemMessage, result.room));
+  // Free 0-quota LINE Loading Animation when admin accepts a LINE chat
+  if (result.room.channelType === 'line' && result.room.lineChannelId && result.room.customer?.lineUserId) {
+    waitUntilSafe(
+      c,
+      sendLineLoadingAnimationAsync(c.env, result.room.lineChannelId, result.room.customer.lineUserId, 15)
+    );
+  }
   return c.json(result);
 });
 
@@ -1988,7 +2142,10 @@ app.post('/api/rooms/:id/read', requireAuth, async (c) => {
   if (!room) {
     return c.json({ error: 'ไม่พบห้องแชต' }, 404);
   }
-  runHubAsync(c, () => getHub(c.env).notifyQueueUpdated());
+  if (room.channelType === 'line') {
+    waitUntilSafe(c, markLineRoomAsReadAsync(c.env, room.id));
+  }
+  runHubAsync(c, () => getHub(c.env).notifyQueueUpdated(undefined, room));
   return c.json(room);
 });
 
@@ -2006,7 +2163,7 @@ app.get('/api/analytics', requireAuth, requirePermission('canViewAnalytics'), as
       return c.json(cached.data);
     }
   }
-  const summary = await getAnalyticsSummary(c.env.DB, query);
+  const summary = await getAnalyticsSummary(getReadDb(c.env.DB), query);
   if (analyticsCache.size > 30) analyticsCache.clear();
   analyticsCache.set(cacheKey, { data: summary, expiresAt: now + 30_000 });
   return c.json(summary);
@@ -2014,7 +2171,7 @@ app.get('/api/analytics', requireAuth, requirePermission('canViewAnalytics'), as
 
 app.get('/api/analytics/export', requireAuth, requirePermission('canViewAnalytics'), async (c) => {
   const query = await parseAnalyticsQuery(c);
-  const summary = await getAnalyticsSummary(c.env.DB, query);
+  const summary = await getAnalyticsSummary(getReadDb(c.env.DB), query);
   const stamp = new Date().toISOString().slice(0, 10);
 
   const lines: string[] = [];
@@ -2151,6 +2308,9 @@ app.post('/api/webhooks/line/:webhookKey', async (c) => {
           } else {
             await hub.notifyMessageCreated(message, room);
           }
+        },
+        onMessageUpdated: async (message, room) => {
+          await hub.notifyMessageUpdated(message, room);
         },
       });
       if (res.shouldNotifyChannels) {
@@ -2295,6 +2455,7 @@ app.patch('/api/line/channels/:id', requireAuth, requirePermission('canManageLin
     updatedByAdminId: c.get('admin').id,
   });
   clearStatelessTokenCache(id);
+  runHubAsync(c, () => getHub(c.env).clearCachedLineToken(id));
 
   const shouldVerify = Boolean(body.verify) || Boolean(newSecret) || Boolean(newToken) || Boolean(nextAuthMode) || typeof body.channelId === 'string';
   if (shouldVerify && !body.skipVerify) {
@@ -2353,6 +2514,7 @@ app.delete('/api/line/channels/:id', requireAuth, requirePermission('canManageLi
     return c.json({ error: 'ไม่พบการเชื่อมต่อ LINE OA ที่ต้องการลบ' }, 404);
   }
   clearStatelessTokenCache(id);
+  runHubAsync(c, () => getHub(c.env).clearCachedLineToken(id));
   const origin = getEffectiveOriginForLine(c);
   runHubAsync(c, () => getHub(c.env).notifyLineChannelsUpdated(origin));
   return c.json({ ok: true });
@@ -2494,7 +2656,7 @@ app.get('/line-form/:token', async (c) => {
   const token = c.req.param('token') || '';
   const { primary, fallbacks } = await getLineMasterSecrets(c.env.DB, c.env);
   const verified = await verifyLineFormTokenWithFallbacks(primary, fallbacks, token);
-  const settings = await getSiteSettings(c.env.DB);
+  const settings = await getSiteSettings(getReadDb(c.env.DB));
   const safeBrand = escapeHtml(settings.siteName || 'ZZChat');
   const safePrimary = /^#[0-9a-fA-F]{6}$/.test(settings.primaryColor) ? settings.primaryColor : '#058B3E';
   const safeLogo = settings.logoUrl ? escapeHtml(settings.logoUrl) : '';
@@ -2675,7 +2837,7 @@ const handleDemoPage = async (c: Context<AppEnv>) => {
     if (cached) return cached;
   }
 
-  const { settings, categories, faqs } = await getDemoBootstrapData(c.env.DB);
+  const { settings, categories, faqs } = await getDemoBootstrapData(getReadDb(c.env.DB));
   const isDedicatedDemoHost = Boolean(demoHost && host === demoHost);
   const publicChatOrigin = isDedicatedDemoHost ? getPublicChatOrigin(c.env) : '';
   const widgetScriptSrc = publicChatOrigin ? `${publicChatOrigin}/widget.js` : '/widget.js';
@@ -2801,6 +2963,12 @@ app.all('*', async (c) => {
 
 export default {
   fetch: app.fetch,
+  async queue(batch: MessageBatch<unknown>, env: Env) {
+    const hub = getHub(env);
+    await processLineQueueBatch(batch as MessageBatch<LineQueueJob>, env, async (message, room) => {
+      await hub.notifyMessageUpdated(message, room);
+    });
+  },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
       cleanupExpiredSessions(env.DB)

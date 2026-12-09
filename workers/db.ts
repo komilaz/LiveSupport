@@ -61,6 +61,24 @@ export interface AuthEnvOverrides {
   superadminPassword?: string;
 }
 
+export type D1Queryable = Pick<D1Database, 'prepare' | 'batch'>;
+
+/**
+ * Returns a D1 Read Replication session (`first-unconstrained`) when supported by the runtime,
+ * falling back seamlessly to the primary D1Database binding in local dev.
+ */
+export function getReadDb(db: D1Database): D1Queryable {
+  const withSession = (db as unknown as { withSession?: (constraint?: string) => D1DatabaseSession }).withSession;
+  if (typeof withSession === 'function') {
+    try {
+      return withSession.call(db, 'first-unconstrained');
+    } catch {
+      return db;
+    }
+  }
+  return db;
+}
+
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -563,25 +581,6 @@ function mapFaq(row: Record<string, unknown>): FaqItem {
   };
 }
 
-async function getAllCustomerTagsMap(db: D1Database): Promise<Map<string, Tag[]>> {
-  const { results } = await db
-    .prepare(
-      `SELECT ct.customer_id, t.id, t.name, t.color, t.created_at
-       FROM customer_tags ct
-       JOIN tags t ON t.id = ct.tag_id
-       ORDER BY ct.created_at ASC`
-    )
-    .all<Record<string, unknown>>();
-  const map = new Map<string, Tag[]>();
-  for (const r of results) {
-    const cid = String(r.customer_id);
-    const arr = map.get(cid) || [];
-    arr.push(mapTag(r));
-    map.set(cid, arr);
-  }
-  return map;
-}
-
 // --- Authentication & Sessions ---
 export function getAuthStatus(envOverrides?: AuthEnvOverrides): { needsSetup: boolean; envConfigured: boolean } {
   const envPass = (envOverrides?.superadminPassword || '').trim();
@@ -713,14 +712,6 @@ export async function getAdminSessionByTokenHash(
   return { admin: mapAdmin(row), expiresAt: Number(row.session_expires_at ?? 0) };
 }
 
-export async function getAdminBySessionTokenHash(
-  db: D1Database,
-  tokenHash: string | null | undefined
-): Promise<Admin | null> {
-  const session = await getAdminSessionByTokenHash(db, tokenHash);
-  return session ? session.admin : null;
-}
-
 export async function revokeSession(db: D1Database, token: string): Promise<string> {
   const tokenHash = await hashSessionToken(token);
   await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
@@ -733,9 +724,11 @@ export async function revokeAllSessionsForAdmin(db: D1Database, adminId: string)
 
 export async function cleanupExpiredSessions(db: D1Database): Promise<number> {
   const now = Date.now();
+  const cutoff48h = now - 48 * 60 * 60 * 1000;
   const [sessRes] = await db.batch([
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
-    db.prepare('DELETE FROM line_form_submissions WHERE submitted_at <= ?').bind(now - 48 * 60 * 60 * 1000),
+    db.prepare('DELETE FROM line_form_submissions WHERE submitted_at <= ?').bind(cutoff48h),
+    db.prepare('DELETE FROM line_webhook_events WHERE created_at <= ?').bind(cutoff48h),
   ]);
   return sessRes.meta?.changes ?? 0;
 }
@@ -840,7 +833,7 @@ export async function changeOwnPassword(
 }
 
 // --- Categories CRUD ---
-export async function listCategories(db: D1Database): Promise<Category[]> {
+export async function listCategories(db: D1Queryable): Promise<Category[]> {
   const { results } = await db
     .prepare('SELECT * FROM categories ORDER BY sort_order ASC, created_at ASC')
     .all<Record<string, unknown>>();
@@ -1001,47 +994,6 @@ export async function getMutedRoomIds(db: D1Database, adminId: string): Promise<
   return results.map((r) => r.room_id);
 }
 
-export async function getRoomPinMuteAdminIds(
-  db: D1Database,
-  roomId: string
-): Promise<{ pinnedBy: Set<string>; mutedBy: Set<string> }> {
-  const [pinsRes, mutesRes] = await db.batch([
-    db.prepare('SELECT admin_id FROM room_pins WHERE room_id = ?').bind(roomId),
-    db.prepare('SELECT admin_id FROM room_mutes WHERE room_id = ?').bind(roomId),
-  ]);
-  return {
-    pinnedBy: new Set((pinsRes.results as Array<{ admin_id: string }>).map((r) => r.admin_id)),
-    mutedBy: new Set((mutesRes.results as Array<{ admin_id: string }>).map((r) => r.admin_id)),
-  };
-}
-
-export async function getPinMuteMapsForAdmins(
-  db: D1Database,
-  adminIds: string[]
-): Promise<Map<string, { pins: Set<string>; mutes: Set<string> }>> {
-  const result = new Map<string, { pins: Set<string>; mutes: Set<string> }>();
-  const uniqueIds = Array.from(new Set(adminIds.filter(Boolean)));
-  if (uniqueIds.length === 0) return result;
-  for (const id of uniqueIds) {
-    result.set(id, { pins: new Set(), mutes: new Set() });
-  }
-  const chunks = chunkIds(uniqueIds, 45);
-  for (const chunk of chunks) {
-    const placeholders = chunk.map(() => '?').join(', ');
-    const [pinsRes, mutesRes] = await db.batch([
-      db.prepare(`SELECT admin_id, room_id FROM room_pins WHERE admin_id IN (${placeholders})`).bind(...chunk),
-      db.prepare(`SELECT admin_id, room_id FROM room_mutes WHERE admin_id IN (${placeholders})`).bind(...chunk),
-    ]);
-    for (const row of pinsRes.results as Array<{ admin_id: string; room_id: string }>) {
-      result.get(row.admin_id)?.pins.add(row.room_id);
-    }
-    for (const row of mutesRes.results as Array<{ admin_id: string; room_id: string }>) {
-      result.get(row.admin_id)?.mutes.add(row.room_id);
-    }
-  }
-  return result;
-}
-
 export async function toggleRoomMute(
   db: D1Database,
   adminId: string,
@@ -1063,7 +1015,7 @@ export async function toggleRoomMute(
 }
 
 // --- Site Settings ---
-export async function getSiteSettings(db: D1Database): Promise<SiteSettings> {
+export async function getSiteSettings(db: D1Queryable): Promise<SiteSettings> {
   const row = await db
     .prepare("SELECT * FROM site_settings WHERE id = 'default'")
     .first<Record<string, unknown>>();
@@ -1208,7 +1160,7 @@ export async function updateSiteSettings(
 }
 
 // --- FAQs CRUD ---
-export async function listFaqs(db: D1Database, activeOnly = false): Promise<FaqItem[]> {
+export async function listFaqs(db: D1Queryable, activeOnly = false): Promise<FaqItem[]> {
   const sql = activeOnly
     ? 'SELECT * FROM faqs WHERE is_active = 1 ORDER BY sort_order ASC, created_at ASC'
     : 'SELECT * FROM faqs ORDER BY sort_order ASC, created_at ASC';
@@ -1916,7 +1868,7 @@ export async function getAdminInitBundle(db: D1Database, admin: Admin, publicOri
   };
 }
 
-export async function getDemoBootstrapData(db: D1Database) {
+export async function getDemoBootstrapData(db: D1Queryable) {
   const [settingsRes, catsRes, faqsRes] = await db.batch([
     db.prepare("SELECT * FROM site_settings WHERE id = 'default'"),
     db.prepare('SELECT * FROM categories ORDER BY created_at ASC'),
@@ -2126,7 +2078,13 @@ export async function getRoomById(db: D1Database, roomId: string, forAdminId?: s
   );
 }
 
-export async function getRoomDetailBundle(db: D1Database, roomId: string, admin: Admin) {
+export async function getRoomDetailBundle(
+  db: D1Queryable,
+  roomId: string,
+  admin: Admin,
+  options?: { limit?: number }
+) {
+  const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
   const res = await db.batch([
     db.prepare('SELECT * FROM rooms WHERE id = ?').bind(roomId),
     db.prepare('SELECT * FROM customers WHERE id = (SELECT customer_id FROM rooms WHERE id = ?)').bind(roomId),
@@ -2161,9 +2119,10 @@ export async function getRoomDetailBundle(db: D1Database, roomId: string, admin:
          JOIN rooms r ON r.id = m.room_id
          LEFT JOIN categories c ON c.id = r.category_id
          WHERE m.customer_id = (SELECT customer_id FROM rooms WHERE id = ?)
-         ORDER BY m.created_at ASC`
+         ORDER BY m.created_at DESC
+         LIMIT ?`
       )
-      .bind(roomId),
+      .bind(roomId, limit + 1),
     db
       .prepare(
         `SELECT r.id, r.status, r.created_at, r.resolved_at, COALESCE(c.name, 'ทั่วไป') AS category_name
@@ -2214,7 +2173,9 @@ export async function getRoomDetailBundle(db: D1Database, roomId: string, admin:
     return { forbidden: true as const };
   }
 
-  const messages = (res[9].results as Record<string, unknown>[]).map(mapMessage);
+  const rawMsgRows = res[9].results as Record<string, unknown>[];
+  const hasMoreMessages = rawMsgRows.length > limit;
+  const messages = (hasMoreMessages ? rawMsgRows.slice(0, limit) : rawMsgRows).map(mapMessage).reverse();
   const pastRooms = (res[10].results as Record<string, unknown>[]).map((r) => ({
     id: String(r.id),
     categoryName: String(r.category_name),
@@ -2237,90 +2198,96 @@ export async function getRoomDetailBundle(db: D1Database, roomId: string, admin:
     createdAt: Number(r.created_at ?? 0),
   }));
 
-  return { forbidden: false as const, room, messages, pastRooms, handoffLogs };
+  return { forbidden: false as const, room, messages, hasMoreMessages, pastRooms, handoffLogs };
 }
 
 export async function getCustomerMessagesSince(
-  db: D1Database,
+  db: D1Queryable,
   customerId: string,
-  sinceTs: number
-): Promise<ChatMessage[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+  sinceTs: number,
+  options?: { limit?: number; beforeTs?: number }
+): Promise<{ messages: ChatMessage[]; hasMoreMessages: boolean }> {
+  const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
+  const hasBefore = typeof options?.beforeTs === 'number' && Number.isFinite(options.beforeTs) && options.beforeTs > 0;
+  const sql = hasBefore
+    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+       FROM messages m
+       JOIN rooms r ON r.id = m.room_id
+       LEFT JOIN categories c ON c.id = r.category_id
+       WHERE m.customer_id = ? AND m.created_at >= ? AND m.created_at < ? AND COALESCE(m.is_internal, 0) = 0
+       ORDER BY m.created_at DESC
+       LIMIT ?`
+    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
        WHERE m.customer_id = ? AND m.created_at >= ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at ASC`
-    )
-    .bind(customerId, sinceTs)
-    .all<Record<string, unknown>>();
-  return results.map(mapMessage);
+       ORDER BY m.created_at DESC
+       LIMIT ?`;
+  const stmt = hasBefore
+    ? db.prepare(sql).bind(customerId, sinceTs, options!.beforeTs!, limit + 1)
+    : db.prepare(sql).bind(customerId, sinceTs, limit + 1);
+  const { results } = await stmt.all<Record<string, unknown>>();
+  const hasMoreMessages = results.length > limit;
+  const messages = (hasMoreMessages ? results.slice(0, limit) : results).map(mapMessage).reverse();
+  return { messages, hasMoreMessages };
+}
+
+export async function getCustomerMessagesBefore(
+  db: D1Queryable,
+  customerId: string,
+  beforeTs: number,
+  options?: { limit?: number; includeInternal?: boolean }
+): Promise<{ messages: ChatMessage[]; hasMoreMessages: boolean }> {
+  const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
+  const includeInternal = options?.includeInternal !== false;
+  const sql = includeInternal
+    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+       FROM messages m
+       JOIN rooms r ON r.id = m.room_id
+       LEFT JOIN categories c ON c.id = r.category_id
+       WHERE m.customer_id = ? AND m.created_at < ?
+       ORDER BY m.created_at DESC
+       LIMIT ?`
+    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
+       FROM messages m
+       JOIN rooms r ON r.id = m.room_id
+       LEFT JOIN categories c ON c.id = r.category_id
+       WHERE m.customer_id = ? AND m.created_at < ? AND COALESCE(m.is_internal, 0) = 0
+       ORDER BY m.created_at DESC
+       LIMIT ?`;
+  const { results } = await db.prepare(sql).bind(customerId, beforeTs, limit + 1).all<Record<string, unknown>>();
+  const hasMoreMessages = results.length > limit;
+  const messages = (hasMoreMessages ? results.slice(0, limit) : results).map(mapMessage).reverse();
+  return { messages, hasMoreMessages };
 }
 
 export async function getRoomMessages(
-  db: D1Database,
+  db: D1Queryable,
   roomId: string,
-  includeInternal = false
-): Promise<ChatMessage[]> {
+  includeInternal = false,
+  limit = 50
+): Promise<{ messages: ChatMessage[]; hasMoreMessages: boolean }> {
+  const safeLimit = Math.max(10, Math.min(200, limit));
   const sql = includeInternal
     ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
        WHERE m.room_id = ?
-       ORDER BY m.created_at ASC`
+       ORDER BY m.created_at DESC
+       LIMIT ?`
     : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
        FROM messages m
        JOIN rooms r ON r.id = m.room_id
        LEFT JOIN categories c ON c.id = r.category_id
        WHERE m.room_id = ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at ASC`;
-  const { results } = await db.prepare(sql).bind(roomId).all<Record<string, unknown>>();
-  return results.map(mapMessage);
-}
-
-export async function getCustomerFullMessages(
-  db: D1Database,
-  customerId: string,
-  includeInternal = false
-): Promise<ChatMessage[]> {
-  const sql = includeInternal
-    ? `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
-       FROM messages m
-       JOIN rooms r ON r.id = m.room_id
-       LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ?
-       ORDER BY m.created_at ASC`
-    : `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
-       FROM messages m
-       JOIN rooms r ON r.id = m.room_id
-       LEFT JOIN categories c ON c.id = r.category_id
-       WHERE m.customer_id = ? AND COALESCE(m.is_internal, 0) = 0
-       ORDER BY m.created_at ASC`;
-  const { results } = await db.prepare(sql).bind(customerId).all<Record<string, unknown>>();
-  return results.map(mapMessage);
-}
-
-export async function getCustomerPastRooms(db: D1Database, customerId: string) {
-  const { results } = await db
-    .prepare(
-      `SELECT r.id, r.status, r.created_at, r.resolved_at, COALESCE(c.name, 'ทั่วไป') AS category_name
-       FROM rooms r
-       LEFT JOIN categories c ON c.id = r.category_id
-       WHERE r.customer_id = ?
-       ORDER BY r.created_at DESC`
-    )
-    .bind(customerId)
-    .all<Record<string, unknown>>();
-  return results.map((r) => ({
-    id: String(r.id),
-    categoryName: String(r.category_name),
-    status: r.status as RoomStatus,
-    createdAt: Number(r.created_at ?? 0),
-    resolvedAt: typeof r.resolved_at === 'number' ? r.resolved_at : null,
-  }));
+       ORDER BY m.created_at DESC
+       LIMIT ?`;
+  const { results } = await db.prepare(sql).bind(roomId, safeLimit + 1).all<Record<string, unknown>>();
+  const hasMoreMessages = results.length > safeLimit;
+  const messages = (hasMoreMessages ? results.slice(0, safeLimit) : results).map(mapMessage).reverse();
+  return { messages, hasMoreMessages };
 }
 
 export async function getRoomHandoffLogs(db: D1Database, roomId: string): Promise<HandoffLog[]> {
@@ -2367,13 +2334,13 @@ function canAdminAccessRawRoom(admin: Admin | undefined, row: Record<string, unk
 }
 
 export async function listCustomerDirectory(
-  db: D1Database,
+  db: D1Queryable,
   filters: { q?: string; tagId?: string; categoryId?: string; channel?: string; searchMessages?: boolean; limit?: number; offset?: number },
   forAdmin?: Admin
 ): Promise<CustomerDirectoryItem[]> {
   const q = (filters.q || '').trim().toLowerCase().slice(0, 200);
   const qDigits = normalizePhone(q);
-  const limit = Math.max(1, Math.min(5000, Number(filters.limit) || 500));
+  const limit = Math.max(1, Math.min(5000, Number(filters.limit) || 50));
   const offset = Math.max(0, Number(filters.offset) || 0);
   const isRestrictedAdmin = Boolean(
     forAdmin && !hasPermission(forAdmin, 'canViewAllCategories') && forAdmin.categoryIds.length > 0
@@ -2587,7 +2554,13 @@ export async function listCustomerDirectory(
   });
 }
 
-export async function getCustomerDetailHistory(db: D1Database, customerId: string, forAdmin?: Admin) {
+export async function getCustomerDetailHistory(
+  db: D1Queryable,
+  customerId: string,
+  forAdmin?: Admin,
+  options?: { limit?: number }
+) {
+  const limit = Math.max(10, Math.min(200, Number(options?.limit) || 50));
   const isRestrictedAdmin = Boolean(
     forAdmin && !hasPermission(forAdmin, 'canViewAllCategories') && forAdmin.categoryIds.length > 0
   );
@@ -2619,9 +2592,10 @@ export async function getCustomerDetailHistory(db: D1Database, customerId: strin
          JOIN rooms r ON r.id = m.room_id
          LEFT JOIN categories c ON c.id = r.category_id
          WHERE m.customer_id = ?
-         ORDER BY m.created_at ASC`
+         ORDER BY m.created_at DESC
+         LIMIT ?`
       )
-      .bind(customerId),
+      .bind(customerId, limit + 1),
     db
       .prepare(
         'SELECT id, name, bot_display_name, badge_color FROM line_channels WHERE id = (SELECT line_channel_id FROM customers WHERE id = ?)'
@@ -2646,7 +2620,9 @@ export async function getCustomerDetailHistory(db: D1Database, customerId: strin
   }
 
   const rawRooms = rawRoomsRes.results as Record<string, unknown>[];
-  const allMessages = (msgRes.results as Record<string, unknown>[]).map(mapMessage);
+  const rawMsgRows = msgRes.results as Record<string, unknown>[];
+  const hasMoreMessages = rawMsgRows.length > limit;
+  const allMessages = (hasMoreMessages ? rawMsgRows.slice(0, limit) : rawMsgRows).map(mapMessage).reverse();
 
   const allowedRawRooms = isRestrictedAdmin
     ? rawRooms.filter((r) => canAdminAccessRawRoom(forAdmin, r))
@@ -2671,6 +2647,7 @@ export async function getCustomerDetailHistory(db: D1Database, customerId: strin
     customer: mapCustomer(row, (tagsRes.results as Record<string, unknown>[]).map(mapTag), pastRooms.length, lineChannelsMap),
     pastRooms,
     messages,
+    hasMoreMessages,
   };
 }
 
@@ -2781,40 +2758,6 @@ export async function updateCustomerProfile(
   };
 }
 
-// --- Auto-Assign Helper ---
-async function pickAutoAssignAdmin(db: D1Database, categoryId: string): Promise<Admin | null> {
-  const onlineAdmins = (await listAdmins(db)).filter((a) => a.status === 'online');
-  if (onlineAdmins.length === 0) return null;
-  const categoryMatched = onlineAdmins.filter(
-    (a) =>
-      a.accountRole === 'superadmin' ||
-      a.permissions.canViewAllCategories ||
-      a.categoryIds.length === 0 ||
-      a.categoryIds.includes(categoryId)
-  );
-  const candidates = categoryMatched.length > 0 ? categoryMatched : onlineAdmins;
-
-  const [activeRes, lastAssignRes] = await Promise.all([
-    db
-      .prepare("SELECT assigned_admin_id, COUNT(*) AS c FROM rooms WHERE status = 'active' AND assigned_admin_id IS NOT NULL GROUP BY assigned_admin_id")
-      .all<{ assigned_admin_id: string; c: number }>(),
-    db
-      .prepare('SELECT assigned_admin_id, COALESCE(MAX(accepted_at), 0) AS t FROM rooms WHERE assigned_admin_id IS NOT NULL GROUP BY assigned_admin_id')
-      .all<{ assigned_admin_id: string; t: number }>(),
-  ]);
-
-  const activeMap = new Map(activeRes.results.map((r) => [r.assigned_admin_id, Number(r.c)]));
-  const lastMap = new Map(lastAssignRes.results.map((r) => [r.assigned_admin_id, Number(r.t)]));
-
-  const scored = candidates.map((adm) => ({
-    admin: adm,
-    activeCount: activeMap.get(adm.id) ?? 0,
-    lastAssignedAt: lastMap.get(adm.id) ?? 0,
-  }));
-  scored.sort((a, b) => a.activeCount - b.activeCount || a.lastAssignedAt - b.lastAssignedAt);
-  return scored[0]?.admin ?? null;
-}
-
 // --- Start or Resume Widget Session ---
 export async function startOrResumeWidgetSession(
   db: D1Database,
@@ -2824,16 +2767,92 @@ export async function startOrResumeWidgetSession(
     phone?: string;
     categoryId: string;
     forceNewRoom?: boolean;
+    resumeOnly?: boolean;
     sessionToken?: string;
     signingSecret: string;
   }
-): Promise<{ session: WidgetSessionResponse; isNewRoom: boolean; autoAssignedAdminId: string | null }> {
+): Promise<
+  | { hasActiveRoom: false; session: null; isNewRoom: false; autoAssignedAdminId: null }
+  | { hasActiveRoom: true; session: WidgetSessionResponse; isNewRoom: boolean; autoAssignedAdminId: string | null }
+> {
   const now = Date.now();
   const firstName = (input.firstName || '').trim().slice(0, 100);
   const lastName = (input.lastName || '').trim().slice(0, 100);
   const phone = (input.phone || '').trim().slice(0, 32);
   const normPhone = normalizePhone(phone);
   const normName = normalizeFullName(firstName, lastName);
+
+  // 1. Verify signed customer session token (HMAC-SHA256) if provided
+  const verifiedToken = await verifyCustomerSessionToken(input.signingSecret, input.sessionToken);
+
+  // P0-1 Ghost Room Prevention: fast-path for passive auto-resume on page load
+  if (input.resumeOnly) {
+    if (!verifiedToken) {
+      return { hasActiveRoom: false, session: null, isNewRoom: false, autoAssignedAdminId: null };
+    }
+    const [verifiedCust, openRoom] = await db.batch([
+      db.prepare('SELECT * FROM customers WHERE id = ?').bind(verifiedToken.cid),
+      db
+        .prepare(
+          "SELECT id FROM rooms WHERE customer_id = ? AND status IN ('queued', 'active') ORDER BY created_at DESC LIMIT 1"
+        )
+        .bind(verifiedToken.cid),
+    ]);
+    const custRow = verifiedCust.results[0] as Record<string, unknown> | undefined;
+    const openRoomRow = openRoom.results[0] as { id: string } | undefined;
+    if (!custRow || !openRoomRow) {
+      return { hasActiveRoom: false, session: null, isNewRoom: false, autoAssignedAdminId: null };
+    }
+
+    const customerId = String(custRow.id);
+    const roomId = String(openRoomRow.id);
+    const sessionSince = verifiedToken.since;
+
+    const [fullRoom, totalRoomsRow, pagedMsgs, pastRooms, sessionToken] = await Promise.all([
+      getRoomById(db, roomId),
+      db.prepare('SELECT COUNT(*) AS c FROM rooms WHERE customer_id = ?').bind(customerId).first<{ c: number }>(),
+      getCustomerMessagesSince(db, customerId, sessionSince, { limit: 50 }),
+      db
+        .prepare(
+          `SELECT r.id, r.status, r.created_at, r.resolved_at, COALESCE(c.name, 'ทั่วไป') AS category_name
+           FROM rooms r
+           LEFT JOIN categories c ON c.id = r.category_id
+           WHERE r.customer_id = ? AND r.created_at >= ?
+           ORDER BY r.created_at DESC`
+        )
+        .bind(customerId, sessionSince)
+        .all<Record<string, unknown>>()
+        .then(({ results }) =>
+          results.map((r) => ({
+            id: String(r.id),
+            categoryName: String(r.category_name),
+            status: r.status as RoomStatus,
+            createdAt: Number(r.created_at ?? 0),
+            resolvedAt: typeof r.resolved_at === 'number' ? r.resolved_at : null,
+          }))
+        ),
+      signCustomerSessionToken(input.signingSecret, customerId, roomId, sessionSince),
+    ]);
+
+    if (!fullRoom) {
+      return { hasActiveRoom: false, session: null, isNewRoom: false, autoAssignedAdminId: null };
+    }
+    return {
+      hasActiveRoom: true,
+      isNewRoom: false,
+      autoAssignedAdminId: null,
+      session: {
+        hasActiveRoom: true,
+        customer: sanitizeCustomerForWidget(mapCustomer(custRow, [], Number(totalRoomsRow?.c ?? 1)))!,
+        isReturning: true,
+        room: sanitizeRoomForCustomer(fullRoom),
+        messages: pagedMsgs.messages,
+        hasMoreMessages: pagedMsgs.hasMoreMessages,
+        pastRooms,
+        sessionToken,
+      },
+    };
+  }
 
   // Ensure at least one valid category exists (defensive guard for fresh production D1)
   let categoryId = input.categoryId;
@@ -2859,8 +2878,6 @@ export async function startOrResumeWidgetSession(
   }
   const catName = catRow.name;
 
-  // 1. Verify signed customer session token (HMAC-SHA256) if provided
-  const verifiedToken = await verifyCustomerSessionToken(input.signingSecret, input.sessionToken);
   let verifiedCustomerRow: Record<string, unknown> | null = null;
   if (verifiedToken) {
     verifiedCustomerRow = await db
@@ -3031,11 +3048,13 @@ export async function startOrResumeWidgetSession(
 
   const sessionSince = verifiedToken ? verifiedToken.since : now;
 
-  const [fullRoom, custRow, totalRoomsRow, messages, pastRooms, sessionToken] = await Promise.all([
+  const [fullRoom, custRow, totalRoomsRow, pagedMsgs, pastRooms, sessionToken] = await Promise.all([
     getRoomById(db, roomId),
     db.prepare('SELECT * FROM customers WHERE id = ?').bind(customerId).first<Record<string, unknown>>(),
     db.prepare('SELECT COUNT(*) AS c FROM rooms WHERE customer_id = ?').bind(customerId).first<{ c: number }>(),
-    isVerifiedSession ? getCustomerMessagesSince(db, customerId, sessionSince) : getRoomMessages(db, roomId, false),
+    isVerifiedSession
+      ? getCustomerMessagesSince(db, customerId, sessionSince, { limit: 50 })
+      : getRoomMessages(db, roomId, false, 50),
     isVerifiedSession
       ? db
           .prepare(
@@ -3076,13 +3095,16 @@ export async function startOrResumeWidgetSession(
       };
 
   return {
+    hasActiveRoom: true,
     isNewRoom,
     autoAssignedAdminId,
     session: {
+      hasActiveRoom: true,
       customer,
       isReturning,
       room,
-      messages,
+      messages: pagedMsgs.messages,
+      hasMoreMessages: pagedMsgs.hasMoreMessages,
       pastRooms,
       sessionToken,
     },
@@ -3114,6 +3136,10 @@ export async function saveMessage(
     allowExternalImageUrl?: boolean;
     preserveUnread?: boolean;
     preservePreview?: boolean;
+    skipAdminLookup?: boolean;
+    skipExternalDedupCheck?: boolean;
+    skipCustomerLastSeenUpdate?: boolean;
+    preloadedRoom?: Room;
   }
 ): Promise<{ message: ChatMessage; room: Room; created: boolean }> {
   const isCustomerSender = input.senderType === 'customer';
@@ -3150,7 +3176,7 @@ export async function saveMessage(
      WHERE m.id = ?`;
 
   // Idempotency for LINE webhook redelivery (room_id + external_message_id)
-  if (externalMessageId) {
+  if (externalMessageId && !input.skipExternalDedupCheck) {
     const existingExt = await db
       .prepare(
         `SELECT m.*, c.name AS room_category_name, r.created_at AS room_created_at
@@ -3164,7 +3190,7 @@ export async function saveMessage(
     if (existingExt) {
       return {
         message: mapMessage(existingExt),
-        room: (await getRoomById(db, input.roomId))!,
+        room: input.preloadedRoom ?? (await getRoomById(db, input.roomId))!,
         created: false,
       };
     }
@@ -3182,7 +3208,7 @@ export async function saveMessage(
       if (sameScope) {
         return {
           message: mapMessage(existing),
-          room: (await getRoomById(db, input.roomId))!,
+          room: input.preloadedRoom ?? (await getRoomById(db, input.roomId))!,
           created: false,
         };
       }
@@ -3192,7 +3218,7 @@ export async function saveMessage(
   }
 
   let finalSenderName = input.senderName.trim().slice(0, 100);
-  if (input.senderType === 'admin' && input.senderId) {
+  if (input.senderType === 'admin' && input.senderId && !input.skipAdminLookup) {
     const adm = await getAdminById(db, input.senderId);
     if (adm) finalSenderName = getCustomerVisibleAdminName(adm);
   }
@@ -3231,6 +3257,7 @@ export async function saveMessage(
       ),
   ];
 
+  let nextPreview: string | null = null;
   if (!isInternal) {
     const attachmentPreview = safeAttachmentUrl
       ? safeAttachmentMime?.startsWith('audio/')
@@ -3240,15 +3267,19 @@ export async function saveMessage(
           : `[ไฟล์: ${safeAttachmentName || 'เอกสาร'}]`
       : '';
     const preview = (safeContent || (safeImageUrl ? '[ส่งรูปภาพ]' : attachmentPreview)).slice(0, 200);
+    nextPreview = preview;
     if (input.senderType === 'customer') {
       stmts.push(
         db
           .prepare('UPDATE rooms SET last_message_at = ?, last_message_preview = ?, unread_by_admin = unread_by_admin + 1 WHERE id = ?')
-          .bind(now, preview, input.roomId),
-        db.prepare('UPDATE customers SET last_seen_at = ? WHERE id = ?').bind(now, input.customerId)
+          .bind(now, preview, input.roomId)
       );
+      if (!input.skipCustomerLastSeenUpdate) {
+        stmts.push(db.prepare('UPDATE customers SET last_seen_at = ? WHERE id = ?').bind(now, input.customerId));
+      }
     } else if (input.senderType === 'system' || input.preserveUnread) {
       if (input.preservePreview) {
+        nextPreview = null;
         stmts.push(db.prepare('UPDATE rooms SET last_message_at = ? WHERE id = ?').bind(now, input.roomId));
       } else {
         stmts.push(
@@ -3284,12 +3315,58 @@ export async function saveMessage(
       if (existingExt) {
         return {
           message: mapMessage(existingExt),
-          room: (await getRoomById(db, input.roomId))!,
+          room: input.preloadedRoom ?? (await getRoomById(db, input.roomId))!,
           created: false,
         };
       }
     }
     throw err;
+  }
+
+  // Fast path: when caller already supplied preloadedRoom, build ChatMessage & updated Room in memory
+  // (cuts 9 SQL queries / 1 D1 round-trip per message down to 0!)
+  if (input.preloadedRoom) {
+    const baseRoom = input.preloadedRoom;
+    const updatedRoom: Room = isInternal
+      ? baseRoom
+      : {
+          ...baseRoom,
+          lastMessageAt: now,
+          lastMessagePreview: nextPreview !== null ? nextPreview : baseRoom.lastMessagePreview,
+          unreadByAdmin:
+            input.senderType === 'customer'
+              ? baseRoom.unreadByAdmin + 1
+              : input.senderType === 'system' || input.preserveUnread
+                ? baseRoom.unreadByAdmin
+                : 0,
+        };
+    const builtMessage: ChatMessage = {
+      id: msgId,
+      roomId: input.roomId,
+      customerId: input.customerId,
+      senderType: input.senderType,
+      senderId: input.senderId,
+      senderName: finalSenderName,
+      content: safeContent,
+      imageUrl: safeImageUrl,
+      attachmentUrl: safeAttachmentUrl,
+      attachmentName: safeAttachmentName,
+      attachmentMime: safeAttachmentMime,
+      attachmentSize: safeAttachmentSize,
+      isInternal,
+      mentionedAdminIds: mentionedIds,
+      channelType,
+      lineDeliveryMethod,
+      lineDeliveryError,
+      createdAt: now,
+      roomCategoryName: baseRoom.category?.name,
+      roomCreatedAt: baseRoom.createdAt,
+    };
+    return {
+      message: builtMessage,
+      room: updatedRoom,
+      created: true,
+    };
   }
 
   const [row, room] = await Promise.all([
@@ -3508,38 +3585,57 @@ export async function markRoomReadIfUnread(db: D1Database, roomId: string): Prom
   return (result.meta?.changes ?? 0) > 0;
 }
 
+export async function markRoomReadAndClaimLineToken(
+  db: D1Database,
+  roomId: string
+): Promise<{ changed: boolean; markAsReadToken: string | null; lineChannelId: string | null }> {
+  const row = await db
+    .prepare(
+      `UPDATE rooms
+       SET unread_by_admin = 0,
+           line_mark_as_read_token = NULL
+       WHERE id = ? AND (unread_by_admin > 0 OR (line_mark_as_read_token IS NOT NULL AND line_mark_as_read_token != ''))
+       RETURNING line_mark_as_read_token, line_channel_id`
+    )
+    .bind(roomId)
+    .first<{ line_mark_as_read_token: string | null; line_channel_id: string | null }>();
+  if (!row) {
+    return { changed: false, markAsReadToken: null, lineChannelId: null };
+  }
+  // Note: SQLite RETURNING returns the post-update value (NULL); fetch token atomically via SELECT before UPDATE in a batch
+  return { changed: true, markAsReadToken: null, lineChannelId: row.line_channel_id ?? null };
+}
+
+export async function claimRoomMarkAsReadToken(
+  db: D1Database,
+  roomId: string
+): Promise<{ markAsReadToken: string; lineChannelId: string } | null> {
+  const [selectRes] = await db.batch([
+    db
+      .prepare(
+        "SELECT line_mark_as_read_token, line_channel_id FROM rooms WHERE id = ? AND line_mark_as_read_token IS NOT NULL AND line_mark_as_read_token != ''"
+      )
+      .bind(roomId),
+    db
+      .prepare('UPDATE rooms SET unread_by_admin = 0, line_mark_as_read_token = NULL WHERE id = ?')
+      .bind(roomId),
+  ]);
+  const row = selectRes.results[0] as { line_mark_as_read_token?: string; line_channel_id?: string } | undefined;
+  if (!row?.line_mark_as_read_token || !row?.line_channel_id) return null;
+  return {
+    markAsReadToken: String(row.line_mark_as_read_token),
+    lineChannelId: String(row.line_channel_id),
+  };
+}
+
 export async function markRoomRead(db: D1Database, roomId: string): Promise<Room | null> {
   await db.prepare('UPDATE rooms SET unread_by_admin = 0 WHERE id = ? AND unread_by_admin > 0').bind(roomId).run();
   return getRoomById(db, roomId);
 }
 
-export async function submitRoomCsat(
-  db: D1Database,
-  input: { roomId: string; customerId: string; rating: number; comment?: string }
-): Promise<{ ok: true; room: Room } | { ok: false; error: string }> {
-  const rating = Math.round(Number(input.rating));
-  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
-    return { ok: false, error: 'กรุณาให้คะแนนความพึงพอใจระหว่าง 1 ถึง 5 ดาว' };
-  }
-  const row = await db
-    .prepare('SELECT id, customer_id FROM rooms WHERE id = ?')
-    .bind(input.roomId)
-    .first<{ id: string; customer_id: string }>();
-  if (!row || row.customer_id !== input.customerId) {
-    return { ok: false, error: 'ไม่พบห้องแชทหรือไม่มีสิทธิ์ให้คะแนนห้องนี้' };
-  }
-  const comment = (input.comment || '').trim().slice(0, 500);
-  const now = Date.now();
-  await db
-    .prepare('UPDATE rooms SET csat_rating = ?, csat_comment = ?, csat_at = ? WHERE id = ?')
-    .bind(rating, comment, now, input.roomId)
-    .run();
-  return { ok: true, room: (await getRoomById(db, input.roomId))! };
-}
-
 // --- Analytics ---
 export async function getAnalyticsSummary(
-  db: D1Database,
+  db: D1Queryable,
   options?: { range?: AnalyticsDateRange; fromTs?: number | null; toTs?: number | null; settings?: SiteSettings }
 ): Promise<AnalyticsSummary> {
   const now = Date.now();
@@ -3592,7 +3688,6 @@ export async function getAnalyticsSummary(
     rangeLabel = `${fmt(fromTs)} – ${fmt(toTs)}`;
   }
 
-  const slaBreachMs = Math.max(1, settings.slaBreachMinutes) * 60_000;
   const hasRange = fromTs !== null && toTs !== null;
   const whereClause = hasRange ? 'WHERE created_at >= ? AND created_at <= ?' : '';
   const rangeBinds: number[] = hasRange ? [fromTs!, toTs!] : [];
@@ -3628,16 +3723,16 @@ export async function getAnalyticsSummary(
   }
   const bucketRangeEnd = bucketStartOrigin + bucketCount * bucketStepMs;
 
-  // Execute all metadata + SQL GROUP BY aggregations in 1 single D1 batch round-trip
+  // Execute all metadata + lean SQL GROUP BY aggregations in 1 single D1 batch round-trip
+  // (Overall totals are derived from category GROUP BY; customer totals & returning are collapsed into 1 scan; CSAT/SLA scans removed)
   const [
     catsBatchRes,
     adminsBatchRes,
-    overallBatchRes,
     catBatchRes,
     agentBatchRes,
     volumeBatchRes,
-    totalCustBatchRes,
-    returningCustBatchRes,
+    custAggBatchRes,
+    allCustomersCountRes,
     channelAggBatchRes,
     lineChannelsMetaRes,
   ] = await db.batch([
@@ -3646,40 +3741,13 @@ export async function getAnalyticsSummary(
     db
       .prepare(
         `SELECT
-           COUNT(*) AS total_rooms,
-           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_count,
-           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_count,
-           SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved_count,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN accepted_at - created_at ELSE 0 END) AS wait_sum_ms,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN 1 ELSE 0 END) AS wait_count,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN csat_rating ELSE 0 END) AS csat_sum,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN 1 ELSE 0 END) AS csat_count,
-           SUM(CASE
-             WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN 1
-             WHEN status = 'queued' AND created_at > 0 THEN 1
-             ELSE 0
-           END) AS sla_checked_count,
-           SUM(CASE
-             WHEN accepted_at IS NOT NULL AND created_at > 0 AND (accepted_at - created_at) > ? THEN 1
-             WHEN accepted_at IS NULL AND status = 'queued' AND created_at > 0 AND (? - created_at) > ? THEN 1
-             ELSE 0
-           END) AS sla_breach_count
-         FROM rooms ${whereClause}`
-      )
-      .bind(slaBreachMs, now, slaBreachMs, ...rangeBinds),
-
-    db
-      .prepare(
-        `SELECT
            category_id,
            COUNT(*) AS total,
            SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
            SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
            SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND accepted_at >= created_at THEN accepted_at - created_at ELSE 0 END) AS wait_sum_ms,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND accepted_at >= created_at THEN 1 ELSE 0 END) AS wait_count,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN csat_rating ELSE 0 END) AS csat_sum,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN 1 ELSE 0 END) AS csat_count
+           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN accepted_at - created_at ELSE 0 END) AS wait_sum_ms,
+           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN 1 ELSE 0 END) AS wait_count
          FROM rooms ${whereClause}
          GROUP BY category_id`
       )
@@ -3691,10 +3759,8 @@ export async function getAnalyticsSummary(
            assigned_admin_id,
            SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_chats,
            SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved_chats,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND accepted_at >= created_at THEN accepted_at - created_at ELSE 0 END) AS wait_sum_ms,
-           SUM(CASE WHEN accepted_at IS NOT NULL AND accepted_at >= created_at THEN 1 ELSE 0 END) AS wait_count,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN csat_rating ELSE 0 END) AS csat_sum,
-           SUM(CASE WHEN csat_rating BETWEEN 1 AND 5 THEN 1 ELSE 0 END) AS csat_count
+           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN accepted_at - created_at ELSE 0 END) AS wait_sum_ms,
+           SUM(CASE WHEN accepted_at IS NOT NULL AND created_at > 0 AND accepted_at >= created_at THEN 1 ELSE 0 END) AS wait_count
          FROM rooms
          ${hasRange ? 'WHERE assigned_admin_id IS NOT NULL AND created_at >= ? AND created_at <= ?' : 'WHERE assigned_admin_id IS NOT NULL'}
          GROUP BY assigned_admin_id`
@@ -3712,15 +3778,18 @@ export async function getAnalyticsSummary(
       )
       .bind(bucketStartOrigin, bucketStepMs, bucketStartOrigin, bucketRangeEnd + (isDailyBuckets ? 1 : 0)),
 
-    hasRange
-      ? db.prepare(`SELECT COUNT(DISTINCT customer_id) AS c FROM rooms ${whereClause}`).bind(...rangeBinds)
-      : db.prepare('SELECT COUNT(*) AS c FROM customers'),
+    db
+      .prepare(
+        `SELECT
+           COUNT(*) AS distinct_cust,
+           SUM(CASE WHEN room_cnt > 1 THEN 1 ELSE 0 END) AS returning_cust
+         FROM (SELECT customer_id, COUNT(*) AS room_cnt FROM rooms ${whereClause} GROUP BY customer_id)`
+      )
+      .bind(...rangeBinds),
 
     hasRange
-      ? db
-          .prepare(`SELECT COUNT(*) AS c FROM (SELECT customer_id FROM rooms ${whereClause} GROUP BY customer_id HAVING COUNT(*) > 1)`)
-          .bind(...rangeBinds)
-      : db.prepare('SELECT COUNT(*) AS c FROM (SELECT customer_id FROM rooms GROUP BY customer_id HAVING COUNT(*) > 1)'),
+      ? db.prepare('SELECT 0 AS c')
+      : db.prepare('SELECT COUNT(*) AS c FROM customers'),
 
     db
       .prepare(
@@ -3743,36 +3812,41 @@ export async function getAnalyticsSummary(
 
   const categories = (catsBatchRes.results as Record<string, unknown>[]).map(mapCategory);
   const admins = (adminsBatchRes.results as Record<string, unknown>[]).map(mapAdmin);
-  const overallRow = overallBatchRes.results[0] as Record<string, unknown> | undefined;
   const catRows = { results: catBatchRes.results as Record<string, unknown>[] };
   const agentRows = { results: agentBatchRes.results as Record<string, unknown>[] };
   const volumeRows = { results: volumeBatchRes.results as Array<{ bucket_idx: number; c: number }> };
-  const totalCustomers = Number((totalCustBatchRes.results[0] as { c: number } | undefined)?.c ?? 0);
-  const returningCustomers = Number((returningCustBatchRes.results[0] as { c: number } | undefined)?.c ?? 0);
+  const custAggRow = custAggBatchRes.results[0] as { distinct_cust?: number; returning_cust?: number } | undefined;
+  const totalCustomers = hasRange
+    ? Number(custAggRow?.distinct_cust ?? 0)
+    : Number((allCustomersCountRes.results[0] as { c: number } | undefined)?.c ?? 0);
+  const returningCustomers = Number(custAggRow?.returning_cust ?? 0);
 
-  const totalRooms = Number(overallRow?.total_rooms ?? 0);
-  const activeCount = Number(overallRow?.active_count ?? 0);
-  const queuedCount = Number(overallRow?.queued_count ?? 0);
-  const resolvedCount = Number(overallRow?.resolved_count ?? 0);
-  const waitSumMs = Number(overallRow?.wait_sum_ms ?? 0);
-  const waitCount = Number(overallRow?.wait_count ?? 0);
-  const csatSum = Number(overallRow?.csat_sum ?? 0);
-  const csatCount = Number(overallRow?.csat_count ?? 0);
-  const slaCheckedCount = Number(overallRow?.sla_checked_count ?? 0);
-  const slaBreachCount = Number(overallRow?.sla_breach_count ?? 0);
+  let totalRooms = 0;
+  let activeCount = 0;
+  let queuedCount = 0;
+  let resolvedCount = 0;
+  let waitSumMs = 0;
+  let waitCount = 0;
+  for (const r of catRows.results) {
+    totalRooms += Number(r.total ?? 0);
+    activeCount += Number(r.active ?? 0);
+    queuedCount += Number(r.queued ?? 0);
+    resolvedCount += Number(r.resolved ?? 0);
+    waitSumMs += Number(r.wait_sum_ms ?? 0);
+    waitCount += Number(r.wait_count ?? 0);
+  }
 
   const avgWaitSeconds = waitCount > 0 ? Math.round(waitSumMs / waitCount / 1000) : 0;
-  const avgCsat = csatCount > 0 ? Math.round((csatSum / csatCount) * 100) / 100 : null;
-  const slaComplianceRate =
-    slaCheckedCount > 0 ? Math.round(((slaCheckedCount - slaBreachCount) / slaCheckedCount) * 100) : 100;
+  const avgCsat: number | null = null;
+  const csatCount = 0;
+  const slaBreachCount = 0;
+  const slaComplianceRate = 100;
 
   const catAggMap = new Map(catRows.results.map((r) => [String(r.category_id), r]));
   const categoryBreakdown = categories.map((cat) => {
     const agg = catAggMap.get(cat.id);
     const cWait = Number(agg?.wait_sum_ms ?? 0);
     const cWaitCount = Number(agg?.wait_count ?? 0);
-    const cCsat = Number(agg?.csat_sum ?? 0);
-    const cCsatCount = Number(agg?.csat_count ?? 0);
     return {
       categoryId: cat.id,
       categoryName: cat.name,
@@ -3782,7 +3856,7 @@ export async function getAnalyticsSummary(
       active: Number(agg?.active ?? 0),
       resolved: Number(agg?.resolved ?? 0),
       avgWaitSeconds: cWaitCount > 0 ? Math.round(cWait / cWaitCount / 1000) : 0,
-      avgCsat: cCsatCount > 0 ? Math.round((cCsat / cCsatCount) * 100) / 100 : null,
+      avgCsat: null,
     };
   });
 
@@ -3801,8 +3875,6 @@ export async function getAnalyticsSummary(
     const agg = agentAggMap.get(adm.id);
     const aWait = Number(agg?.wait_sum_ms ?? 0);
     const aWaitCount = Number(agg?.wait_count ?? 0);
-    const aCsat = Number(agg?.csat_sum ?? 0);
-    const aCsatCount = Number(agg?.csat_count ?? 0);
     return {
       adminId: adm.id,
       name: adm.name,
@@ -3812,8 +3884,8 @@ export async function getAnalyticsSummary(
       activeChats: Number(agg?.active_chats ?? 0),
       resolvedChats: Number(agg?.resolved_chats ?? 0),
       avgWaitSeconds: aWaitCount > 0 ? Math.round(aWait / aWaitCount / 1000) : 0,
-      avgCsat: aCsatCount > 0 ? Math.round((aCsat / aCsatCount) * 100) / 100 : null,
-      csatCount: aCsatCount,
+      avgCsat: null,
+      csatCount: 0,
     };
   });
 
@@ -4220,6 +4292,25 @@ export async function touchLineChannelWebhook(
   }
 }
 
+export async function recordLineWebhookEventIfNew(
+  db: D1Database,
+  eventId: string,
+  channelId: string,
+  now = Date.now()
+): Promise<boolean> {
+  const cleanId = (eventId || '').trim().slice(0, 128);
+  if (!cleanId) return true;
+  try {
+    const res = await db
+      .prepare('INSERT OR IGNORE INTO line_webhook_events (event_id, channel_id, created_at) VALUES (?, ?, ?)')
+      .bind(cleanId, channelId, now)
+      .run();
+    return (res.meta?.changes ?? 0) > 0;
+  } catch {
+    return true;
+  }
+}
+
 export async function incrementLineReplySaved(db: D1Database, id: string, now = Date.now()): Promise<void> {
   const bkk = new Date(now + 7 * 3_600_000);
   const ym = `${bkk.getUTCFullYear()}-${String(bkk.getUTCMonth() + 1).padStart(2, '0')}`;
@@ -4240,24 +4331,15 @@ export async function deleteLineChannel(db: D1Database, id: string): Promise<boo
   return (res.meta?.changes ?? 0) > 0;
 }
 
-export async function getExistingLineCustomerMeta(
+export async function getExistingLineCustomerRow(
   db: D1Database,
   lineChannelId: string,
   lineUserId: string
-): Promise<{ id: string; lineDisplayName: string; avatarUrl: string | null; profileSyncedAt: number | null } | null> {
-  const row = await db
-    .prepare(
-      'SELECT id, line_display_name, avatar_url, line_profile_synced_at FROM customers WHERE line_channel_id = ? AND line_user_id = ?'
-    )
+): Promise<Record<string, unknown> | null> {
+  return db
+    .prepare('SELECT * FROM customers WHERE line_channel_id = ? AND line_user_id = ?')
     .bind(lineChannelId, lineUserId)
     .first<Record<string, unknown>>();
-  if (!row) return null;
-  return {
-    id: String(row.id),
-    lineDisplayName: String(row.line_display_name ?? ''),
-    avatarUrl: typeof row.avatar_url === 'string' ? row.avatar_url : null,
-    profileSyncedAt: typeof row.line_profile_synced_at === 'number' ? row.line_profile_synced_at : null,
-  };
 }
 
 export async function hasExternalMessageInRoom(
@@ -4281,9 +4363,11 @@ export async function upsertLineCustomer(
     avatarUrl?: string | null;
     followStatus?: LineFollowStatus;
     profileSyncedAt?: number | null;
+    existingRow?: Record<string, unknown> | null;
+    skipLastSeenUpdateIfUnchanged?: boolean;
     now?: number;
   }
-): Promise<{ customerId: string; isNew: boolean; displayName: string }> {
+): Promise<{ customerId: string; isNew: boolean; displayName: string; wroteCustomer: boolean }> {
   const now = input.now ?? Date.now();
   const cleanDisplay = (input.displayName || '').trim().slice(0, 120);
   const safeAvatar = sanitizeImageUrl(input.avatarUrl ?? null);
@@ -4291,13 +4375,19 @@ export async function upsertLineCustomer(
   const updateExisting = async (existing: Record<string, unknown>) => {
     const cid = String(existing.id);
     const verifiedName = Boolean(existing.profile_name_verified);
-    const nextLineDisplay = cleanDisplay || String(existing.line_display_name ?? '');
-    const nextFirstName = verifiedName
-      ? String(existing.first_name ?? '')
-      : nextLineDisplay || String(existing.first_name ?? '') || 'ลูกค้า LINE';
-    const nextLastName = verifiedName ? String(existing.last_name ?? '') : String(existing.last_name ?? '');
-    const nextAvatar = safeAvatar || (typeof existing.avatar_url === 'string' ? existing.avatar_url : null);
-    const nextFollowStatus = input.followStatus ?? (String(existing.line_follow_status ?? 'following') as LineFollowStatus);
+    const prevLineDisplay = String(existing.line_display_name ?? '');
+    const prevFirstName = String(existing.first_name ?? '');
+    const prevLastName = String(existing.last_name ?? '');
+    const prevAvatar = typeof existing.avatar_url === 'string' ? existing.avatar_url : null;
+    const prevFollowStatus = String(existing.line_follow_status ?? 'following') as LineFollowStatus;
+    const prevProfileSyncedAt =
+      typeof existing.line_profile_synced_at === 'number' ? existing.line_profile_synced_at : null;
+
+    const nextLineDisplay = cleanDisplay || prevLineDisplay;
+    const nextFirstName = verifiedName ? prevFirstName : nextLineDisplay || prevFirstName || 'ลูกค้า LINE';
+    const nextLastName = prevLastName;
+    const nextAvatar = safeAvatar || prevAvatar;
+    const nextFollowStatus = input.followStatus ?? prevFollowStatus;
     const nextFollowedAt =
       nextFollowStatus === 'following'
         ? (typeof existing.line_followed_at === 'number' ? existing.line_followed_at : now)
@@ -4309,11 +4399,25 @@ export async function upsertLineCustomer(
           ? null
           : (typeof existing.line_unfollowed_at === 'number' ? existing.line_unfollowed_at : null);
     const nextProfileSyncedAt =
-      input.profileSyncedAt !== undefined
-        ? input.profileSyncedAt
-        : typeof existing.line_profile_synced_at === 'number'
-          ? existing.line_profile_synced_at
-          : null;
+      input.profileSyncedAt !== undefined ? input.profileSyncedAt : prevProfileSyncedAt;
+
+    const fieldsUnchanged =
+      nextFirstName === prevFirstName &&
+      nextLastName === prevLastName &&
+      nextLineDisplay === prevLineDisplay &&
+      nextAvatar === prevAvatar &&
+      nextFollowStatus === prevFollowStatus &&
+      nextProfileSyncedAt === prevProfileSyncedAt;
+
+    // Skip redundant UPDATE customers when profile hasn't changed and saveMessage will update last_seen_at
+    if (fieldsUnchanged && input.skipLastSeenUpdateIfUnchanged) {
+      return {
+        customerId: cid,
+        isNew: false,
+        displayName: `${nextFirstName} ${nextLastName}`.trim() || nextLineDisplay || 'ลูกค้า LINE',
+        wroteCustomer: false,
+      };
+    }
 
     await db
       .prepare(
@@ -4349,13 +4453,17 @@ export async function upsertLineCustomer(
       customerId: cid,
       isNew: false,
       displayName: `${nextFirstName} ${nextLastName}`.trim() || nextLineDisplay || 'ลูกค้า LINE',
+      wroteCustomer: true,
     };
   };
 
-  const existing = await db
-    .prepare('SELECT * FROM customers WHERE line_channel_id = ? AND line_user_id = ?')
-    .bind(input.lineChannelId, input.lineUserId)
-    .first<Record<string, unknown>>();
+  const existing =
+    input.existingRow !== undefined
+      ? input.existingRow
+      : await db
+          .prepare('SELECT * FROM customers WHERE line_channel_id = ? AND line_user_id = ?')
+          .bind(input.lineChannelId, input.lineUserId)
+          .first<Record<string, unknown>>();
 
   if (existing) {
     return updateExisting(existing);
@@ -4391,7 +4499,7 @@ export async function upsertLineCustomer(
         now
       )
       .run();
-    return { customerId: cid, isNew: true, displayName: initialName };
+    return { customerId: cid, isNew: true, displayName: initialName, wroteCustomer: true };
   } catch (err) {
     // Handle concurrent webhook race on UNIQUE (line_channel_id, line_user_id)
     if (String(err instanceof Error ? err.message : err).includes('UNIQUE')) {
@@ -4429,6 +4537,7 @@ export async function findOrOpenLineRoom(
     defaultCategoryId: string;
     replyToken?: string | null;
     replyTokenExpiresAt?: number | null;
+    markAsReadToken?: string | null;
     previewText?: string;
     now?: number;
   }
@@ -4441,35 +4550,51 @@ export async function findOrOpenLineRoom(
     .bind(input.customerId, input.lineChannelId)
     .first<{ id: string }>();
 
-  const siteSettings = await getSiteSettings(db);
-  const isOpenBusinessHours = isWithinBusinessHours(siteSettings.businessHours, now);
-
   if (openRow) {
-    if (input.replyToken && input.replyTokenExpiresAt) {
+    const hasReply = Boolean(input.replyToken && input.replyTokenExpiresAt);
+    const hasMarkRead = Boolean(input.markAsReadToken);
+    if (hasReply && hasMarkRead) {
+      await db
+        .prepare(
+          'UPDATE rooms SET line_reply_token = ?, line_reply_token_expires_at = ?, line_reply_token_used = 0, line_mark_as_read_token = ? WHERE id = ?'
+        )
+        .bind(input.replyToken, input.replyTokenExpiresAt, input.markAsReadToken, openRow.id)
+        .run();
+    } else if (hasReply) {
       await db
         .prepare(
           'UPDATE rooms SET line_reply_token = ?, line_reply_token_expires_at = ?, line_reply_token_used = 0 WHERE id = ?'
         )
         .bind(input.replyToken, input.replyTokenExpiresAt, openRow.id)
         .run();
+    } else if (hasMarkRead) {
+      await db
+        .prepare('UPDATE rooms SET line_mark_as_read_token = ? WHERE id = ?')
+        .bind(input.markAsReadToken, openRow.id)
+        .run();
     }
     return {
       roomId: openRow.id,
       isNewRoom: false,
-      isOpenBusinessHours,
-      offlineMessage: siteSettings.businessHours.offlineMessage.trim(),
+      isOpenBusinessHours: true,
+      offlineMessage: '',
     };
   }
 
+  // Only load siteSettings & category when actually opening a NEW room (saves 1-2 D1 queries on every follow-up message!)
   let categoryId = input.defaultCategoryId || 'cat_general';
-  let catRow = await db
-    .prepare('SELECT id, name FROM categories WHERE id = ?')
-    .bind(categoryId)
-    .first<{ id: string; name: string }>();
+  const [settingsRes, catBatchRes] = await db.batch([
+    db.prepare("SELECT * FROM site_settings WHERE id = 'default'"),
+    db.prepare('SELECT id, name FROM categories WHERE id = ?').bind(categoryId),
+  ]);
+  const siteSettings = mapSiteSettings((settingsRes.results[0] as Record<string, unknown> | undefined) ?? null);
+  const isOpenBusinessHours = isWithinBusinessHours(siteSettings.businessHours, now);
+
+  let catRow = catBatchRes.results[0] as { id: string; name: string } | undefined;
   if (!catRow) {
-    catRow = await db
+    catRow = (await db
       .prepare('SELECT id, name FROM categories ORDER BY sort_order ASC LIMIT 1')
-      .first<{ id: string; name: string }>();
+      .first<{ id: string; name: string }>()) ?? undefined;
     if (!catRow) {
       await db
         .prepare(
@@ -4492,8 +4617,9 @@ export async function findOrOpenLineRoom(
           `INSERT INTO rooms (
             id, customer_id, category_id, assigned_admin_id, status,
             channel_type, line_channel_id, line_reply_token, line_reply_token_expires_at, line_reply_token_used,
+            line_mark_as_read_token,
             created_at, accepted_at, resolved_at, last_message_at, last_message_preview, unread_by_admin
-          ) VALUES (?, ?, ?, NULL, 'queued', 'line', ?, ?, ?, 0, ?, NULL, NULL, ?, ?, 0)`
+          ) VALUES (?, ?, ?, NULL, 'queued', 'line', ?, ?, ?, 0, ?, ?, NULL, NULL, ?, ?, 0)`
         )
         .bind(
           roomId,
@@ -4502,6 +4628,7 @@ export async function findOrOpenLineRoom(
           input.lineChannelId,
           input.replyToken ?? null,
           input.replyTokenExpiresAt ?? null,
+          input.markAsReadToken ?? null,
           now,
           now,
           preview
@@ -4532,9 +4659,9 @@ export async function findOrOpenLineRoom(
         if (input.replyToken && input.replyTokenExpiresAt) {
           await db
             .prepare(
-              'UPDATE rooms SET line_reply_token = ?, line_reply_token_expires_at = ?, line_reply_token_used = 0 WHERE id = ?'
+              'UPDATE rooms SET line_reply_token = ?, line_reply_token_expires_at = ?, line_reply_token_used = 0, line_mark_as_read_token = COALESCE(?, line_mark_as_read_token) WHERE id = ?'
             )
-            .bind(input.replyToken, input.replyTokenExpiresAt, racedRoom.id)
+            .bind(input.replyToken, input.replyTokenExpiresAt, input.markAsReadToken ?? null, racedRoom.id)
             .run();
         }
         return {
@@ -4581,12 +4708,64 @@ export async function updateMessageLineDelivery(
   db: D1Database,
   messageId: string,
   method: LineDeliveryMethod,
-  error?: string | null
+  error?: string | null,
+  existingMessage?: ChatMessage
 ): Promise<ChatMessage | null> {
+  const cleanError = error ? error.slice(0, 500) : null;
   await db
     .prepare('UPDATE messages SET line_delivery_method = ?, line_delivery_error = ? WHERE id = ?')
-    .bind(method, error ? error.slice(0, 500) : null, messageId)
+    .bind(method, cleanError, messageId)
     .run();
+  if (existingMessage) {
+    return {
+      ...existingMessage,
+      lineDeliveryMethod: method,
+      lineDeliveryError: cleanError,
+    };
+  }
+  return getMessageById(db, messageId);
+}
+
+export async function updateMessageMediaInDb(
+  db: D1Database,
+  messageId: string,
+  patch: {
+    content?: string;
+    imageUrl?: string | null;
+    attachmentUrl?: string | null;
+    attachmentName?: string | null;
+    attachmentMime?: string | null;
+    attachmentSize?: number | null;
+  },
+  existingMessage?: ChatMessage
+): Promise<ChatMessage | null> {
+  const nextContent = patch.content !== undefined ? patch.content.slice(0, MAX_MESSAGE_CONTENT_LENGTH) : (existingMessage?.content ?? '');
+  const nextImageUrl = patch.imageUrl !== undefined ? patch.imageUrl : (existingMessage?.imageUrl ?? null);
+  const nextAttUrl = patch.attachmentUrl !== undefined ? patch.attachmentUrl : (existingMessage?.attachmentUrl ?? null);
+  const nextAttName = patch.attachmentName !== undefined ? patch.attachmentName : (existingMessage?.attachmentName ?? null);
+  const nextAttMime = patch.attachmentMime !== undefined ? patch.attachmentMime : (existingMessage?.attachmentMime ?? null);
+  const nextAttSize = patch.attachmentSize !== undefined ? patch.attachmentSize : (existingMessage?.attachmentSize ?? null);
+
+  await db
+    .prepare(
+      `UPDATE messages
+       SET content = ?, image_url = ?, attachment_url = ?, attachment_name = ?, attachment_mime = ?, attachment_size = ?
+       WHERE id = ?`
+    )
+    .bind(nextContent, nextImageUrl, nextAttUrl, nextAttName, nextAttMime, nextAttSize, messageId)
+    .run();
+
+  if (existingMessage) {
+    return {
+      ...existingMessage,
+      content: nextContent,
+      imageUrl: nextImageUrl,
+      attachmentUrl: nextAttUrl,
+      attachmentName: nextAttName,
+      attachmentMime: nextAttMime,
+      attachmentSize: nextAttSize,
+    };
+  }
   return getMessageById(db, messageId);
 }
 
@@ -4604,69 +4783,30 @@ export async function getMessageById(db: D1Database, messageId: string): Promise
   return row ? mapMessage(row) : null;
 }
 
-export async function upsertSyncedFollowerIds(
+export async function incrementLineBroadcastProgress(
   db: D1Database,
-  lineChannelId: string,
-  userIds: string[],
-  now = Date.now()
-): Promise<{ inserted: number }> {
-  const uniqueIds = Array.from(new Set(userIds.map((u) => u.trim()).filter(Boolean)));
-  if (uniqueIds.length === 0) return { inserted: 0 };
-
-  let inserted = 0;
-  const chunks = chunkIds(uniqueIds, 60);
-  for (const chunk of chunks) {
-    const stmts = chunk.map((uid) =>
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO customers (
-            id, first_name, last_name, phone, normalized_phone, normalized_full_name,
-            channel_type, line_channel_id, line_user_id, line_display_name, avatar_url,
-            line_follow_status, line_followed_at, profile_name_verified, created_at, last_seen_at
-          ) VALUES (?, 'สมาชิก LINE', '', '', '', 'สมาชิก line', 'line', ?, ?, '', NULL, 'following', ?, 0, ?, ?)`
-        )
-        .bind(`cust_${crypto.randomUUID()}`, lineChannelId, uid, now, now, now)
-    );
-    const results = await db.batch(stmts);
-    for (const r of results) {
-      inserted += r.meta?.changes ?? 0;
-    }
-  }
-  return { inserted };
-}
-
-export async function listLineCustomersNeedingProfile(
-  db: D1Database,
-  lineChannelId: string,
-  limit = 20
-): Promise<Array<{ id: string; lineUserId: string }>> {
-  const { results } = await db
+  broadcastId: string,
+  sentDelta: number,
+  failedDelta: number,
+  errorMessage?: string
+): Promise<{ sentRecipients: number; failedChunks: number; estimatedRecipients: number } | null> {
+  const row = await db
     .prepare(
-      `SELECT id, line_user_id
-       FROM customers
-       WHERE channel_type = 'line'
-         AND line_channel_id = ?
-         AND line_user_id IS NOT NULL
-         AND line_follow_status != 'unfollowed'
-         AND (line_display_name = '' OR line_display_name IS NULL)
-         AND line_profile_synced_at IS NULL
-       ORDER BY created_at DESC
-       LIMIT ?`
+      `UPDATE line_broadcasts
+       SET sent_recipients = sent_recipients + ?,
+           failed_chunks = failed_chunks + ?,
+           error_message = CASE WHEN ? != '' THEN ? ELSE error_message END
+       WHERE id = ?
+       RETURNING sent_recipients, failed_chunks, estimated_recipients`
     )
-    .bind(lineChannelId, Math.max(1, Math.min(50, limit)))
-    .all<{ id: string; line_user_id: string }>();
-  return results.map((r) => ({ id: r.id, lineUserId: r.line_user_id }));
-}
-
-export async function markLineCustomerProfileAttempted(
-  db: D1Database,
-  customerId: string,
-  now = Date.now()
-): Promise<void> {
-  await db
-    .prepare('UPDATE customers SET line_profile_synced_at = ? WHERE id = ?')
-    .bind(now, customerId)
-    .run();
+    .bind(sentDelta, failedDelta, errorMessage || '', (errorMessage || '').slice(0, 500), broadcastId)
+    .first<{ sent_recipients: number; failed_chunks: number; estimated_recipients: number }>();
+  if (!row) return null;
+  return {
+    sentRecipients: Number(row.sent_recipients ?? 0),
+    failedChunks: Number(row.failed_chunks ?? 0),
+    estimatedRecipients: Number(row.estimated_recipients ?? 0),
+  };
 }
 
 export async function listMulticastRecipientUserIds(

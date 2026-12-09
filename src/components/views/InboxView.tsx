@@ -85,6 +85,7 @@ export function InboxView({
   const [composerMode, setComposerMode] = useState<'reply' | 'internal'>('reply');
   const [showInternalOnNonActive, setShowInternalOnNonActive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [sendingLineForm, setSendingLineForm] = useState(false);
   const [dismissedDetectIds, setDismissedDetectIds] = useState<Record<string, boolean>>({});
   // 1-Click Bubble Tagging & Quick Customer Profile Edit Modal
@@ -383,11 +384,32 @@ export function InboxView({
     [onSelectRoom, setMobileChatOpen]
   );
 
+  const handleLoadOlderMessages = useCallback(async () => {
+    if (!selectedRoom || loadingOlderMessages) return;
+    setLoadingOlderMessages(true);
+    try {
+      await desk.loadOlderMessages(selectedRoom.id);
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [selectedRoom, loadingOlderMessages, desk.loadOlderMessages]);
+
   const handleAccept = useCallback(async () => {
     if (!selectedRoom) return;
     const roomId = selectedRoom.id;
     const customerName = selectedRoom.customer?.fullName ?? '';
     try {
+      // Phase B-4: Use WebSocket 20:1 billing first (0 Worker Reqs + 0.05 DO req), fall back to REST if disconnected
+      const wsAck = await desk.sendWsAction({ type: 'room:accept', roomId });
+      if (wsAck) {
+        if (!wsAck.ok) {
+          toast.error(wsAck.error || 'รับแชตไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        setLineTab('mine');
+        toast.success(`รับแชตคุณ ${customerName} เข้า "แชตของฉัน" แล้ว`);
+        return;
+      }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/accept`, { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -402,12 +424,22 @@ export function InboxView({
     } catch {
       toast.error('ไม่สามารถเชื่อมต่อเพื่อรับแชตได้ กรุณาลองใหม่');
     }
-  }, [selectedRoom, desk.connected, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
+  }, [selectedRoom, desk.connected, desk.sendWsAction, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
 
   const handleResolve = useCallback(async () => {
     if (!selectedRoom) return;
     const roomId = selectedRoom.id;
     try {
+      const wsAck = await desk.sendWsAction({ type: 'room:resolve', roomId });
+      if (wsAck) {
+        if (!wsAck.ok) {
+          toast.error(wsAck.error || 'ปิดเคสไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        setInfoDrawerOpen(false);
+        toast.success('ปิดเคสการสนทนาเรียบร้อยแล้ว');
+        return;
+      }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/resolve`, { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -422,7 +454,7 @@ export function InboxView({
     } catch {
       toast.error('ไม่สามารถเชื่อมต่อเพื่อปิดเคสได้ กรุณาลองใหม่');
     }
-  }, [selectedRoom, desk.connected, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
+  }, [selectedRoom, desk.connected, desk.sendWsAction, desk.authFetch, desk.refreshRooms, desk.loadRoomDetail]);
 
   const openHandoffDialog = useCallback(() => {
     if (!selectedRoom) return;
@@ -449,6 +481,20 @@ export function InboxView({
       note: handoffNote.trim(),
     };
     try {
+      const wsAck = await desk.sendWsAction({
+        type: 'room:handoff',
+        roomId,
+        ...payload,
+      });
+      if (wsAck) {
+        if (!wsAck.ok) {
+          toast.error(wsAck.error || 'โอนแชตไม่สำเร็จ กรุณาลองใหม่');
+          return;
+        }
+        setHandoffOpen(false);
+        toast.success('โอนแชตเรียบร้อยแล้ว');
+        return;
+      }
       const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/handoff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -520,51 +566,55 @@ export function InboxView({
     const targetRoomObj = desk.rooms.find((r) => r.id === roomId);
     const isLineOutbound = targetRoomObj?.channelType === 'line' && !isInternal;
 
-    // Route outbound LINE messages via Stateless Worker REST so Durable Object Hibernation is never blocked by LINE API fetches
-    const sent = isLineOutbound
-      ? false
-      : desk.sendWs({
-          type: 'message:send',
-          roomId,
-          customerId,
-          ...msgPayload,
-        });
-    if (!sent) {
+    // Route outbound LINE messages via Stateless Worker REST so Durable Object Hibernation is never blocked by LINE API fetches;
+    // route Web Chat & internal notes via WebSocket 20:1 billing with ack confirmation (0 Worker Reqs + 0.05 DO req).
+    if (!isLineOutbound) {
       if (contentOverride === undefined) {
         setCurrentDraft('');
         setCurrentPendingImage(null);
         setShowCannedMenu(false);
       }
-      try {
-        const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(msgPayload),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
+      const wsAck = await desk.sendWsAction({
+        type: 'message:send',
+        roomId,
+        customerId,
+        ...msgPayload,
+      });
+      if (wsAck) {
+        if (!wsAck.ok) {
           if (contentOverride === undefined && text) setCurrentDraft(text);
-          toast.error(err.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
-          return;
+          toast.error(wsAck.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
         }
-        const data = await res.json().catch(() => ({}));
-        if (data?.lineError) {
-          toast.error(`ส่งข้อความไปยัง LINE ไม่สำเร็จ: ${data.lineError}`);
-        }
-        if (!desk.connected) {
-          await Promise.all([desk.loadRoomDetail(roomId, { force: true }), desk.refreshRooms()]);
-        }
-      } catch {
-        if (contentOverride === undefined && text) setCurrentDraft(text);
-        toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถส่งข้อความได้');
         return;
       }
-      return;
-    }
-    if (contentOverride === undefined) {
+      // WS disconnected/timed out -> fall back to REST below
+    } else if (contentOverride === undefined) {
       setCurrentDraft('');
       setCurrentPendingImage(null);
       setShowCannedMenu(false);
+    }
+    try {
+      const res = await desk.authFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(msgPayload),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (contentOverride === undefined && text) setCurrentDraft(text);
+        toast.error(err.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (data?.lineError) {
+        toast.error(`ส่งข้อความไปยัง LINE ไม่สำเร็จ: ${data.lineError}`);
+      }
+      if (!desk.connected) {
+        await Promise.all([desk.loadRoomDetail(roomId, { force: true }), desk.refreshRooms()]);
+      }
+    } catch {
+      if (contentOverride === undefined && text) setCurrentDraft(text);
+      toast.error('การเชื่อมต่อขัดข้อง ไม่สามารถส่งข้อความได้');
     }
   };
 
@@ -1161,6 +1211,9 @@ export function InboxView({
               onOpenLightbox={setLightboxUrl}
               onTagBubble={canEditCustomers ? handleTagBubble : undefined}
               onRetryLineMessage={handleRetryLineMessage}
+              hasMoreMessages={Boolean(desk.hasMoreMessagesByCustomer[selectedRoom.customerId])}
+              loadingOlderMessages={loadingOlderMessages}
+              onLoadOlderMessages={handleLoadOlderMessages}
             />
 
             {/* Auto-Detect Contact Suggestion Banner (Non-destructive: admin confirms before saving) */}

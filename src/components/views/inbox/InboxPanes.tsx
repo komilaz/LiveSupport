@@ -345,6 +345,9 @@ export const MessageTimeline = memo(function MessageTimeline({
   onOpenLightbox,
   onTagBubble,
   onRetryLineMessage,
+  hasMoreMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
 }: {
   messages: ChatMessage[];
   selectedRoomId: string;
@@ -352,9 +355,24 @@ export const MessageTimeline = memo(function MessageTimeline({
   onOpenLightbox: (url: string | null) => void;
   onTagBubble?: (mode: 'name' | 'phone' | 'note', message: ChatMessage) => void;
   onRetryLineMessage?: (messageId: string) => void;
+  hasMoreMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => void;
 }) {
   return (
     <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3">
+      {hasMoreMessages && onLoadOlderMessages && (
+        <div className="flex justify-center pb-1">
+          <button
+            type="button"
+            disabled={loadingOlderMessages}
+            onClick={onLoadOlderMessages}
+            className="rounded-full border border-border bg-card hover:bg-secondary px-3.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            {loadingOlderMessages ? 'กำลังโหลดข้อความก่อนหน้า...' : 'โหลดข้อความก่อนหน้า'}
+          </button>
+        </div>
+      )}
       {messages.map((m, idx) => {
         const prevRoomId = idx > 0 ? messages[idx - 1].roomId : null;
         const showDivider = m.roomId !== prevRoomId;
