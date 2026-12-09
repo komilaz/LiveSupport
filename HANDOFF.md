@@ -7,19 +7,44 @@
 
 ## 1. สถานะล่าสุด (Current Snapshot)
 
-- **อัปเดตล่าสุด:** 2026-12-09 19:01 (+07:00)
+- **อัปเดตล่าสุด:** 2026-12-09 23:56 (+07:00)
 - **สภาพแวดล้อมที่ออนไลน์อยู่:**
-  - **Staging (`zzchat-staging`):** ออนไลน์เต็มรูปแบบแล้วบนเวอร์ชัน **Handoff #13 — Admin User Manual Full Audit, Content Upgrade & Clean Screenshot Regeneration** (Version ID `4f726b64-dc1d-412c-8516-629302f7169b`, Bundle `516.09 KiB / gzip 103.87 KiB`, Startup **10 ms**, อัปโหลด 80 Static Assets รวมภาพคู่มือ `/guide/*.webp` 69 ไฟล์, Migration `0007_broadcast_chunk_tracking.sql` ✅, R2 Custom Domain `media-staging.zzchat.xyz`, Queue `zzchat-staging-line-queue`) ผ่านตรวจ Live Staging WebP (**5/5**) และ Playwright Live Staging (**2/2**, `9.5s`) ครบ 100%
+  - **Production (`chat1` – `chat6`) — ออนไลน์เต็มรูปแบบแล้วทั้ง 6 ระบบอิสระ (Handoff #14):**
+    - แยกทรัพยากร Cloudflare ขาดจากกัน 100% ครบทั้ง 6 ระบบ ("แชตเว็บใครเว็บมัน"): Worker (`zzchat-chat1`–`zzchat-chat6`), D1 (`zzchat-chat1-db`–`zzchat-chat6-db` โซน `APAC`, Read Replication `disabled`, เฉพาะ Migration `0001`–`0007` ไม่มีข้อมูลตัวอย่าง), R2 (`zzchat-chat1-uploads`–`zzchat-chat6-uploads` โซน `APAC`, ปิด `r2.dev`, Lifecycle 90 วันเฉพาะ `chat/`+`line/` คง `branding/` ถาวร), R2 Custom Domain (`media-chat1`–`media-chat6.zzchat.xyz`), Durable Object (`ChatHub` แยก Namespace ตาม Worker), Cloudflare Queue (`zzchat-chat1`–`zzchat-chat6-line-queue`), Turnstile Widget แยกขาด 6 ตัว (`zzchat-chat1-login`–`zzchat-chat6-login`), และ Secrets 30 คีย์ (สุ่ม `WIDGET_SIGNING_SECRET` และ `LINE_ENCRYPTION_KEY` ใหม่ไม่ซ้ำกันทั้ง 6 เว็บ + `SUPERADMIN_USERNAME`/`SUPERADMIN_PASSWORD` เริ่มต้นชุดเดียวกับ Staging)
+    - Admin Dashboard + Widget/API + LINE Webhook/Form: `https://chat1.zzchat.xyz` – `https://chat6.zzchat.xyz`
+    - Public Demo แยกของแต่ละเว็บ (Cross-Origin Widget, บล็อก Admin API/WS = `404`): `https://demo1.zzchat.xyz` – `https://demo6.zzchat.xyz`
+    - Public Media CDN แยกของแต่ละเว็บ (R2 Custom Domain — 0 Worker Reqs): `https://media-chat1.zzchat.xyz` – `https://media-chat6.zzchat.xyz`
+  - **Staging (`zzchat-staging`):** ออนไลน์เต็มรูปแบบ (ไม่ถูกกระทบจาก Production Go-Live, Turnstile `zzchat-admin-login` ถูกจำกัดเหลือเฉพาะ `staging.zzchat.xyz` แล้ว)
     - Admin Dashboard + Widget/API + LINE Webhook/Form: `https://staging.zzchat.xyz`
     - Public Demo (Cross-Origin Widget): `https://demo-staging.zzchat.xyz`
     - Public Media CDN (R2 Custom Domain — 0 Worker Reqs): `https://media-staging.zzchat.xyz`
-  - **Production (`chat1` – `chat6`):** **ยังไม่สร้าง/ยังไม่ Deploy** (ผู้ใช้ระงับ Production Go-Live ไว้ชั่วคราว จนกว่าจะสั่งอีกครั้ง; คง `chat1.zzchat.xyz`–`chat6.zzchat.xyz` ไม่มี `demo1`–`demo6` สาธารณะ)
-- **D1 Migration ล่าสุด:** `0007_broadcast_chunk_tracking.sql` (**Local ✅** / **Staging Remote ✅**)
-- **สถานะงานล่าสุด:** ตรวจสอบและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบทั้ง **11 บท** (แก้ข้อมูลผิด/ขัดแย้ง 7 จุด, เติมรายละเอียดครบทุกฟีเจอร์ถึง Handoff #12B + เพิ่มตารางอ้างอิงโครงสร้าง 3 ชุดสำหรับถอดเป็นเอกสารส่งมอบลูกค้า) พร้อมสร้างภาพ WebP ชุดใหม่สะอาดครบ 88 มุมมอง, **Deploy ขึ้น Staging (`zzchat-staging`) สำเร็จ** และผ่านตรวจ Live Staging ครบ 100% (รอคำสั่งผู้ใช้เรื่อง `git commit`/`git push`)
+- **D1 Migration ล่าสุด:** `0007_broadcast_chunk_tracking.sql` (**Local ✅** / **Staging Remote ✅** / **Production `chat1`–`chat6` Remote ✅**)
+- **สถานะงานล่าสุด:** **ขึ้นระบบ Production ครบทั้ง 6 เว็บ (`chat1`–`chat6` + `demo1`–`demo6` + `media-chat1`–`media-chat6`) สำเร็จ 100% และผ่าน Full Live E2E Test (Playwright + API + WS + R2 + LINE Webhook + Cross-Site Isolation) ครบ `42/42` รายการ** พร้อมแก้แพตช์ `/api/auth/me` ตรวจตรงกับ D1 ข้าม Edge Isolate, ล้างข้อมูลและไฟล์ทดสอบใน D1/R2 กลับสะอาด `0` แถว/`0` ไฟล์ครบทั้ง 6 เว็บ, และเปิด Turnstile แยก 6 Widget กลับคืนเต็มรูปแบบแล้ว — รอคำสั่งผู้ใช้เรื่อง `git commit`/`git push`
 
 ---
 
-## 2. งานที่ทำเสร็จแล้วในรอบล่าสุด (Handoff #13 — ตรวจและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบ 11 บท พร้อมถอดเป็นเอกสารส่งมอบลูกค้า)
+## 2. งานที่ทำเสร็จแล้วในรอบล่าสุด (Handoff #14 — Production Go-Live ครบ 6 ระบบอิสระ `chat1`–`chat6` + `demo1`–`demo6` + Full Live E2E 42/42 PASS)
+
+- **ทดสอบระบบจริงครบทุกจุดทั้ง 6 ระบบ (Full Live E2E 42/42 PASS + 100% Cleanup + Restore Turnstile):**
+  - ถอด Turnstile ชั่วคราวทั้ง 6 เว็บ (ได้รับอนุมัติ) เพื่อรันชุดทดสอบ Playwright + API + WebSocket จริงครบทั้ง 7 หมวด × 6 เว็บ (`42/42` ผ่าน 100%): (1) Superadmin Bootstrap & DO WebSocket `"เชื่อมต่อแล้ว"`, (2) เดินตรวจ 5 แท็บหลัก + โค้ดฝัง Widget + คู่มือ 11 บท/WebP + ธีม Light/Dark + Desktop/Mobile 0 overflow, (3) แชตข้ามโดเมนจริง `demoN` ↔ `chatN` รับเคส/ตอบกลับ Real-time/ลูกค้ากดออกจบสนทนา, (4) อัปโหลดรูปลง R2 เสิร์ฟผ่าน `media-chatN` (`200`) + Cross-Site R2 `404` + Image-Only ปฏิเสธ PDF (`400`), (5) LINE OA AES-256-GCM + Bad Signature `401` + Valid Webhook `200` เข้า Inbox Real-time, (6) CRUD แท็ก/ข้อความด่วน/FAQ + Analytics 7 วัน + CSV UTF-8 BOM + Cross-Site Isolation 0 ข้อมูลรั่วข้ามเว็บ, (7) 0 Console/Page/5xx errors, 0 `typing:update` frames และ Cookie Logout
+  - **แพตช์โบนัสที่พบจาก Edge จริง:** แก้ `GET /api/auth/me` ใน [index.ts](file:///d:/zzchat/workers/index.ts#L1387-L1401) ให้ตรวจ Session ตรงกับ D1 (ไม่ผ่าน 20s Isolate RAM Cache) ปิดช่อง Bearer token ค้างข้าม Edge Isolate หลัง Logout/เปลี่ยนรหัส (`npm run lint` 0 errors) และปล่อยขึ้นทั้ง 6 เว็บแล้ว *(หมายเหตุ: `zzchat-staging` ยังไม่ได้ re-deploy แพตช์นี้ สามารถปล่อยพร้อมรอบถัดไปได้)*
+  - ล้างแถวทดสอบทั้งหมดใน D1 (`zzchat-chat1`–`6-db`) และลบไฟล์ PNG ทดสอบใน R2 (`zzchat-chat1`–`6-uploads` รวม 9 ไฟล์) กลับเป็นระบบสะอาด `0` แถวทดสอบ/`0` ไฟล์ (คงเฉพาะ `cat_general` และ `site_settings`), เปิด Turnstile แยก 6 Widget (`zzchat-chat1`–`6-login`) + `TURNSTILE_SECRET_KEY` กลับคืนทั้ง 6 เว็บ และตรวจยืนยัน `[SPOTLESS]` ครบ **6/6** (7 Sitekeys แยกขาด รวม Staging)
+
+- **เสริม Guardrail & ต้นแบบ Multi-Site (Phase 0 — Local):**
+  - [deploy-sites.mjs](file:///d:/zzchat/scripts/deploy-sites.mjs): เพิ่ม Pre-flight Validation ตรวจความไม่ซ้ำของ `vars.TURNSTILE_SITE_KEY` ข้ามเว็บ, บังคับให้ env ที่มี `vars.DEMO_HOST` ต้องมี `DEMO_HOST` ใน `routes`, มี `PUBLIC_CHAT_ORIGIN`, และมี `"/"` ใน `assets.run_worker_first` (ป้องกันโดเมน Demo หลุดไปเสิร์ฟ Admin SPA), และตรวจคู่ Queue Producer/Consumer ตรงกันภายใน env
+  - [lineService.ts](file:///d:/zzchat/workers/lineService.ts): ปรับข้อความ Error ตัวอย่างบรรทัด 601 จาก `staging.zzchat.xyz` → `https://chat.example.com`
+  - [wrangler.example.jsonc](file:///d:/zzchat/wrangler.example.jsonc): อัปเดตบล็อก `chat1`–`chat6` ให้ครบทั้ง 2 `routes` (`chatN` + `demoN`), `DEMO_HOST`, `assets` (รวม `"/"`), `upload_source_maps: true`, `queues` และ `TURNSTILE_*` placeholder
+- **สร้างและตั้งค่าทรัพยากร Cloudflare แยกขาดทั้ง 6 ระบบ (Phase 1–4 — ผ่านการอนุมัติรายเฟสตาม `AGENTS.md`):**
+  - สร้าง **6 D1 Databases** (`zzchat-chat1-db`–`zzchat-chat6-db`, โซน `APAC`, Read Replication `disabled`), **6 R2 Buckets** (`zzchat-chat1-uploads`–`zzchat-chat6-uploads`, โซน `APAC`, `r2.dev` ปิดอยู่), **6 Cloudflare Queues** (`zzchat-chat1-line-queue`–`zzchat-chat6-line-queue`), และ **6 Turnstile Widgets** (`zzchat-chat1-login`–`zzchat-chat6-login`, โหมด Managed, ผูกเฉพาะ `chatN.zzchat.xyz`) พร้อมจำกัด `zzchat-admin-login` ของ Staging ให้เหลือเฉพาะ `staging.zzchat.xyz`
+  - ผูก **6 R2 Custom Domains** (`media-chat1.zzchat.xyz`–`media-chat6.zzchat.xyz`, `minTLS: 1.2`) และตั้ง **R2 Object Lifecycle Rules** เหมือน Staging (`Default Multipart Abort Rule` 7 วัน + `expire-chat-uploads-90d` + `expire-line-uploads-90d`, คง `branding/` ถาวร)
+  - อัปเดต `wrangler.local.jsonc` (git-ignored) ครบทั้ง `env.chat1`–`env.chat6`, ผ่าน `npm run release:prod:dry` (100% isolation verified), รัน **`npm run release:prod`** (รันเฉพาะ Migration `0001`–`0007` ไม่รัน Seed + Deploy `zzchat-chat1`–`zzchat-chat6` 86 Static Assets, Startup ~10 ms), และตั้ง **30 Secrets แยกขาด** (5 คีย์ต่อเว็บผ่าน `wrangler secret bulk` stdin โดยไม่เขียนลงไฟล์และไม่แสดงค่าจริง)
+- **Live Production Verification (Phase 5 — Read-only 100%, ไม่สร้างข้อมูลทดสอบบน Production):**
+  - ยืนยัน `chat1`–`chat6` (`GET /`, `/widget.js`, `/api/auth/status`, `/api/widget/bootstrap`, `/guide/*.webp`) + `demo1`–`demo6` (`GET /` ชี้ `widget.js` ตรงเว็บตัวเอง + `/api/auth/status` และ `/ws/admin` ตอบ **`404`**) ผ่านครบ **6/6**
+  - ยืนยัน 7 Turnstile Sitekeys แยกขาด (1 Staging + 6 Production), D1 ทั้ง 6 ฐานข้อมูลสะอาด 100% (`admins`/`customers`/`rooms`/`messages`/`tags`/`canned_responses`/`faqs`/`line_channels` = **0 แถว**, มีเฉพาะ `cat_general` และ `site_settings` เริ่มต้น, `APAC`, `read_replication = disabled`), `media-chat1`–`media-chat6` SSL `active` + `minTLS 1.2` + `r2.dev=False`, Queues `producers=1/consumers=1`, และ `workers.dev`/`previews` ปิดครบ **6/6** + Staging ไม่ถูกกระทบ
+
+---
+
+## 2A. งานรอบก่อนหน้า (Handoff #13 — ตรวจและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบ 11 บท พร้อมถอดเป็นเอกสารส่งมอบลูกค้า)
 
 - **ตรวจสอบเทียบโค้ดจริงทุกหน้าจอและปรับปรุงเนื้อหาครบทั้ง 11 บท** ใน [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts):
   - **แก้ไขข้อมูลที่ผิด/ขัดแย้ง/ตกยุค 7 จุดสำคัญ:**
@@ -342,24 +367,35 @@
   - **Durable Object:** `CHAT_HUB` / `ChatHub` (`apac-se` + DO SQLite Hot Read Cache `kv_cache`)
   - **Custom Domains:** `staging.zzchat.xyz`, `demo-staging.zzchat.xyz`, และ `media-staging.zzchat.xyz` (R2)
   - **Secrets ที่ตั้งแล้ว (เฉพาะชื่อคีย์):** `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD`, `WIDGET_SIGNING_SECRET`, `LINE_ENCRYPTION_KEY`, `TURNSTILE_SECRET_KEY`
-- **Turnstile Widget (ใช้ร่วมกันเฉพาะหน้าล็อกอินแอดมิน):**
-  - **ชื่อ:** `zzchat-admin-login` (โหมด Managed)
-  - **Public Sitekey:** `0x4AAAAAAGlqbMF93Qs1UGQc`
-  - **Hostnames ที่ลงทะเบียนแล้ว:** `staging.zzchat.xyz`, `chat1.zzchat.xyz` – `chat6.zzchat.xyz`
-- **Production (`chat1` – `chat6`):** ยังไม่ได้สร้างทรัพยากรใดๆ
+- **Turnstile Widgets (แยกขาด 1 Widget ต่อ 1 เว็บ — ใช้ 7/20 ตัวในโควต้าฟรี \$0, โหมด Managed ทั้งหมด):**
+  - Staging: `zzchat-admin-login` (`0x4AAAAAAGlqbMF93Qs1UGQc` → `staging.zzchat.xyz`)
+  - Production `chat1`: `zzchat-chat1-login` (`0x4AAAAAAGn12FLXjygs2itN` → `chat1.zzchat.xyz`)
+  - Production `chat2`: `zzchat-chat2-login` (`0x4AAAAAAGn12WPrkWRrGBe6` → `chat2.zzchat.xyz`)
+  - Production `chat3`: `zzchat-chat3-login` (`0x4AAAAAAGn12nsr29XJZt6O` → `chat3.zzchat.xyz`)
+  - Production `chat4`: `zzchat-chat4-login` (`0x4AAAAAAGn122z4BOk5vh9O` → `chat4.zzchat.xyz`)
+  - Production `chat5`: `zzchat-chat5-login` (`0x4AAAAAAGn13FYlqwcAOLZH` → `chat5.zzchat.xyz`)
+  - Production `chat6`: `zzchat-chat6-login` (`0x4AAAAAAGn13lZ4tZqMVxsy` → `chat6.zzchat.xyz`)
+- **Production (`env.chat1` – `env.chat6` ใน `wrangler.local.jsonc` — ออนไลน์ครบทั้ง 6 ระบบแล้ว):**
+  - **Workers (6 ตัว):** `zzchat-chat1` – `zzchat-chat6` (`workers_dev: false`, `preview_urls: false`, `upload_source_maps: true`, `logs: 0.1`, `traces: false`, Cron `"0 3 * * *"`, Static `/widget.js`)
+  - **D1 Databases (6 ตัว):** `zzchat-chat1-db` – `zzchat-chat6-db` (โซน `APAC`, Read Replication `disabled`, Migration `0001`–`0007` เท่านั้น ไม่มีข้อมูลตัวอย่าง; UUID จริงเก็บเฉพาะใน `wrangler.local.jsonc`)
+  - **R2 Buckets (6 ถัง):** `zzchat-chat1-uploads` – `zzchat-chat6-uploads` (โซน `APAC`, `r2.dev` ปิดอยู่, **R2 Custom Domains:** `media-chat1.zzchat.xyz` – `media-chat6.zzchat.xyz` Min TLS 1.2, **Lifecycle Rules เปิดครบ:** `Default Multipart Abort Rule` 7 วัน + `expire-chat-uploads-90d` + `expire-line-uploads-90d`, คง `branding/` ถาวร)
+  - **Cloudflare Queues (6 คิว):** `zzchat-chat1-line-queue` – `zzchat-chat6-line-queue` (`LINE_QUEUE` Producer + Consumer: `max_batch_size: 10`, `max_batch_timeout: 5`, `max_retries: 3`)
+  - **Durable Objects (6 Namespaces แยกตาม Worker):** `CHAT_HUB` / `ChatHub` (`apac-se` + DO SQLite Hot Read Cache `kv_cache`)
+  - **Custom Domains (18 โดเมน Prod / รวม 21 โดเมนบนโซน `zzchat.xyz`):** `chat1`–`chat6.zzchat.xyz`, `demo1`–`demo6.zzchat.xyz`, `media-chat1`–`media-chat6.zzchat.xyz`
+  - **Secrets ที่ตั้งแล้วต่อเว็บ (เฉพาะชื่อคีย์ — รวม 30 คีย์):** `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD`, `WIDGET_SIGNING_SECRET` *(สุ่มแยก 6 ชุด)*, `LINE_ENCRYPTION_KEY` *(สุ่มแยก 6 ชุด)*, `TURNSTILE_SECRET_KEY` *(แยกตาม Widget ของแต่ละเว็บ)*
 
 ---
 
 ## 4. ข้อตกลงและนโยบายของผู้ใช้ (User Decisions & Conventions)
 
 1. **โดเมน & โครงสร้างแยกทรัพยากร 100% ("แชตใครแชตมัน"):**
-   - Staging: `staging.zzchat.xyz` + `demo-staging.zzchat.xyz`
-   - Production: `chat1.zzchat.xyz` (เริ่ม Production ระยะแรกที่ **`chat1` ตัวเดียว** แล้วขยายเป็น `chat2`–`chat6` โดยไม่มี `demo1`–`demo6` แยกบน Production เพื่อลด Attack Surface และประหยัดโควต้า)
+   - Staging: `staging.zzchat.xyz` + `demo-staging.zzchat.xyz` + `media-staging.zzchat.xyz`
+   - Production (ออนไลน์ครบ 6 ระบบแล้ว): `chat1`–`chat6.zzchat.xyz` (หลังบ้าน/API/Widget/LINE) + `demo1`–`demo6.zzchat.xyz` (หน้า Demo ข้ามโดเมนแยกเฉพาะเว็บ บล็อก Admin API/WS = `404`) + `media-chat1`–`media-chat6.zzchat.xyz` (R2 CDN) พร้อมแยก Worker, D1 (Read Replication `disabled`), R2, DO, Queue, Turnstile Widget และ Secrets ครบ 100%
 2. **ชุดป้องกัน Cloudflare ที่ตกลงใช้ (ฟรี \$0 — อัปเดตหลังเชื่อม LINE OA):**
-   - ✅ ใช้: (1) **Turnstile** เฉพาะหน้าล็อกอินแอดมิน, (3) **WAF Rate Limiting (1 กฎฟรี)**, (5) **DDoS + SSL Full (Strict) + Always HTTPS + HSTS**, (6) **App-Level Security ใน Worker** + **HMAC-SHA256 2 ชั้นสำหรับ LINE Webhook**
+   - ✅ ใช้: (1) **Turnstile** แยก Widget เฉพาะหน้าล็อกอินแอดมินของแต่ละเว็บ (7 ตัว), (3) **WAF Rate Limiting (1 กฎฟรีระดับ Zone)**, (5) **DDoS + SSL Full (Strict) + Always HTTPS + HSTS**, (6) **App-Level Security ใน Worker** + **HMAC-SHA256 2 ชั้นสำหรับ LINE Webhook**
    - ❌ **ไม่ใช้:** Zero Trust / Cloudflare Access (ติดลิมิต 50 users), **ไม่ใช้** Geo-filter WAF Custom Rules, และ **คง Free Bot Fight Mode เป็น OFF** *(เพราะ Free Plan ไม่มี Skip Rule และเสี่ยงบล็อกเซิร์ฟเวอร์ LINE Webhook `LineBotWebhook/2.0`)*
-   - ❌ **ห้ามใส่ Turnstile ในกล่องแชต `/widget.js`** ที่ลูกค้าเอาไปฝังบนเว็บภายนอก
-   - ℹ️ ควรขออนุมัติปิด `email_obfuscation` บนโซน `zzchat.xyz` เพื่อไม่ให้ชน CSP
+   - ❌ **ห้ามใส่ Turnstile ในกล่องแชต `/widget.js` หรือหน้า `demo1`–`demo6`** ที่ลูกค้าเอาไปฝังบนเว็บภายนอก
+   - ✅ ปิด `email_obfuscation` บนโซน `zzchat.xyz` เรียบร้อยแล้ว
 3. **บัญชี Superadmin เริ่มต้น (Staging & `chat1`–`chat6`):**
    - ใช้บัญชีเริ่มต้นเดียวกับ Local เพื่อให้แอดมินแต่ละเว็บเข้าไปเปลี่ยนรหัสผ่านเองครั้งแรก (ระบบ `loginAdmin` ยึดรหัสใหม่ใน D1 เป็นหลักและยกเลิกรหัสเริ่มต้นทันทีหลังเปลี่ยน)
 4. **ข้อตกลงจากการทำ Full Audit รอบล่าสุด (ล็อกสเปกพร้อมเริ่มแก้ในแชทใหม่):**
@@ -381,15 +417,12 @@
 
 ## 5. งานถัดไปที่รอทำ (Next Steps)
 
-1. **ตรวจใช้งานคู่มือชุดใหม่บน Staging (`https://staging.zzchat.xyz`)** — เปิดปุ่ม **`คู่มือ`** มุมขวาบนเพื่อตรวจเนื้อหาทั้ง 11 บท ตารางอ้างอิงบทที่ 04/07/10 และภาพชุดใหม่ทั้งคอมพิวเตอร์และมือถือ
-2. **รออนุมัติ `git commit` & `git push`** ตามกติกา [AGENTS.md](file:///d:/zzchat/AGENTS.md)
-3. **ถอดคู่มือเป็นเอกสารส่งมอบลูกค้า (อนาคต):** สามารถดึงโครงสร้างเนื้อหาจาก [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) และภาพ WebP สะอาดจาก `public/guide/` ไปสร้างเป็นไฟล์ Markdown / PDF ส่งมอบลูกค้าได้ทันที
-4. **เมื่อ Staging ผ่านการทดสอบและผู้ใช้สั่ง Go-Live — ขึ้น Production ระยะที่ 1 (`chat1`)** *(ต้องขออนุมัติแยกตาม `AGENTS.md`)*:
-   - สร้าง `zzchat-chat1-db` (`--location=apac`) และ `zzchat-chat1-uploads` (ปิด `r2.dev` + Custom Domain + R2 Lifecycle Rule 90 วัน) และ Cloudflare Queue `zzchat-chat1-line-queue`
-   - เพิ่มบล็อก `env.chat1` ใน `wrangler.local.jsonc` (`chat1.zzchat.xyz`, `PUBLIC_CHAT_ORIGIN`, `PUBLIC_MEDIA_ORIGIN`, `TURNSTILE_SITE_KEY`, `TURNSTILE_HOSTNAMES`)
-   - รัน `npm run release:prod:dry` → `npm run release:prod` (**ห้ามรัน `seed.sql` หรือ `seed-staging.sql` บน Production เด็ดขาด**)
-   - ตั้ง Secrets ของ `zzchat-chat1` (`SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD`, `WIDGET_SIGNING_SECRET`, `LINE_ENCRYPTION_KEY`, `TURNSTILE_SECRET_KEY`)
-4. **ระยะขยายอนาคต:** เพิ่ม `chat2`–`chat6` ใน `wrangler.local.jsonc` แล้วสั่งอัปเดตพร้อมกันด้วย `npm run release:prod`
+1. **ล็อกอินครั้งแรก & เปลี่ยนรหัสผ่าน Superadmin ครบทั้ง 6 เว็บ (`https://chat1.zzchat.xyz` – `https://chat6.zzchat.xyz`) ภายในวันแรกที่เปิดใช้งาน** *(หลังเปลี่ยนรหัสครบแล้วสามารถสั่งลบ Bootstrap Secret `SUPERADMIN_PASSWORD` ออกจาก Worker ทั้ง 6 ตัวได้โดยไม่กระทบการใช้งาน)*
+2. **ตั้งค่าแบรนด์ & ช่องทางของแต่ละเว็บ:** ตั้งชื่อเว็บ โลโก้ สีธีม ข้อความต้อนรับ เวลาทำการ หมวดหมู่ แท็ก ข้อความด่วน FAQ ทีมแอดมิน และเชื่อมต่อ LINE OA ของเว็บตัวเอง พร้อมทดสอบบน `https://demo1.zzchat.xyz` – `https://demo6.zzchat.xyz`
+3. **ตั้ง Cloudflare Usage / Billing Alerts (75% & 90%)** ใน Cloudflare Dashboard → Notifications เพื่อคุมงบให้อยู่ใน \$5/เดือน
+4. **รออนุมัติ `git commit` & `git push`** ตามกติกา [AGENTS.md](file:///d:/zzchat/AGENTS.md) (รวมงาน Handoff #13 และ #14)
+5. **การปล่อยอัปเดตเวอร์ชันในอนาคต:** ทดสอบบน `staging` (`npm run release:staging`) ให้ผ่านก่อน แล้วค่อยปล่อย Production ครบทั้ง 6 เว็บพร้อมกันด้วย `npm run release:prod:dry` → `npm run release:prod` *(ต้องขออนุมัติก่อนทุกครั้งตาม `AGENTS.md`)*
+6. **ถอดคู่มือเป็นเอกสารส่งมอบลูกค้า (อนาคต):** สามารถดึงโครงสร้างเนื้อหาจาก [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) และภาพ WebP สะอาดจาก `public/guide/` ไปสร้างเป็นไฟล์ Markdown / PDF ส่งมอบลูกค้าได้ทันที
 
 ---
 
@@ -420,6 +453,8 @@ npm run release:prod
 
 ## 7. ประวัติรอบงาน (Handoff Log)
 
+- **2026-12-09 (Handoff #14B — Full Live 6-Site E2E 42/42 PASS + `/api/auth/me` Multi-Isolate Hardening + 100% Cleanup & Turnstile Restored):** ถอด Turnstile ชั่วคราวทั้ง 6 เว็บเพื่อรันชุดทดสอบ Playwright + API + WebSocket ครบ 7 หมวด × 6 เว็บ (`42/42` ผ่าน 100%: Bootstrap Login, DO WS, 5 แท็บ+คู่มือ WebP+Light/Dark+Mobile, แชตข้ามโดเมน `demoN`↔`chatN`+ลูกค้ากดออก, อัปโหลด R2→`media-chatN`+Cross-site R2 `404`+Image-Only PDF `400`, LINE AES-256-GCM+Bad Sig `401`+Valid Webhook Real-time, CRUD+Analytics+CSV BOM+Cross-Site Isolation, 0 Console/Page/5xx); ปิดบั๊ก Edge Multi-Isolate บน `GET /api/auth/me` ใน [index.ts](file:///d:/zzchat/workers/index.ts#L1387-L1401) ให้ตรวจตรงกับ D1 เสมอ; ล้างข้อมูลทดสอบใน D1 ทั้ง 6 ฐานข้อมูลและลบไฟล์ทดสอบใน R2 รวม 9 ไฟล์กลับเป็น `0` ข้อมูลตัวอย่าง/`0` ไฟล์, ปล่อยแพตช์พร้อมเปิด Turnstile แยก 6 Widget กลับคืนครบทั้ง 6 ระบบ และยืนยัน `[SPOTLESS]` ครบ 6/6 (รอคำสั่ง Git Commit & Push)
+- **2026-12-09 (Handoff #14 — Production Go-Live ครบ 6 ระบบอิสระ `chat1`–`chat6` + `demo1`–`demo6` แยกทรัพยากร Cloudflare ขาด 100%):** เสริม Pre-flight Isolation Guardrail ใน [deploy-sites.mjs](file:///d:/zzchat/scripts/deploy-sites.mjs) (ตรวจความไม่ซ้ำของ `TURNSTILE_SITE_KEY`, `DEMO_HOST` + `"/"` ใน `run_worker_first`, และคู่ Queue Producer/Consumer), ปรับตัวอย่างโดเมนใน [lineService.ts](file:///d:/zzchat/workers/lineService.ts) และอัปเดต [wrangler.example.jsonc](file:///d:/zzchat/wrangler.example.jsonc); สร้างทรัพยากร Production แยกขาด 6 ชุด (6 D1 APAC `read_replication=disabled`, 6 R2 APAC ปิด `r2.dev` + Custom Domains `media-chat1`–`media-chat6.zzchat.xyz` Min TLS 1.2 + Lifecycle 90 วันเฉพาะ `chat/`+`line/` คง `branding/`, 6 Queues `zzchat-chat1`–`6-line-queue`, 6 Turnstile Widgets `zzchat-chat1`–`6-login` + จำกัด `zzchat-admin-login` เหลือเฉพาะ `staging.zzchat.xyz`); อัปเดต `wrangler.local.jsonc` (git-ignored) ผ่าน `release:prod:dry` 100%, รัน `npm run release:prod` (Migration `0001`–`0007` เท่านั้น ไม่มีข้อมูลตัวอย่าง + Deploy 6 Workers `chat1`–`chat6` + `demo1`–`demo6`), และตั้ง Secrets แยกขาด 30 คีย์ผ่าน stdin; ผ่าน Live Read-only Verification ครบทุกจุด 100% (7 Turnstile Sitekeys แยกขาด, D1 สะอาด 0 ข้อมูลตัวอย่าง, Demo Guard `404`, SSL Active, Queue `1/1`, `workers.dev`/`r2.dev` ปิดครบ, Staging ไม่ถูกกระทบ; รอคำสั่ง Git Commit & Push)
 - **2026-12-09 (Handoff #13 — ตรวจสอบและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบ 11 บท พร้อมถอดเป็นเอกสารส่งมอบลูกค้า + แคปภาพ WebP ใหม่ครบ 88 มุมมอง + Deploy Staging สำเร็จ):** ตรวจเทียบคู่มือกับซอร์สโค้ดจริงหลัง Handoff #10–#12B และแก้ไขจุดผิด/ขัดแย้ง 7 จุด + เติมรายละเอียดเชิงปฏิบัติครบทั้ง 11 บทใน [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) พร้อมเพิ่มตารางอ้างอิงโครงสร้าง (`reference`) 3 ชุด (ประเภทข้อความ LINE, 13 คอลัมน์ CSV, 11 สิทธิ์ RBAC) ใน [GuideView.tsx](file:///d:/zzchat/src/components/views/GuideView.tsx) โดยคงเลย์เอาต์เดิม; แก้บั๊กสคริปต์ [capture-guide-screenshots.mjs](file:///d:/zzchat/scripts/capture-guide-screenshots.mjs) (`completed`, `แนบรูปภาพ`, `/ปริมาณแชตตาม/`, `https://chat.example.com`, auto-seed `widget_hmac_secret`) และแคปภาพชุดใหม่จาก Local D1 สะอาดครบ 88 มุมมอง (69 ไฟล์ WebP, 3.73 MB); ผ่าน Local (`lint`, `build`, Playwright Local **3/3** รวมตรวจตารางอ้างอิงใน [smoke-audit.spec.mjs](file:///d:/zzchat/tests/e2e/smoke-audit.spec.mjs)), **Deploy ขึ้น `zzchat-staging` สำเร็จ** (Version ID `4f726b64-dc1d-412c-8516-629302f7169b`, Startup **10 ms**, อัปโหลด 80 Static Assets), และตรวจ Live Staging WebP (**5/5**) + Playwright Live Staging (**2/2**, `9.5s`) ผ่านครบ 100% (รอคำสั่ง Git Commit & Push)
 - **2026-12-09 (Handoff #12C — Deploy Staging `zzchat-staging` สำเร็จ + Live Verification ผ่าน 100%):** รัน `npm run release:staging` อัปเดต Remote D1 `zzchat-staging-db` ด้วย `0007_broadcast_chunk_tracking.sql` (**3 คำสั่งใน 1.26 ms** ✅) และ Deploy `zzchat-staging` (Version ID `15a188e5-3f63-496d-b9f4-3b18e8d2963b`, Upload `516.09 KiB / gzip 103.87 KiB`, Startup **8 ms**, Static Assets +13 ไฟล์ รวม `/widget.js`); ตรวจ Live Staging HTTPS (**5/5**) และ Playwright Live Staging (**2/2**, `9.4s`) ผ่านครบ 100% (ยังไม่แตะ Production `chat1` ตามคำสั่ง; รอผู้ใช้ยืนยัน Git Commit & Push)
 - **2026-12-09 (Handoff #12B — ตรวจทวนโค้ดจริงครบ 40/40 รายการ Phase 1–3 + ปิดบั๊กตกหล่นอีก 12 จุด):** ตรวจเทียบโค้ดทุกไฟล์กับ `pre_production_full_audit_report.md` และปิดจุดสำคัญเพิ่มอีก 12 จุด: อุด RBAC bypass ใน `updateCustomerProfile` + ย้าย SQL scope ก่อน `LIMIT 150` ใน `getAdminInitBundle`/`listRooms` ([workers/db.ts](file:///d:/zzchat/workers/db.ts)), แก้ Widget Lightbox ที่ถูก `transform` ของ `panelEl` กักไว้ใน 392px + แก้ปุ่มโหลดข้อความเก่าค้าง `disabled` ตอนโหลดสำเร็จ + รองรับ `<head>` `data-mount` + หด textarea หลังส่ง ([workers/widgetBundle.ts](file:///d:/zzchat/workers/widgetBundle.ts)), แก้ตรรกะเวลาทำการกะข้ามคืนเมื่อเมื่อวานปิด ([src/shared/types.ts](file:///d:/zzchat/src/shared/types.ts), [workers/widgetBundle.ts](file:///d:/zzchat/workers/widgetBundle.ts)), แก้กราฟ Analytics `all` ไม่ตัดห้องเมื่อวาน, เพิ่ม `try/catch` รอบ `LINE_QUEUE.sendBatch` ([workers/lineService.ts](file:///d:/zzchat/workers/lineService.ts)), แก้ `Escape` ปิด `/` canned popover + คืน draft ตรง `roomId` ([InboxView.tsx](file:///d:/zzchat/src/components/views/InboxView.tsx)), เติม `+` บน modal ส่งออก ([CustomersView.tsx](file:///d:/zzchat/src/components/views/CustomersView.tsx)), เติม `aria-label` บนปุ่มไอคอน LINE OA ([LineSettingsSection.tsx](file:///d:/zzchat/src/components/views/LineSettingsSection.tsx)), และลบ Dead Code ที่เหลือ (`markRoomReadIfUnread`, `claimRoomMarkAsReadToken`, `markLineRoomAsReadAsync`); ทดสอบซ้ำผ่านครบ 100% (`lint`, `build` 1.61s, Overnight 5/5, `verify-local` 13/13, `verify-line-local` 9/9, Playwright Local 3/3, `release:staging:dry` OK)

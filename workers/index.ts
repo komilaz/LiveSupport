@@ -1384,9 +1384,21 @@ app.post('/api/auth/login', async (c) => {
   return c.json({ token: result.token, admin: result.admin });
 });
 
-app.get('/api/auth/me', requireAuth, (c) => {
+app.get('/api/auth/me', async (c) => {
+  // Always verify /api/auth/me authoritatively against D1 (bypassing 20s isolate cache)
+  // so logout/password-change/admin-delete is reflected immediately across sibling Edge isolates.
+  const bearer = extractBearerToken(c);
+  const token = bearer || extractCookieToken(c);
+  if (!token) {
+    return c.json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน' }, 401);
+  }
+  const admin = await getAdminBySessionToken(c.env.DB, token);
+  if (!admin) {
+    invalidateSessionCache({ token });
+    return c.json({ error: 'กรุณาเข้าสู่ระบบก่อนใช้งาน' }, 401);
+  }
   // Never echo raw HttpOnly session token in JSON response
-  return c.json({ admin: c.get('admin') });
+  return c.json({ admin });
 });
 
 app.patch('/api/auth/profile', requireAuth, async (c) => {

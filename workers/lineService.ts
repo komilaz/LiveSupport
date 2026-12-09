@@ -598,7 +598,7 @@ export function buildLineOutboundFromChatMessage(
     if (!absImg || !absImg.startsWith('https://')) {
       return {
         ok: false,
-        error: 'การส่งรูปภาพไปยัง LINE ต้องใช้งานบนโดเมน HTTPS จริง (เช่น staging.zzchat.xyz)',
+        error: 'การส่งรูปภาพไปยัง LINE ต้องใช้งานบนโดเมน HTTPS จริง (เช่น https://chat.example.com)',
       };
     }
     const lower = absImg.toLowerCase();

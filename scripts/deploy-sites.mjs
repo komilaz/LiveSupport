@@ -157,6 +157,7 @@ function validateIsolation(config, targetSites) {
   const seenQueueProducers = new Map();
   const seenQueueConsumers = new Map();
   const seenTurnstileHostnames = new Map();
+  const seenTurnstileSiteKeys = new Map();
 
   // Cross-check ALL envs in config so no two environments can ever share a resource
   for (const [envName, envCfg] of allEnvEntries) {
@@ -228,12 +229,14 @@ function validateIsolation(config, targetSites) {
     }
 
     const routes = Array.isArray(envCfg?.routes) ? envCfg.routes : [];
+    const routePatterns = new Set();
     if (isTarget && routes.length === 0) {
       errors.push(`${prefix} Missing Custom Domain "routes".`);
     }
     for (const r of routes) {
       const pattern = typeof r === 'string' ? r.trim().toLowerCase() : String(r?.pattern || '').trim().toLowerCase();
       if (!pattern) continue;
+      routePatterns.add(pattern);
       if (seenRoutes.has(pattern)) {
         errors.push(`${prefix} CRITICAL: Duplicate route "${pattern}" (conflicts with env.${seenRoutes.get(pattern)}).`);
       } else {
@@ -243,7 +246,9 @@ function validateIsolation(config, targetSites) {
 
     const publicOrigin = String(envCfg?.vars?.PUBLIC_CHAT_ORIGIN || '').trim().toLowerCase().replace(/\/+$/, '');
     if (publicOrigin) {
-      if (seenPublicOrigins.has(publicOrigin)) {
+      if (!publicOrigin.startsWith('https://')) {
+        errors.push(`${prefix} vars.PUBLIC_CHAT_ORIGIN must start with "https://" (got "${publicOrigin}").`);
+      } else if (seenPublicOrigins.has(publicOrigin)) {
         errors.push(
           `${prefix} CRITICAL: Duplicate vars.PUBLIC_CHAT_ORIGIN "${publicOrigin}" (conflicts with env.${seenPublicOrigins.get(publicOrigin)}).`
         );
@@ -261,6 +266,21 @@ function validateIsolation(config, targetSites) {
       } else {
         seenDemoHosts.set(demoHost, envName);
       }
+      if (isTarget) {
+        if (!routePatterns.has(demoHost)) {
+          errors.push(`${prefix} vars.DEMO_HOST "${demoHost}" must also be listed in "routes".`);
+        }
+        if (!publicOrigin) {
+          errors.push(`${prefix} vars.PUBLIC_CHAT_ORIGIN is required when vars.DEMO_HOST is set.`);
+        }
+        const effectiveAssets = envCfg?.assets || config?.assets;
+        const rwf = Array.isArray(effectiveAssets?.run_worker_first) ? effectiveAssets.run_worker_first : [];
+        if (!rwf.includes('/')) {
+          errors.push(
+            `${prefix} CRITICAL: assets.run_worker_first must include "/" when vars.DEMO_HOST is set (prevents demo host from serving Admin SPA).`
+          );
+        }
+      }
     }
 
     const mediaOrigin = String(envCfg?.vars?.PUBLIC_MEDIA_ORIGIN || '').trim().toLowerCase().replace(/\/+$/, '');
@@ -273,6 +293,17 @@ function validateIsolation(config, targetSites) {
         );
       } else {
         seenMediaOrigins.set(mediaOrigin, envName);
+      }
+    }
+
+    const turnstileSiteKey = String(envCfg?.vars?.TURNSTILE_SITE_KEY || '').trim();
+    if (turnstileSiteKey) {
+      if (seenTurnstileSiteKeys.has(turnstileSiteKey)) {
+        errors.push(
+          `${prefix} CRITICAL: Duplicate vars.TURNSTILE_SITE_KEY "${turnstileSiteKey}" (conflicts with env.${seenTurnstileSiteKeys.get(turnstileSiteKey)}). Each site must use its own Turnstile widget.`
+        );
+      } else {
+        seenTurnstileSiteKeys.set(turnstileSiteKey, envName);
       }
     }
 
@@ -291,9 +322,11 @@ function validateIsolation(config, targetSites) {
     }
 
     const producers = Array.isArray(envCfg?.queues?.producers) ? envCfg.queues.producers : [];
+    const envProducerQueues = new Set();
     for (const p of producers) {
       const qName = String(p?.queue || '').trim().toLowerCase();
       if (!qName) continue;
+      envProducerQueues.add(qName);
       if (seenQueueProducers.has(qName)) {
         errors.push(
           `${prefix} CRITICAL: Duplicate queue producer "${qName}" (conflicts with env.${seenQueueProducers.get(qName)}).`
@@ -304,15 +337,28 @@ function validateIsolation(config, targetSites) {
     }
 
     const consumers = Array.isArray(envCfg?.queues?.consumers) ? envCfg.queues.consumers : [];
+    const envConsumerQueues = new Set();
     for (const c of consumers) {
       const qName = String(c?.queue || '').trim().toLowerCase();
       if (!qName) continue;
+      envConsumerQueues.add(qName);
       if (seenQueueConsumers.has(qName)) {
         errors.push(
           `${prefix} CRITICAL: Duplicate queue consumer "${qName}" (conflicts with env.${seenQueueConsumers.get(qName)}).`
         );
       } else {
         seenQueueConsumers.set(qName, envName);
+      }
+    }
+
+    if (isTarget && (envProducerQueues.size > 0 || envConsumerQueues.size > 0)) {
+      const samePair =
+        envProducerQueues.size === envConsumerQueues.size &&
+        [...envProducerQueues].every((q) => envConsumerQueues.has(q));
+      if (!samePair) {
+        errors.push(
+          `${prefix} Queue producer/consumer mismatch: producers=[${[...envProducerQueues].join(', ')}] vs consumers=[${[...envConsumerQueues].join(', ')}].`
+        );
       }
     }
 
@@ -386,8 +432,12 @@ function main() {
     const envCfg = config.env[site];
     const db = envCfg.d1_databases.find((d) => d.binding === 'DB');
     const r2 = envCfg.r2_buckets.find((b) => b.binding === 'UPLOADS');
+    const queue = envCfg.queues?.producers?.[0]?.queue || 'none';
+    const media = envCfg.vars?.PUBLIC_MEDIA_ORIGIN || 'worker';
     const domains = envCfg.routes.map((r) => (typeof r === 'string' ? r : r.pattern)).join(', ');
-    console.log(`  - ${site}: worker=${envCfg.name} | d1=${db.database_name} | r2=${r2.bucket_name} | domains=[${domains}]`);
+    console.log(
+      `  - ${site}: worker=${envCfg.name} | d1=${db.database_name} | r2=${r2.bucket_name} | queue=${queue} | media=${media} | domains=[${domains}]`
+    );
   }
 
   if (opts.dryRun) {
