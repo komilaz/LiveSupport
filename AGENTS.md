@@ -30,16 +30,37 @@
    - **การกระทำ (Action):** จะทำอะไร (เช่น Deploy Worker, สร้าง D1 Database, รัน D1 Migration `--remote`, สร้าง R2 Bucket, ตั้งค่า Secret, แก้ไข Route/DNS ฯลฯ)
    - **ประเภทและชื่อทรัพยากร Cloudflare (Resource Type & Name):**
      - Worker Name (เช่น `zzchat-chat1`) และ Environment (`--env` ถ้ามี)
-     - D1 Database Name และ `database_id` (เช่น `zzchat-chat1-db`)
+     - D1 Database Name (เช่น `zzchat-chat1-db` — ดู UUID จริงจาก `wrangler.local.jsonc` และห้ามนำ UUID จริงลงไฟล์ที่ Commit เข้า Git)
      - R2 Bucket Name (เช่น `zzchat-chat1-uploads`)
+     - Cloudflare Queue Name (เช่น `zzchat-chat1-line-queue`) *(ถ้าเกี่ยวข้อง)*
      - Durable Object Binding / Class Name (เช่น `CHAT_HUB` / `ChatHub`)
-     - Secret Key Name (เช่น `SUPERADMIN_USERNAME`, `WIDGET_SIGNING_SECRET` — **ห้ามแสดงค่าของ Secret**)
-     - Custom Domain / Route / Zone / Access / WAF Rule (ถ้าเกี่ยวข้อง)
+     - Turnstile Widget Name (เช่น `zzchat-chat1-login`) *(ถ้าเกี่ยวข้อง)*
+     - Secret Key Name (เช่น `SUPERADMIN_USERNAME`, `WIDGET_SIGNING_SECRET`, `LINE_ENCRYPTION_KEY`, `TURNSTILE_SECRET_KEY` — **ห้ามแสดงค่าของ Secret**)
+     - Custom Domain / Route / Zone / Access / WAF Rule (เช่น `chat1.zzchat.xyz`, `demo1.zzchat.xyz`, `media-chat1.zzchat.xyz`) *(ถ้าเกี่ยวข้อง)*
    - **คำสั่งจริงที่จะรัน (Command / API Endpoint):** แสดงคำสั่งหรือปลายทางให้ผู้ใช้ตรวจสอบก่อน
    - **ผลกระทบ (Impact):** ระบุผลกระทบต่อระบบ Production หรือข้อมูล (เช่น อัปเดตโค้ดขึ้น Production, เปลี่ยนแปลง Schema ของฐานข้อมูลจริง, ลบทรัพยากร)
 2. **ต้องขอยืนยันอนุมัติจากผู้ใช้ทุกครั้ง** และ **หยุดรอคำตอบยืนยันอย่างชัดเจน** (เช่น "อนุมัติ", "ยืนยัน", "ทำได้เลย") ก่อนลงมือทำ
 3. **อนุมัติ 1 ครั้ง ใช้ได้เฉพาะรายการที่แจ้งเท่านั้น:** ห้ามถือว่าคำอนุมัติก่อนหน้าครอบคลุมคำสั่ง Cloudflare ถัดไป หากต้องทำหลายขั้นตอนบน Cloudflare ให้แจ้งรายชื่อทรัพยากรทั้งหมดและขออนุมัติใหม่ทุกครั้งก่อนทำขั้นตอนถัดไป
-4. **ตรวจสอบ `wrangler.jsonc` ทุกครั้งก่อนขออนุมัติ:** โปรเจกต์นี้รองรับหลายเว็บ (`chat1` – `chat6`) จึงต้องตรวจชื่อ Worker, D1, R2, และ `--env` จาก `wrangler.jsonc` ให้ตรงกับเป้าหมายที่ผู้ใช้ต้องการเสมอ เพื่อป้องกันการกระทำผิดเว็บ/ผิดทรัพยากร
+4. **ตรวจสอบ `wrangler.local.jsonc` (และ `wrangler.jsonc`) ทุกครั้งก่อนขออนุมัติ:** โปรเจกต์นี้รองรับหลายเว็บ (`staging` และ `chat1` – `chat6`) จึงต้องตรวจชื่อ Worker, D1, R2, Queue, Turnstile, Domains และ `--env` จาก `wrangler.local.jsonc` ให้ตรงกับเป้าหมายที่ผู้ใช้ต้องการเสมอ เพื่อป้องกันการกระทำผิดเว็บ/ผิดทรัพยากร
+
+### 1.3 กฎการเลือกเป้าหมาย Production (`chat1` – `chat6`) และการยืนยันทรัพยากรปลายทางซ้ำ (Mandatory Target Selection & Double Confirmation)
+
+หลังจากมีการปรับปรุงแก้ไขระบบและทดสอบบน **Staging (`zzchat-staging`)** เรียบร้อยพร้อมขึ้น **Production** หรือเมื่อมีการปรับแก้ทรัพยากรเฉพาะจุดบน Production Agent **ต้องปฏิบัติตามขั้นตอน 2 จังหวะต่อไปนี้ทุกครั้ง**:
+
+1. **จังหวะที่ 1 — ถามขอบเขตเป้าหมาย Production ก่อนเสมอ:**
+   - เมื่อ Staging ทดสอบพร้อมแล้ว **ห้ามเดาขอบเขตเองว่าจะขึ้นกี่ระบบ** Agent ต้องแจ้งสรุปงานที่พร้อมปล่อยและถามผู้ใช้ให้ชัดเจนก่อนว่าต้องการนำขึ้น:
+     - **ทั้ง 6 ระบบพร้อมกัน** (`chat1` – `chat6`) หรือ
+     - **เฉพาะบางระบบ** โดยให้ผู้ใช้ระบุเป็นรหัส **`chatN`** (เช่น `chat2` หรือ `chat1,chat4`)
+   - กติกาการตีความคำสั่งจากผู้ใช้:
+     - หากผู้ใช้ระบุเป็น **`chatN`** (เช่น *"ปรับปรุง Queue ของ `chat2`"*, *"ขึ้นเฉพาะ `chat3`"*) → ให้ดำเนินการ **เฉพาะทรัพยากรของระบบนั้นเท่านั้น** (เช่นใช้ `node scripts/deploy-sites.mjs --sites chat2` หรือ `--env chat2`) **ห้ามแตะต้องระบบอื่นโดยเด็ดขาด**
+     - หากผู้ใช้ระบุว่า **"ทุกระบบ" / "ทั้ง 6 ระบบ" / "ทั้งหมด"** → ให้หมายถึงครบทั้ง 6 ระบบ (`chat1`, `chat2`, `chat3`, `chat4`, `chat5`, `chat6`) เช่นใช้ `npm run release:prod`
+2. **จังหวะที่ 2 — ทวนและยืนยันชื่อทรัพยากรปลายทางจริงซ้ำอีกครั้งก่อนลงมือทำ:**
+   - เมื่อผู้ใช้แจ้งเป้าหมายแล้ว (ไม่ว่าจะเป็น `chatN` ระบบเดียว หลายระบบ หรือทั้ง 6 ระบบ) Agent **ต้องตรวจสอบชื่อทรัพยากรปลายทางจริงจาก `wrangler.local.jsonc`** แล้วส่งข้อความขออนุมัติตาม Approval Template (ข้อ 1.2) โดยระบุชื่อทรัพยากรจริงให้ครบถ้วนเพื่อให้ผู้ใช้ตรวจสอบความถูกต้องอีกครั้งก่อนรันจริงเสมอ
+   - **ตัวอย่าง:** หากผู้ใช้สั่ง *"ปรับปรุง Queue ของ chat2"* → Agent ต้องทวนชื่อทรัพยากรปลายทางให้ชัดเจนก่อน เช่น:
+     - **Target Site:** `chat2` (`--env chat2`)
+     - **Queue:** `zzchat-chat2-line-queue`
+     - **Worker:** `zzchat-chat2` (`chat2.zzchat.xyz`, `demo2.zzchat.xyz`)
+     - พร้อมแสดงคำสั่งจริงและผลกระทบ แล้ว **รอผู้ใช้ยืนยันอนุมัติอีกครั้ง** ก่อนลงมือทำ
 
 ### รูปแบบข้อความขออนุมัติ (Approval Template)
 
@@ -49,13 +70,15 @@
 ### ขอยืนยันการดำเนินการบน Cloudflare
 
 - **การกระทำ (Action):** <ระบุสิ่งที่กำลังจะทำ>
+- **ขอบเขตเป้าหมาย (Target Scope):** `<staging / chatN (ระบุเว็บ) / ทั้ง 6 ระบบ (chat1 – chat6)>`
 - **ทรัพยากรเป้าหมาย (Target Resources):**
-  - **Worker:** `<worker-name>` (env: `<default หรือชื่อ env>`)
-  - **D1 Database:** `<database-name>` (`<database-id>`) *(ถ้าเกี่ยวข้อง)*
+  - **Worker:** `<worker-name>` (env: `<ชื่อ env>`)
+  - **D1 Database:** `<database-name>` *(ถ้าเกี่ยวข้อง)*
   - **R2 Bucket:** `<bucket-name>` *(ถ้าเกี่ยวข้อง)*
-  - **อื่นๆ (Secrets / Route / DNS / DO):** `<ชื่อทรัพยากร>` *(ถ้าเกี่ยวข้อง)*
+  - **Queue:** `<queue-name>` *(ถ้าเกี่ยวข้อง)*
+  - **อื่นๆ (Secrets / Custom Domain / Turnstile / DNS / DO):** `<ชื่อทรัพยากร>` *(ถ้าเกี่ยวข้อง)*
 - **คำสั่งที่จะรัน:** `<command>`
-- **ผลกระทบ:** <อธิบายสั้นๆ ว่ากระทบอะไรบ้าง>
+- **ผลกระทบ:** <อธิบายสั้นๆ ว่ากระทบอะไรบ้าง และยืนยันว่าไม่กระทบระบบอื่นนอกขอบเขต>
 
 กรุณายืนยันอนุมัติเพื่อให้ดำเนินการต่อครับ
 ```

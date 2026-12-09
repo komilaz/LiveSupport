@@ -409,8 +409,9 @@
    - **Image-Only Policy ทั้ง 2 ฝั่ง (ลูกค้า + แอดมิน + LINE):** รองรับเฉพาะไฟล์รูปภาพ `JPG, PNG, WebP, GIF` สูงสุด `5 MB` ต่อรูป (ปฏิเสธ PDF/Office/ZIP/Video/Audio ในทุก Endpoint)
    - **ปลดล็อกปุ่มปักหมุด (`Pin`):** แอดมินทุกคนสามารถปักหมุดห้องที่ตนดูแลได้โดยไม่ต้องเปิดสิทธิ์ `canManageTags`
    - **Production Go-Live (`chat1`):** ยังไม่ต้องสร้าง/Deploy จนกว่าผู้ใช้จะสั่งแยกต่างหาก
-6. **ความปลอดภัย Cloudflare & นโยบาย Git:**
+6. **ความปลอดภัย Cloudflare, การเลือกเป้าหมาย Production (`chatN` / 6 ระบบ) & นโยบาย Git:**
    - ปฏิบัติตาม [AGENTS.md](file:///d:/zzchat/AGENTS.md) ทุกข้อ — ทุกคำสั่ง Write/Mutating บน Cloudflare Remote ต้องแจ้งรายชื่อทรัพยากรและรอผู้ใช้ยืนยันอนุมัติก่อนเสมอ
+   - **กฎเลือกเป้าหมาย Production 2 จังหวะ ([AGENTS.md](file:///d:/zzchat/AGENTS.md) ข้อ 1.3):** หลังทดสอบ Staging พร้อมแล้ว ต้องถามผู้ใช้ก่อนเสมอว่าจะขึ้น **ทั้ง 6 ระบบ (`chat1`–`chat6`)** หรือ **เฉพาะระบบใด (`chatN` เช่น `chat2`)** จากนั้นต้องทวนรายชื่อทรัพยากรปลายทางจริง (Worker, D1, R2, Queue, Domains, Turnstile, Secrets) และรอผู้ใช้ยืนยันอนุมัติอีกครั้งก่อนลงมือทำจริงทุกครั้ง
    - **กฎ Git Commit/Push ([AGENTS.md](file:///d:/zzchat/AGENTS.md) ข้อ 5):** หลังมีการปรับปรุงแก้ไขงานหรือ Deploy ขึ้น Staging / Production **ต้องถามผู้ใช้ทุกครั้ง** ว่าจะให้ `git commit` & `git push` ขึ้น GitHub หรือไม่ (ห้าม commit/push เองโดยอัตโนมัติ และต้องตรวจสแกน Secret/UUID ก่อนเสมอ)
 
 ---
