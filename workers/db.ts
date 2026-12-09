@@ -3449,6 +3449,57 @@ export async function resolveRoom(
   return { room: saved.room, systemMessage: saved.message };
 }
 
+export async function resolveRoomByCustomer(
+  db: D1Database,
+  roomId: string,
+  customerId: string
+): Promise<{ room: Room; systemMessage: ChatMessage | null; alreadyResolved: boolean } | null> {
+  const [roomRow, custRow] = await Promise.all([
+    db
+      .prepare('SELECT * FROM rooms WHERE id = ? AND customer_id = ?')
+      .bind(roomId, customerId)
+      .first<Record<string, unknown>>(),
+    db
+      .prepare('SELECT first_name, last_name, line_display_name FROM customers WHERE id = ?')
+      .bind(customerId)
+      .first<Record<string, unknown>>(),
+  ]);
+  if (!roomRow) return null;
+
+  if (roomRow.status === 'resolved') {
+    const existingRoom = await getRoomById(db, roomId);
+    if (!existingRoom) return null;
+    return { room: existingRoom, systemMessage: null, alreadyResolved: true };
+  }
+
+  const now = Date.now();
+  const updateRes = await db
+    .prepare("UPDATE rooms SET status = 'resolved', resolved_at = ? WHERE id = ? AND customer_id = ? AND status != 'resolved'")
+    .bind(now, roomId, customerId)
+    .run();
+  if ((updateRes.meta?.changes ?? 0) === 0) {
+    const existingRoom = await getRoomById(db, roomId);
+    if (!existingRoom) return null;
+    return { room: existingRoom, systemMessage: null, alreadyResolved: true };
+  }
+
+  const customerName =
+    [String(custRow?.first_name || '').trim(), String(custRow?.last_name || '').trim()].filter(Boolean).join(' ') ||
+    String(custRow?.line_display_name || '').trim() ||
+    'ลูกค้า';
+  const saved = await saveMessage(db, {
+    roomId,
+    customerId,
+    senderType: 'system',
+    senderId: null,
+    senderName: 'ระบบ',
+    content: `${customerName} ออกจากห้องแชต จบการสนทนาแล้ว`,
+    preserveUnread: true,
+  });
+
+  return { room: saved.room, systemMessage: saved.message, alreadyResolved: false };
+}
+
 export async function markRoomReadIfUnread(db: D1Database, roomId: string): Promise<boolean> {
   const result = await db
     .prepare('UPDATE rooms SET unread_by_admin = 0 WHERE id = ? AND unread_by_admin > 0')

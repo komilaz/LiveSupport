@@ -72,6 +72,7 @@ import {
   markRoomRead,
   reorderFaqs,
   resolveRoom,
+  resolveRoomByCustomer,
   revokeSession,
   sanitizeLineChannelForAdmin,
   sanitizeRoomForCustomer,
@@ -970,6 +971,7 @@ app.get('/uploads/*', async (c) => {
 app.use('/api/uploads', widgetCors);
 app.use('/api/widget/session', widgetCors);
 app.use('/api/widget/rooms/:id/messages', widgetCors);
+app.use('/api/widget/rooms/:id/end', widgetCors);
 app.use('/api/categories', widgetReadOnlyCors);
 app.use('/api/settings/public', widgetReadOnlyCors);
 app.use('/api/faqs/public', widgetReadOnlyCors);
@@ -1165,6 +1167,39 @@ app.post('/api/widget/rooms/:id/messages', async (c) => {
   });
   runHubAsync(c, () => getHub(c.env).notifyMessageCreated(saved.message, saved.room));
   return c.json({ ...saved, room: sanitizeRoomForCustomer(saved.room) }, 201);
+});
+
+// Customer explicitly ends & leaves the chat room from Web Widget (notifies admins in real time)
+app.post('/api/widget/rooms/:id/end', async (c) => {
+  const roomId = c.req.param('id');
+  const room = await getRoomById(c.env.DB, roomId);
+  if (!room) {
+    return c.json({ error: 'ไม่พบห้องแชต' }, 404);
+  }
+  const body = await readJsonBody(c);
+  const customerToken =
+    (c.req.header('x-customer-token') || '').trim() ||
+    (typeof body.sessionToken === 'string' ? body.sessionToken.trim() : '');
+  const secret = await getWidgetSigningSecret(c.env.DB, getEnvWidgetSecret(c.env));
+  const verified = await verifyCustomerSessionToken(secret, customerToken);
+
+  if (!verified || verified.rid !== room.id || verified.cid !== room.customerId) {
+    return c.json({ error: 'ไม่สามารถยืนยันตัวตนเซสชันแชตได้' }, 403);
+  }
+
+  const result = await resolveRoomByCustomer(c.env.DB, room.id, room.customerId);
+  if (!result) {
+    return c.json({ error: 'ไม่พบห้องแชต' }, 404);
+  }
+  if (!result.alreadyResolved && result.systemMessage) {
+    runHubAsync(c, () => getHub(c.env).notifyRoomAction(result.systemMessage!, result.room));
+  }
+  return c.json({
+    ok: true,
+    alreadyResolved: result.alreadyResolved,
+    room: sanitizeRoomForCustomer(result.room),
+    systemMessage: result.systemMessage,
+  });
 });
 
 app.get('/api/categories', (c) =>

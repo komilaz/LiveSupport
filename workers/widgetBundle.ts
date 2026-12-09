@@ -104,6 +104,11 @@ export function buildWidgetScript(): string {
     messages: [],
     localFaqItems: [],
     faqDrawerOpen: false,
+    preChatTab: 'form',
+    expandedFaqId: null,
+    confirmEndOpen: false,
+    endingChat: false,
+    leftNotice: '',
     unreadCount: 0,
     ws: null,
     wsConnected: false,
@@ -800,6 +805,231 @@ export function buildWidgetScript(): string {
       color: var(--ed-muted);
       padding: 4px 0 2px;
     }
+    .ed-resolved-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .ed-resolved-actions .ed-submit {
+      flex: 1;
+    }
+    .ed-leave-btn {
+      height: 40px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid var(--ed-border);
+      background: var(--ed-surface);
+      color: var(--ed-fg);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ed-leave-btn:hover { background: var(--ed-border); }
+    .ed-exit-btn {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid rgba(220, 38, 38, 0.28);
+      background: rgba(220, 38, 38, 0.08);
+      color: #dc2626;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+    .ed-exit-btn:hover { background: rgba(220, 38, 38, 0.16); }
+    .ed-root[data-theme="dark"] .ed-exit-btn {
+      border-color: rgba(248, 113, 113, 0.35);
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+    }
+    .ed-root[data-theme="dark"] .ed-exit-btn:hover {
+      background: rgba(239, 68, 68, 0.25);
+    }
+    .ed-confirm-bar {
+      padding: 12px 14px;
+      background: var(--ed-bg);
+      border-top: 1px solid var(--ed-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 -8px 20px -12px rgba(15, 23, 42, 0.25);
+    }
+    .ed-confirm-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ed-fg);
+    }
+    .ed-confirm-desc {
+      font-size: 11.5px;
+      color: var(--ed-muted);
+      line-height: 1.45;
+    }
+    .ed-confirm-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+      margin-top: 2px;
+    }
+    .ed-confirm-cancel {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--ed-border);
+      background: var(--ed-surface);
+      color: var(--ed-fg);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ed-confirm-cancel:hover { background: var(--ed-border); }
+    .ed-confirm-ok {
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: none;
+      background: #dc2626;
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ed-confirm-ok:hover { background: #b91c1c; }
+    .ed-confirm-ok:disabled, .ed-confirm-cancel:disabled { opacity: 0.55; cursor: not-allowed; }
+    .ed-left-notice {
+      padding: 9px 11px;
+      border-radius: 10px;
+      border: 1px solid rgba(5, 150, 105, 0.28);
+      background: rgba(5, 150, 105, 0.1);
+      color: #047857;
+      font-size: 12px;
+      line-height: 1.45;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ed-root[data-theme="dark"] .ed-left-notice {
+      background: rgba(16, 185, 129, 0.15);
+      border-color: rgba(52, 211, 153, 0.32);
+      color: #6ee7b7;
+    }
+    .ed-pre-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 8px 12px;
+      background: var(--ed-bg);
+      border-bottom: 1px solid var(--ed-border);
+      flex-shrink: 0;
+    }
+    .ed-pre-tab {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--ed-border);
+      background: var(--ed-surface);
+      color: var(--ed-muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .ed-pre-tab:hover { color: var(--ed-fg); }
+    .ed-pre-tab.active {
+      background: var(--ed-primary);
+      color: var(--ed-primary-fg);
+      border-color: transparent;
+    }
+    .ed-pre-faq-wrap {
+      padding: 14px 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+      height: 100%;
+    }
+    .ed-pre-faq-intro {
+      font-size: 12px;
+      color: var(--ed-muted);
+      line-height: 1.45;
+    }
+    .ed-pre-faq-card {
+      border: 1px solid var(--ed-border);
+      border-radius: 11px;
+      background: var(--ed-bg);
+      overflow: hidden;
+    }
+    .ed-pre-faq-q {
+      width: 100%;
+      padding: 10px 12px;
+      border: none;
+      background: transparent;
+      color: var(--ed-fg);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      line-height: 1.4;
+    }
+    .ed-pre-faq-q:hover { background: var(--ed-surface); }
+    .ed-pre-faq-a {
+      padding: 0 12px 12px;
+      border-top: 1px solid var(--ed-border);
+      padding-top: 10px;
+      font-size: 12.5px;
+      color: var(--ed-fg);
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ed-pre-faq-imgs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .ed-pre-faq-imgs .ed-img {
+      margin-top: 0;
+      max-width: 100%;
+      max-height: 170px;
+    }
+    .ed-pre-faq-cta {
+      margin-top: 4px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px dashed var(--ed-border);
+      background: var(--ed-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      text-align: center;
+    }
+    .ed-pre-faq-cta-txt {
+      font-size: 12px;
+      color: var(--ed-muted);
+    }
   \`;
   shadow.appendChild(styleEl);
 
@@ -868,6 +1098,11 @@ export function buildWidgetScript(): string {
     if (state.lightboxUrl) {
       state.lightboxUrl = null;
       renderLightboxSlot();
+      return;
+    }
+    if (state.confirmEndOpen && !state.endingChat) {
+      state.confirmEndOpen = false;
+      renderOverlaySlot();
       return;
     }
     if (!isMounted && state.open) {
@@ -1051,9 +1286,17 @@ export function buildWidgetScript(): string {
         if (Array.isArray(data)) {
           faqsLoaded = true;
           state.faqs = data;
-          if (!state.submitting && state.room) {
-            renderFooterSlot();
-            renderOverlaySlot();
+          if (!state.submitting) {
+            if (state.room) {
+              renderFooterSlot();
+              renderOverlaySlot();
+            } else {
+              // Reveal the pre-chat FAQ tab in statusSlot without disturbing form inputs in bodySlot
+              renderStatusSlot();
+              if (state.preChatTab === 'faq') {
+                renderBodySlot(false);
+              }
+            }
           }
         }
       })
@@ -1235,24 +1478,37 @@ export function buildWidgetScript(): string {
       if (state.room && event.room && event.room.id === state.room.id) {
         var prevStatus = state.room.status;
         state.room = event.room;
+        if (event.room.status === 'resolved') {
+          state.confirmEndOpen = false;
+        }
         renderHeaderSlot();
         renderStatusSlot();
         if (prevStatus !== event.room.status) {
+          renderOverlaySlot();
           renderFooterSlot();
         }
       }
     } else if (event.type === 'message:created') {
       if (state.customer && event.message && event.message.customerId === state.customer.id && !event.message.isInternal) {
         upsertMessage(event.message);
+        var prevMsgRoomStatus = state.room ? state.room.status : null;
         if (event.room && state.room && state.room.id === event.room.id) {
           state.room = event.room;
+          if (event.room.status === 'resolved') {
+            state.confirmEndOpen = false;
+          }
         }
         if (!state.open && event.message.senderType === 'admin') {
           state.unreadCount += 1;
           syncShellState();
         }
         renderHeaderSlot();
+        renderStatusSlot();
         renderBodySlot(true);
+        if (state.room && prevMsgRoomStatus !== state.room.status) {
+          renderOverlaySlot();
+          renderFooterSlot();
+        }
       }
     } else if (event.type === 'room:handoff_notice') {
       if (state.room && event.roomId === state.room.id) {
@@ -1316,8 +1572,77 @@ export function buildWidgetScript(): string {
     }
   }
 
+  function clearLocalChatRoom(noticeText) {
+    closeWsSafely();
+    state.room = null;
+    state.customer = null;
+    state.sessionToken = '';
+    state.messages = [];
+    state.localFaqItems = [];
+    state.faqDrawerOpen = false;
+    state.confirmEndOpen = false;
+    state.endingChat = false;
+    state.isReturning = false;
+    state.chatDraft = '';
+    state.errorText = '';
+    state.preChatTab = 'form';
+    state.leftNotice = noticeText || '';
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    ensurePanelDataLoaded();
+    render(false);
+  }
+
+  function endAndLeaveChat() {
+    if (!state.room) {
+      clearLocalChatRoom('');
+      return;
+    }
+    if (state.room.status === 'resolved') {
+      clearLocalChatRoom('ออกจากห้องแชตเรียบร้อยแล้ว');
+      return;
+    }
+    if (state.endingChat) return;
+    state.endingChat = true;
+    state.errorText = '';
+    renderOverlaySlot();
+    renderErrorSlot();
+
+    var roomId = state.room.id;
+    var headers = { 'Content-Type': 'application/json' };
+    if (state.sessionToken) headers['X-Customer-Token'] = state.sessionToken;
+
+    fetchWithTimeout(apiBase + '/api/widget/rooms/' + encodeURIComponent(roomId) + '/end', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({ sessionToken: state.sessionToken })
+    }, 10000)
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; });
+      })
+      .then(function (res) {
+        if (isDestroyed) return;
+        if (!res.ok) {
+          state.endingChat = false;
+          state.errorText = (res.data && res.data.error) || 'ไม่สามารถออกจากห้องแชตได้ กรุณาลองใหม่';
+          renderOverlaySlot();
+          renderErrorSlot();
+          return;
+        }
+        clearLocalChatRoom('คุณออกจากห้องแชตและจบการสนทนาเรียบร้อยแล้ว');
+      })
+      .catch(function () {
+        if (isDestroyed) return;
+        state.endingChat = false;
+        state.errorText = 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ กรุณาลองใหม่';
+        renderOverlaySlot();
+        renderErrorSlot();
+      });
+  }
+
   function startSession(firstName, lastName, phone, categoryId, forceNewRoom, resumeToken) {
     if (!resumeToken) {
+      state.leftNotice = '';
+      state.preChatTab = 'form';
       state.formDraft = {
         firstName: firstName || '',
         lastName: lastName || '',
@@ -1577,27 +1902,26 @@ export function buildWidgetScript(): string {
     actions.className = 'ed-header-actions';
 
     if (state.room) {
-      var switchBtn = document.createElement('button');
-      switchBtn.type = 'button';
-      switchBtn.className = 'ed-icon-btn';
-      switchBtn.title = 'เปลี่ยนผู้ใช้งาน / กรอกฟอร์มใหม่';
-      switchBtn.setAttribute('aria-label', 'เปลี่ยนผู้ใช้งาน');
-      switchBtn.appendChild(svgEl(['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8', 'M3 3v5h5'], 15));
-      switchBtn.onclick = function () {
-        closeWsSafely();
-        state.room = null;
-        state.customer = null;
-        state.sessionToken = '';
-        state.messages = [];
-        state.localFaqItems = [];
-        state.faqDrawerOpen = false;
-        state.isReturning = false;
-        state.errorText = '';
-        try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
-        ensurePanelDataLoaded();
-        render(false);
+      var exitBtn = document.createElement('button');
+      exitBtn.type = 'button';
+      exitBtn.className = 'ed-exit-btn';
+      exitBtn.title = state.room.status === 'resolved' ? 'ออกจากห้องแชต' : 'จบการสนทนา / ออกจากห้องแชต';
+      exitBtn.setAttribute('aria-label', exitBtn.title);
+      exitBtn.appendChild(svgEl(['M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', 'M16 17l5-5-5-5', 'M21 12H9'], 14));
+      var exitTxt = document.createElement('span');
+      exitTxt.textContent = 'ออก';
+      exitBtn.appendChild(exitTxt);
+      exitBtn.onclick = function () {
+        if (state.room && state.room.status !== 'resolved') {
+          state.confirmEndOpen = !state.confirmEndOpen;
+          state.faqDrawerOpen = false;
+          renderOverlaySlot();
+          renderFooterSlot();
+          return;
+        }
+        clearLocalChatRoom('ออกจากห้องแชตเรียบร้อยแล้ว');
       };
-      actions.appendChild(switchBtn);
+      actions.appendChild(exitBtn);
     }
 
     var themeBtn = document.createElement('button');
@@ -1638,12 +1962,52 @@ export function buildWidgetScript(): string {
 
   function renderStatusSlot() {
     statusSlot.innerHTML = '';
+    var activeFaqs = (state.faqs || []).filter(function (f) { return f && f.isActive !== false; });
     if (!state.room) {
       if (!isWithinBusinessHoursNow()) {
         var awayPre = document.createElement('div');
         awayPre.className = 'ed-away-banner';
         awayPre.textContent = 'ขณะนี้อยู่นอกเวลาทำการ คุณสามารถฝากข้อความและเบอร์ติดต่อกลับไว้ได้ทันที';
         statusSlot.appendChild(awayPre);
+      }
+      if (activeFaqs.length > 0) {
+        var preTabs = document.createElement('div');
+        preTabs.className = 'ed-pre-tabs';
+        preTabs.setAttribute('role', 'tablist');
+        preTabs.setAttribute('aria-label', 'เลือกรูปแบบการช่วยเหลือ');
+
+        var formTab = document.createElement('button');
+        formTab.type = 'button';
+        formTab.className = 'ed-pre-tab' + (state.preChatTab !== 'faq' ? ' active' : '');
+        formTab.setAttribute('role', 'tab');
+        formTab.setAttribute('aria-selected', state.preChatTab !== 'faq' ? 'true' : 'false');
+        formTab.textContent = 'เริ่มแชตกับเจ้าหน้าที่';
+        formTab.onclick = function () {
+          if (state.preChatTab === 'form') return;
+          state.preChatTab = 'form';
+          renderStatusSlot();
+          renderBodySlot(false);
+        };
+
+        var faqTab = document.createElement('button');
+        faqTab.type = 'button';
+        faqTab.className = 'ed-pre-tab' + (state.preChatTab === 'faq' ? ' active' : '');
+        faqTab.setAttribute('role', 'tab');
+        faqTab.setAttribute('aria-selected', state.preChatTab === 'faq' ? 'true' : 'false');
+        faqTab.appendChild(svgEl(['M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z', 'M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3', 'M12 17h.01'], 13));
+        var faqTabTxt = document.createElement('span');
+        faqTabTxt.textContent = 'คำถามที่พบบ่อย (' + activeFaqs.length + ')';
+        faqTab.appendChild(faqTabTxt);
+        faqTab.onclick = function () {
+          if (state.preChatTab === 'faq') return;
+          state.preChatTab = 'faq';
+          renderStatusSlot();
+          renderBodySlot(false);
+        };
+
+        preTabs.appendChild(formTab);
+        preTabs.appendChild(faqTab);
+        statusSlot.appendChild(preTabs);
       }
       return;
     }
@@ -1707,6 +2071,46 @@ export function buildWidgetScript(): string {
 
   function renderOverlaySlot() {
     overlaySlot.innerHTML = '';
+    if (state.room && state.confirmEndOpen && state.room.status !== 'resolved') {
+      var confirmBar = document.createElement('div');
+      confirmBar.className = 'ed-confirm-bar';
+      confirmBar.setAttribute('role', 'alertdialog');
+      confirmBar.setAttribute('aria-label', 'ยืนยันการจบการสนทนา');
+
+      var cTitle = document.createElement('div');
+      cTitle.className = 'ed-confirm-title';
+      cTitle.textContent = 'ต้องการจบการสนทนาและออกจากห้องแชตหรือไม่?';
+      var cDesc = document.createElement('div');
+      cDesc.className = 'ed-confirm-desc';
+      cDesc.textContent = 'ระบบจะปิดห้องแชตและแจ้งเจ้าหน้าที่ว่าคุณจบการสนทนาแล้ว คุณสามารถเปิดแชตใหม่ได้ทุกเมื่อ';
+
+      var cActions = document.createElement('div');
+      cActions.className = 'ed-confirm-actions';
+      var cCancel = document.createElement('button');
+      cCancel.type = 'button';
+      cCancel.className = 'ed-confirm-cancel';
+      cCancel.disabled = state.endingChat;
+      cCancel.textContent = 'ยกเลิก';
+      cCancel.onclick = function () {
+        state.confirmEndOpen = false;
+        renderOverlaySlot();
+      };
+      var cOk = document.createElement('button');
+      cOk.type = 'button';
+      cOk.className = 'ed-confirm-ok';
+      cOk.disabled = state.endingChat;
+      cOk.textContent = state.endingChat ? 'กำลังออก...' : 'ยืนยันออกจากห้องแชต';
+      cOk.onclick = function () { endAndLeaveChat(); };
+      cActions.appendChild(cCancel);
+      cActions.appendChild(cOk);
+
+      confirmBar.appendChild(cTitle);
+      confirmBar.appendChild(cDesc);
+      confirmBar.appendChild(cActions);
+      overlaySlot.appendChild(confirmBar);
+      return;
+    }
+
     var activeFaqs = (state.faqs || []).filter(function (f) { return f && f.isActive !== false; });
     if (!state.room || !state.faqDrawerOpen || activeFaqs.length === 0) return;
 
@@ -1773,9 +2177,123 @@ export function buildWidgetScript(): string {
     bodySlot.innerHTML = '';
 
     if (!state.room) {
+      var preActiveFaqs = (state.faqs || []).filter(function (f) { return f && f.isActive !== false; });
+      if (state.preChatTab === 'faq' && preActiveFaqs.length > 0) {
+        var faqWrap = document.createElement('div');
+        faqWrap.className = 'ed-pre-faq-wrap';
+
+        var fIntro = document.createElement('div');
+        fIntro.className = 'ed-pre-faq-intro';
+        fIntro.textContent = 'เลือกหัวข้อด้านล่างเพื่อดูคำตอบและรูปภาพประกอบได้ทันที โดยยังไม่ต้องเปิดห้องแชต';
+        faqWrap.appendChild(fIntro);
+
+        preActiveFaqs.forEach(function (faq) {
+          var isOpen = state.expandedFaqId === faq.id;
+          var card = document.createElement('div');
+          card.className = 'ed-pre-faq-card';
+
+          var qBtn = document.createElement('button');
+          qBtn.type = 'button';
+          qBtn.className = 'ed-pre-faq-q';
+          qBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+          var qTxt = document.createElement('span');
+          qTxt.textContent = faq.question;
+          var chev = svgEl(isOpen ? 'M18 15l-6-6-6 6' : 'M6 9l6 6 6-6', 15);
+          chev.style.color = 'var(--ed-primary)';
+          chev.style.flexShrink = '0';
+          qBtn.appendChild(qTxt);
+          qBtn.appendChild(chev);
+          qBtn.onclick = function () {
+            state.expandedFaqId = isOpen ? null : faq.id;
+            renderBodySlot(false);
+          };
+          card.appendChild(qBtn);
+
+          if (isOpen) {
+            var aBox = document.createElement('div');
+            aBox.className = 'ed-pre-faq-a';
+            if (faq.answer) {
+              var aTxt = document.createElement('div');
+              aTxt.textContent = String(faq.answer);
+              aBox.appendChild(aTxt);
+            }
+            var rawImgs = Array.isArray(faq.imageUrls) ? faq.imageUrls : (faq.imageUrl ? [faq.imageUrl] : []);
+            var safeImgs = [];
+            rawImgs.forEach(function (u) {
+              var safe = resolveSafeMediaUrl(u);
+              if (safe) safeImgs.push(safe);
+            });
+            if (safeImgs.length > 0) {
+              var imgWrap = document.createElement('div');
+              imgWrap.className = 'ed-pre-faq-imgs';
+              safeImgs.forEach(function (safeU) {
+                var fImg = document.createElement('img');
+                fImg.className = 'ed-img';
+                fImg.src = safeU;
+                fImg.alt = faq.question || 'รูปภาพคำตอบ FAQ';
+                fImg.loading = 'lazy';
+                fImg.onclick = function () {
+                  state.lightboxUrl = safeU;
+                  renderLightboxSlot();
+                };
+                imgWrap.appendChild(fImg);
+              });
+              aBox.appendChild(imgWrap);
+            }
+            card.appendChild(aBox);
+          }
+
+          faqWrap.appendChild(card);
+        });
+
+        var cta = document.createElement('div');
+        cta.className = 'ed-pre-faq-cta';
+        var ctaTxt = document.createElement('div');
+        ctaTxt.className = 'ed-pre-faq-cta-txt';
+        ctaTxt.textContent = 'ยังไม่พบคำตอบที่ต้องการใช่ไหม?';
+        var ctaBtn = document.createElement('button');
+        ctaBtn.type = 'button';
+        ctaBtn.className = 'ed-submit';
+        ctaBtn.textContent = 'กรอกข้อมูลเพื่อแชตกับเจ้าหน้าที่';
+        ctaBtn.onclick = function () {
+          state.preChatTab = 'form';
+          renderStatusSlot();
+          renderBodySlot(false);
+        };
+        cta.appendChild(ctaTxt);
+        cta.appendChild(ctaBtn);
+        faqWrap.appendChild(cta);
+
+        bodySlot.appendChild(faqWrap);
+        return;
+      }
+
       // Pre-chat Form
       var form = document.createElement('form');
       form.className = 'ed-form-wrap';
+
+      if (state.leftNotice) {
+        var noticeBox = document.createElement('div');
+        noticeBox.className = 'ed-left-notice';
+        var noticeTxt = document.createElement('span');
+        noticeTxt.textContent = state.leftNotice;
+        var noticeClose = document.createElement('button');
+        noticeClose.type = 'button';
+        noticeClose.textContent = '×';
+        noticeClose.setAttribute('aria-label', 'ปิดข้อความแจ้งเตือน');
+        noticeClose.style.border = 'none';
+        noticeClose.style.background = 'transparent';
+        noticeClose.style.color = 'inherit';
+        noticeClose.style.fontSize = '15px';
+        noticeClose.style.cursor = 'pointer';
+        noticeClose.onclick = function () {
+          state.leftNotice = '';
+          renderBodySlot(false);
+        };
+        noticeBox.appendChild(noticeTxt);
+        noticeBox.appendChild(noticeClose);
+        form.appendChild(noticeBox);
+      }
 
       var intro = document.createElement('p');
       intro.className = 'ed-form-intro';
@@ -2144,6 +2662,9 @@ export function buildWidgetScript(): string {
       resNote.textContent = 'การสนทนารอบนี้เสร็จสิ้นแล้ว หากมีคำถามเพิ่มเติมสามารถเริ่มแชตใหม่ได้ทันที';
       resBar.appendChild(resNote);
 
+      var resActions = document.createElement('div');
+      resActions.className = 'ed-resolved-actions';
+
       var reopenBtn = document.createElement('button');
       reopenBtn.type = 'button';
       reopenBtn.className = 'ed-submit';
@@ -2153,6 +2674,15 @@ export function buildWidgetScript(): string {
         state.errorText = '';
         startSession(state.customer.firstName, state.customer.lastName, state.customer.phone, state.room.categoryId, true);
       };
+
+      var leaveBtn = document.createElement('button');
+      leaveBtn.type = 'button';
+      leaveBtn.className = 'ed-leave-btn';
+      leaveBtn.textContent = 'ออกจากห้องแชต';
+      leaveBtn.onclick = function () {
+        clearLocalChatRoom('ออกจากห้องแชตเรียบร้อยแล้ว');
+      };
+
       if (activeFaqs.length > 0) {
         var resFaqBtn = document.createElement('button');
         resFaqBtn.type = 'button';
@@ -2166,7 +2696,9 @@ export function buildWidgetScript(): string {
         };
         resBar.appendChild(resFaqBtn);
       }
-      resBar.appendChild(reopenBtn);
+      resActions.appendChild(reopenBtn);
+      resActions.appendChild(leaveBtn);
+      resBar.appendChild(resActions);
       footerSlot.appendChild(resBar);
     } else {
       var composer = document.createElement('div');

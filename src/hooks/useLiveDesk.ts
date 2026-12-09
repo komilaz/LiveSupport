@@ -704,6 +704,13 @@ export function useLiveDesk(params: {
                   event.message.content || (event.message.imageUrl ? '[ส่งรูปภาพ]' : '[ส่งไฟล์แนบ]'),
                   event.room.id
                 );
+              } else if (
+                event.message.senderType === 'system' &&
+                event.message.content.includes('ออกจากห้องแชต') &&
+                !mutedRoomIdsRef.current.includes(event.room.id)
+              ) {
+                toast.info(event.message.content);
+                fireDesktopNotification('ลูกค้าจบการสนทนา', event.message.content, event.room.id);
               }
               break;
 

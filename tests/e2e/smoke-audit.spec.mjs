@@ -276,10 +276,57 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       await launcher.click();
       await expect.poll(() => passiveApiCalls.includes('/api/categories')).toBe(true);
       await expect.poll(() => passiveApiCalls.includes('/api/faqs/public')).toBe(true);
+
+      // 3. Pre-chat FAQ tab: customer can open & read FAQ answers BEFORE entering a chat room
+      const faqTab = page.locator('#zzchat-widget-host button.ed-pre-tab', { hasText: 'คำถามที่พบบ่อย' });
+      await expect(faqTab).toBeVisible({ timeout: 10_000 });
+      await faqTab.click();
+      const firstFaqBtn = page.locator('#zzchat-widget-host button.ed-pre-faq-q').first();
+      await expect(firstFaqBtn).toBeVisible({ timeout: 10_000 });
+      await firstFaqBtn.click();
+      await expect(page.locator('#zzchat-widget-host .ed-pre-faq-a').first()).toBeVisible();
     } finally {
       page.off('request', listener);
       await page.unroute(embedUrl);
     }
+
+    // 4. Real /demo host page (same local network space -> real WS): start chat, end & leave chat, verify Admin sees resolved status
+    await page.goto(`${LOCAL_URL}/demo`, { waitUntil: 'networkidle' });
+    const demoLauncher = page.locator('#zzchat-widget-host button.ed-launcher');
+    await expect(demoLauncher).toBeVisible({ timeout: 10_000 });
+    await demoLauncher.click();
+
+    const uniqueFirst = `ลูกค้าทดสอบ${Date.now().toString().slice(-4)}`;
+    await page.locator('#zzchat-widget-host #ed-fn').fill(uniqueFirst);
+    await page.locator('#zzchat-widget-host #ed-ln').fill('จบแชต');
+    await page.locator('#zzchat-widget-host #ed-phone').fill('0899998888');
+    await page.locator('#zzchat-widget-host button.ed-submit').click();
+
+    const exitBtn = page.locator('#zzchat-widget-host button.ed-exit-btn', { hasText: 'ออก' });
+    await expect(exitBtn).toBeVisible({ timeout: 10_000 });
+    await exitBtn.click();
+    const confirmOk = page.locator('#zzchat-widget-host button.ed-confirm-ok', { hasText: 'ยืนยันออกจากห้องแชต' });
+    await expect(confirmOk).toBeVisible();
+    await confirmOk.click();
+
+    // Widget leaves cleanly back to pre-chat screen with confirmation banner
+    await expect(page.locator('#zzchat-widget-host .ed-left-notice')).toContainText('คุณออกจากห้องแชตและจบการสนทนาเรียบร้อยแล้ว', {
+      timeout: 10_000,
+    });
+
+    // Verify Admin API sees the room resolved with the customer-left system message
+    const loginRes = await page.request.post(`${LOCAL_URL}/api/auth/login`, {
+      data: { username: 'superadmin', password: '123456' },
+    });
+    const { token } = await loginRes.json();
+    const roomsRes = await page.request.get(`${LOCAL_URL}/api/rooms`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Requested-With': 'ZZChat' },
+    });
+    const roomsList = await roomsRes.json();
+    const endedRoom = roomsList.find((r) => r.customer?.firstName === uniqueFirst);
+    expect(endedRoom, 'Expected ended room in Admin room list').toBeTruthy();
+    expect(endedRoom.status).toBe('resolved');
+    expect(endedRoom.lastMessagePreview).toContain('ออกจากห้องแชต จบการสนทนาแล้ว');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
