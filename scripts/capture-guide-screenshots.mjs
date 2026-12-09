@@ -58,15 +58,27 @@ function runWranglerD1Local(sql) {
 }
 
 function getLocalWidgetSigningSecret() {
-  try {
-    const raw = runWranglerD1Local("SELECT value FROM app_meta WHERE key = 'widget_hmac_secret' LIMIT 1;");
-    const parsed = JSON.parse(raw);
-    const val = parsed?.[0]?.results?.[0]?.value;
-    if (typeof val === 'string' && val.length >= 16) return val;
-  } catch {
-    // ignore
+  const readSecret = () => {
+    try {
+      const raw = runWranglerD1Local("SELECT value FROM app_meta WHERE key = 'widget_hmac_secret' LIMIT 1;");
+      const parsed = JSON.parse(raw);
+      const val = parsed?.[0]?.results?.[0]?.value;
+      if (typeof val === 'string' && val.length >= 16) return val;
+    } catch {
+      // ignore
+    }
+    return '';
+  };
+
+  let secret = readSecret();
+  if (!secret) {
+    const generated = crypto.randomBytes(32).toString('hex');
+    runWranglerD1Local(
+      `INSERT OR IGNORE INTO app_meta (key, value) VALUES ('widget_hmac_secret', '${generated}');`
+    );
+    secret = readSecret() || generated;
   }
-  return '';
+  return secret;
 }
 
 function b64url(buf) {
@@ -138,9 +150,9 @@ function seedLocalGuideDemoData() {
     (
       '${DEMO_CH1}', 'ร้านหลัก', '#058B3E', 1, 'stateless', '2006543210',
       'enc_demo', '••••9a2f', '', '',
-      'whk_guide_shop_demo', 'https://staging.zzchat.xyz', 'cat_general', 1, 1,
+      'whk_guide_shop_demo', 'https://chat.example.com', 'cat_general', 1, 1,
       'Ubot_guide_shop', '@zzshop', 'ZZChat Official', '', 'bot', 'manual',
-      'unverified', 1, 1, 'https://staging.zzchat.xyz/api/webhooks/line/whk_guide_shop_demo',
+      'unverified', 1, 1, 'https://chat.example.com/api/webhooks/line/whk_guide_shop_demo',
       ${now - 60000}, ${now - 30000}, '',
       'limited', 1000, 140, ${now - 60000},
       386, '${ym}', 'adm_pim', ${now - 86400000}, ${now - 60000}
@@ -148,9 +160,9 @@ function seedLocalGuideDemoData() {
     (
       '${DEMO_CH2}', 'ฝ่ายขาย', '#0284C7', 1, 'stateless', '2006543211',
       'enc_demo', '••••4c1e', '', '',
-      'whk_guide_sales_demo', 'https://staging.zzchat.xyz', 'cat_order', 0, 1,
+      'whk_guide_sales_demo', 'https://chat.example.com', 'cat_order', 0, 1,
       'Ubot_guide_sales', '@zzsales', 'ZZChat Sales', '', 'chat', 'manual',
-      'verified', 0, 1, 'https://staging.zzchat.xyz/api/webhooks/line/whk_guide_sales_demo',
+      'verified', 0, 1, 'https://chat.example.com/api/webhooks/line/whk_guide_sales_demo',
       ${now - 120000}, NULL, '',
       'limited', 5000, 820, ${now - 120000},
       192, '${ym}', 'adm_pim', ${now - 43200000}, ${now - 120000}
@@ -204,18 +216,18 @@ function seedLocalGuideDemoData() {
 
     INSERT OR REPLACE INTO line_broadcasts (
       id, line_channel_id, mode, target_tag_ids_json, messages_json,
-      estimated_recipients, sent_recipients, failed_chunks, status, retry_key,
+      estimated_recipients, sent_recipients, failed_chunks, total_chunks, completed_chunks, status, retry_key,
       error_message, created_by_admin_id, created_at, completed_at
     ) VALUES
     (
       'bc_guide_1', '${DEMO_CH1}', 'multicast', '["tag_vip"]',
       '[{"id":"b1","type":"text","content":"โปรโมชั่นพิเศษลูกค้า VIP ลด 20% วันนี้วันเดียว!"}]',
-      320, 320, 0, 'sent', 'rk_guide_1', '', 'adm_pim', ${now - 7200000}, ${now - 7195000}
+      320, 320, 0, 1, 1, 'completed', 'rk_guide_1', '', 'adm_pim', ${now - 7200000}, ${now - 7195000}
     ),
     (
       'bc_guide_2', '${DEMO_CH1}', 'broadcast', '[]',
       '[{"id":"b2","type":"text","content":"แจ้งอัปเดตเวลาทำการใหม่ เปิดบริการทุกวัน 09:00-20:00 น."}]',
-      850, 850, 0, 'sent', 'rk_guide_2', '', 'adm_pim', ${now - 86400000}, ${now - 86390000}
+      850, 850, 0, 1, 1, 'completed', 'rk_guide_2', '', 'adm_pim', ${now - 86400000}, ${now - 86390000}
     );
   `;
   runWranglerD1Local(sql);
@@ -449,7 +461,7 @@ async function captureDevice(browser, encoder, device, hashToFile, manifest, lin
         page,
         [
           page.locator('button', { hasText: 'ตอบลูกค้า' }).first(),
-          page.locator('button', { hasText: 'แนบรูป/ไฟล์' }).first(),
+          page.locator('button', { hasText: 'แนบรูปภาพ' }).first(),
           page.locator('button', { hasText: 'ส่ง' }).last(),
         ],
         vp,
@@ -761,7 +773,7 @@ async function captureDevice(browser, encoder, device, hashToFile, manifest, lin
         page,
         [
           page.locator('text=แชตทั้งหมดในช่วงนี้ >> visible=true').locator('..'),
-          page.locator('h2:visible', { hasText: 'ปริมาณแชตตามช่วงเวลา' }).locator('..').locator('..').locator('..'),
+          page.locator('h2:visible', { hasText: /ปริมาณแชตตาม/ }).locator('..').locator('..').locator('..'),
         ],
         vp,
         6
@@ -913,14 +925,15 @@ async function captureDevice(browser, encoder, device, hashToFile, manifest, lin
       await recordCust(3, await measureBox(custPage, custPage.locator('.ed-panel.open').first(), vp, 4));
 
       // Pin 4: Real /line-form/:token page!
-      if (lineFormUrl) {
-        await custPage.goto(lineFormUrl, { waitUntil: 'networkidle' });
-        await custPage.waitForTimeout(350);
-        await custPage.locator('#firstName').fill('สมชาย');
-        await custPage.locator('#lastName').fill('ใจดี');
-        await custPage.locator('#phone').fill('081-234-5678');
-        await recordCust(4, await measureBox(custPage, custPage.locator('#contact-form').first(), vp, 10));
+      if (!lineFormUrl) {
+        throw new Error('Missing lineFormUrl for customer-experience #4');
       }
+      await custPage.goto(lineFormUrl, { waitUntil: 'networkidle' });
+      await custPage.waitForTimeout(350);
+      await custPage.locator('#firstName').fill('สมชาย');
+      await custPage.locator('#lastName').fill('ใจดี');
+      await custPage.locator('#phone').fill('081-234-5678');
+      await recordCust(4, await measureBox(custPage, custPage.locator('#contact-form').first(), vp, 10));
     } finally {
       await custCtx.close();
     }
@@ -940,10 +953,10 @@ async function main() {
   let browser = null;
   let encoder = null;
   try {
-    serverProc = await ensureLocalServer();
     seedLocalGuideDemoData();
-
     const masterSecret = getLocalWidgetSigningSecret();
+    serverProc = await ensureLocalServer();
+
     const lineFormUrl = masterSecret
       ? `${BASE_URL}/line-form/${signLineFormTokenNode(masterSecret, {
           customerId: DEMO_CUST,

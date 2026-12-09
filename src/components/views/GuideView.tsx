@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Lightbulb,
+  ListChecks,
   Maximize2,
   Monitor,
   Search,
@@ -73,6 +74,13 @@ export function GuideView({ desk, onNavigateTab }: GuideViewProps) {
         ...chapter.keywords,
         ...chapter.keyFacts.flatMap((f) => [f.label, f.value]),
         ...chapter.steps.flatMap((s) => [s.title, s.description, s.desktopHint, s.mobileHint]),
+        ...(chapter.reference
+          ? [
+              chapter.reference.title,
+              chapter.reference.subtitle ?? '',
+              ...chapter.reference.items.flatMap((item) => [item.label, item.detail]),
+            ]
+          : []),
         ...chapter.tips,
       ]
         .join(' ')
@@ -665,6 +673,38 @@ export function GuideView({ desk, onNavigateTab }: GuideViewProps) {
                     })}
                   </div>
                 </div>
+
+                {/* Structured Reference Table/Cards */}
+                {activeChapter.reference && activeChapter.reference.items.length > 0 && (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-3.5 md:p-4 space-y-2.5">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                        <ListChecks className="h-3.5 w-3.5 text-primary shrink-0" />
+                        <span>{activeChapter.reference.title}</span>
+                      </div>
+                      {activeChapter.reference.subtitle && (
+                        <p className="text-[11.5px] text-muted-foreground leading-relaxed">
+                          {activeChapter.reference.subtitle}
+                        </p>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {activeChapter.reference.items.map((item, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-lg border border-border/80 bg-card px-3 py-2 space-y-0.5"
+                        >
+                          <div className="text-xs font-semibold text-foreground leading-snug">
+                            {item.label}
+                          </div>
+                          <div className="text-[11.5px] text-muted-foreground leading-relaxed">
+                            {item.detail}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Tips Section */}
                 {activeChapter.tips.length > 0 && (

@@ -306,7 +306,7 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 844,
         "highlight": {
           "x": 85.64,
-          "y": 25.78,
+          "y": 25.84,
           "w": 12.31,
           "h": 5.69
         }
@@ -321,9 +321,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 800,
         "highlight": {
           "x": 20.55,
-          "y": 0.88,
+          "y": 26.63,
           "w": 24.3,
-          "h": 31.25
+          "h": 17.75
         }
       },
       "mobile": {
@@ -332,9 +332,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 844,
         "highlight": {
           "x": 0,
-          "y": 0,
+          "y": 23.7,
           "w": 100,
-          "h": 29.39
+          "h": 17.77
         }
       }
     },
@@ -344,9 +344,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "width": 1280,
         "height": 800,
         "highlight": {
-          "x": 84.96,
+          "x": 85.48,
           "y": 76.97,
-          "w": 12.23,
+          "w": 11.71,
           "h": 4.06
         }
       },
@@ -388,7 +388,7 @@ export const GUIDE_SCREENSHOTS: Record<
     },
     "4": {
       "desktop": {
-        "src": "/guide/line-inbox-4-desktop.webp",
+        "src": "/guide/line-inbox-3-desktop.webp",
         "width": 1280,
         "height": 800,
         "highlight": {
@@ -639,9 +639,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 800,
         "highlight": {
           "x": 20.7,
-          "y": 28.19,
+          "y": 23.13,
           "w": 77.97,
-          "h": 69.69
+          "h": 74.75
         }
       },
       "mobile": {
@@ -650,9 +650,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 844,
         "highlight": {
           "x": 3.33,
-          "y": 30.98,
+          "y": 26.39,
           "w": 93.33,
-          "h": 60.37
+          "h": 64.96
         }
       }
     },
@@ -674,7 +674,7 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 844,
         "highlight": {
           "x": 53.43,
-          "y": 9.6,
+          "y": 9.7,
           "w": 40.16,
           "h": 6.17
         }
@@ -1031,9 +1031,9 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 800,
         "highlight": {
           "x": 68.44,
-          "y": 61,
+          "y": 53.03,
           "w": 27.1,
-          "h": 19.1
+          "h": 22.13
         }
       },
       "mobile": {
@@ -1042,7 +1042,7 @@ export const GUIDE_SCREENSHOTS: Record<
         "height": 844,
         "highlight": {
           "x": 2.05,
-          "y": 44.79,
+          "y": 37.23,
           "w": 88.47,
           "h": 20.97
         }

@@ -68,7 +68,7 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
     await page.locator('[aria-label="กรองบทเรียนตามกลุ่มการใช้งาน"] button', { hasText: 'ทั้งหมด' }).click();
     await expect(page.getByText('11 บท', { exact: true })).toBeVisible();
 
-    for (const num of ['04', '05', '08', '11']) {
+    for (const num of ['04', '05', '07', '08', '10', '11']) {
       await page.locator('nav[aria-label="สารบัญคู่มือการใช้งาน"] button', { hasText: num }).first().click();
       await expect(page.getByText(`บทที่ ${num}`)).toBeVisible();
       await expect(page.getByText('สิ่งที่ต้องรู้ในบทนี้')).toBeVisible();
@@ -76,6 +76,13 @@ test.describe('Local Admin Dashboard & All 7 Tabs Audit', () => {
       await expect(shotImg).toBeVisible();
       await expect.poll(() => shotImg.evaluate((el) => el.naturalWidth)).toBeGreaterThan(0);
     }
+    await page.locator('nav[aria-label="สารบัญคู่มือการใช้งาน"] button', { hasText: '04' }).first().click();
+    await expect(page.getByText('ประเภทข้อความที่ลูกค้าส่งเข้ามาทาง LINE OA และวิธีแสดงผลใน Inbox')).toBeVisible();
+    await page.locator('nav[aria-label="สารบัญคู่มือการใช้งาน"] button', { hasText: '07' }).first().click();
+    await expect(page.getByText('คอลัมน์ที่เลือกส่งออกได้ในไฟล์ CSV รายชื่อลูกค้า (13 คอลัมน์)')).toBeVisible();
+    await page.locator('nav[aria-label="สารบัญคู่มือการใช้งาน"] button', { hasText: '10' }).first().click();
+    await expect(page.getByText('รายละเอียดสิทธิ์ทีมแอดมินทั้ง 11 รายการ (Granular RBAC Permissions)')).toBeVisible();
+    await page.locator('nav[aria-label="สารบัญคู่มือการใช้งาน"] button', { hasText: '11' }).first().click();
 
     // Step-Synced Gallery navigation (Step 1 -> Step 4) + Mobile view + Lightbox
     await page.locator('[aria-label="เลือกดูภาพตามขั้นตอน"] button', { hasText: '4' }).click();

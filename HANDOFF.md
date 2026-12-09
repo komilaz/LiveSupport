@@ -7,19 +7,45 @@
 
 ## 1. สถานะล่าสุด (Current Snapshot)
 
-- **อัปเดตล่าสุด:** 2026-12-09 18:07 (+07:00)
+- **อัปเดตล่าสุด:** 2026-12-09 19:01 (+07:00)
 - **สภาพแวดล้อมที่ออนไลน์อยู่:**
-  - **Staging (`zzchat-staging`):** ออนไลน์เต็มรูปแบบแล้วบนเวอร์ชัน **Handoff #12B — Pre-Production Full Audit Remediation Phase 1–3 + 12 Audit Fixes** (Version ID `15a188e5-3f63-496d-b9f4-3b18e8d2963b`, Bundle `516.09 KiB / gzip 103.87 KiB`, Startup **8 ms**, Migration `0007_broadcast_chunk_tracking.sql` ✅ 3 คำสั่งใน `1.26 ms`, R2 Custom Domain `media-staging.zzchat.xyz`, Queue `zzchat-staging-line-queue`) ผ่านตรวจ Live Staging HTTPS (**5/5**) และ Playwright Live Staging (**2/2**) ครบ 100%
+  - **Staging (`zzchat-staging`):** ออนไลน์เต็มรูปแบบแล้วบนเวอร์ชัน **Handoff #13 — Admin User Manual Full Audit, Content Upgrade & Clean Screenshot Regeneration** (Version ID `4f726b64-dc1d-412c-8516-629302f7169b`, Bundle `516.09 KiB / gzip 103.87 KiB`, Startup **10 ms**, อัปโหลด 80 Static Assets รวมภาพคู่มือ `/guide/*.webp` 69 ไฟล์, Migration `0007_broadcast_chunk_tracking.sql` ✅, R2 Custom Domain `media-staging.zzchat.xyz`, Queue `zzchat-staging-line-queue`) ผ่านตรวจ Live Staging WebP (**5/5**) และ Playwright Live Staging (**2/2**, `9.5s`) ครบ 100%
     - Admin Dashboard + Widget/API + LINE Webhook/Form: `https://staging.zzchat.xyz`
     - Public Demo (Cross-Origin Widget): `https://demo-staging.zzchat.xyz`
     - Public Media CDN (R2 Custom Domain — 0 Worker Reqs): `https://media-staging.zzchat.xyz`
   - **Production (`chat1` – `chat6`):** **ยังไม่สร้าง/ยังไม่ Deploy** (ผู้ใช้ระงับ Production Go-Live ไว้ชั่วคราว จนกว่าจะสั่งอีกครั้ง; คง `chat1.zzchat.xyz`–`chat6.zzchat.xyz` ไม่มี `demo1`–`demo6` สาธารณะ)
-- **D1 Migration ล่าสุด:** `0007_broadcast_chunk_tracking.sql` (**Local ✅ 3 คำสั่ง** / **Staging Remote ✅ 3 คำสั่งใน 1.26 ms**)
-- **สถานะงานล่าสุด:** แก้ไขและตรวจทวนครบ 40/40 รายการ (Phase 1–3) + 12 จุดเก็บตก, ผ่านทดสอบ Local ครบ 100%, และ **Deploy ขึ้น Staging (`zzchat-staging`) พร้อมตรวจ Live Staging ผ่านครบ 100%** (รอคำสั่งผู้ใช้เรื่อง `git commit`/`git push` และวันขึ้น Production `chat1`)
+- **D1 Migration ล่าสุด:** `0007_broadcast_chunk_tracking.sql` (**Local ✅** / **Staging Remote ✅**)
+- **สถานะงานล่าสุด:** ตรวจสอบและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบทั้ง **11 บท** (แก้ข้อมูลผิด/ขัดแย้ง 7 จุด, เติมรายละเอียดครบทุกฟีเจอร์ถึง Handoff #12B + เพิ่มตารางอ้างอิงโครงสร้าง 3 ชุดสำหรับถอดเป็นเอกสารส่งมอบลูกค้า) พร้อมสร้างภาพ WebP ชุดใหม่สะอาดครบ 88 มุมมอง, **Deploy ขึ้น Staging (`zzchat-staging`) สำเร็จ** และผ่านตรวจ Live Staging ครบ 100% (รอคำสั่งผู้ใช้เรื่อง `git commit`/`git push`)
 
 ---
 
-## 2. งานที่ทำเสร็จแล้วในรอบล่าสุด (Handoff #12 — Pre-Production Full Audit Remediation: Phase 1–3 + Local Verification)
+## 2. งานที่ทำเสร็จแล้วในรอบล่าสุด (Handoff #13 — ตรวจและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบ 11 บท พร้อมถอดเป็นเอกสารส่งมอบลูกค้า)
+
+- **ตรวจสอบเทียบโค้ดจริงทุกหน้าจอและปรับปรุงเนื้อหาครบทั้ง 11 บท** ใน [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts):
+  - **แก้ไขข้อมูลที่ผิด/ขัดแย้ง/ตกยุค 7 จุดสำคัญ:**
+    1. **บทที่ 04 (`line-inbox`):** แก้สิทธิ์ปุ่ม `ส่งฟอร์มขอชื่อ-เบอร์` (ทุกแอดมินที่เปิดห้องนั้นได้กดส่งฟอร์มได้ ไม่ต้องใช้ `canViewCustomers`; สิทธิ์ `canViewCustomers` ใช้เฉพาะตอนบันทึก/แก้ไขชื่อ-เบอร์ 1-Click และ Auto-Detect)
+    2. **บทที่ 04 (`line-inbox`):** แก้ข้อมูลขัดแย้งเรื่องชนิดรูปภาพให้ตรง `prepareImageForLine` (รองรับ `JPG, PNG, WebP, GIF` ≤ `5 MB` และแปลงเป็น JPEG < `1 MB` อัตโนมัติสำหรับ LINE)
+    3. **บทที่ 07 (`customers-export`):** แก้ขอบเขตช่องค้นหาให้ตรงโค้ดจริง (ค้นจาก ชื่อ-นามสกุล, ชื่อ LINE, เบอร์โทร, รายละเอียดลูกค้า และแท็ก — **ไม่ได้ค้นข้อความในแชต**), ลบคำเก่า `"ฟังไฟล์เสียง ดาวน์โหลดเอกสาร"` ให้ตรงนโยบาย Image-Only, แก้ชื่อปุ่ม `"เปิดในกล่องแชต"` → **`เปิดใน Inbox`**, และระบุเกณฑ์จอ 2 คอลัมน์ `≥ 1536px (2xl)`
+    4. **บทที่ 08 (`analytics-report`):** อัปเดตชื่อบทและ Key Facts จาก "กราฟรายชั่วโมง" เป็น **กราฟปรับความละเอียดอัตโนมัติ 3 ระดับ** (`รายชั่วโมง` / `รายวัน` / `รายเดือน`) ตามช่วงวันที่ที่เลือก
+    5. **บทที่ 09 (`faq-canned-organize`):** เพิ่ม `'admin'` ใน `filterGroups` (`['admin', 'superadmin']`) เพราะแอดมินเริ่มต้นได้รับสิทธิ์จัดการข้อความด่วนและแท็กลูกค้า
+    6. **บทที่ 11 (`customer-experience`):** อัปเดตคำว่า `"แนบไฟล์"` → `"แนบรูปภาพ"`, เพิ่ม **แท็บคำถามที่พบบ่อย (FAQ) ตั้งแต่หน้า Pre-chat**, **ปุ่มสีแดง `ออก` เพื่อจบการสนทนาฝั่งลูกค้าเองพร้อมแจ้งเตือนแอดมิน Real-time**, ปุ่มหลังปิดเคส (`เริ่มการสนทนารอบใหม่` / `ออกจากห้องแชต`), และเงื่อนไขฟอร์ม LINE (อายุลิงก์ 24 ชม. + ใช้ครั้งเดียว + Pre-fill)
+  - **เติมรายละเอียดเชิงปฏิบัติครบทั้ง 11 บทสำหรับส่งมอบลูกค้า:** เซสชัน 7 วัน & วิธีรีเซ็ตรหัสผ่านกรณีลืมรหัส, ร่างข้อความแยกห้อง (`ร่าง: ...`), โหลดประวัติก่อนหน้าทีละ 50 ข้อความ, โน้ตภายในบนห้องรอรับ/ปิดเคส, เสียงแจ้งเตือน 3 โทน (รวมโทนโอนแชต/`@mention`), Pin/Mute ซิงก์ข้ามเครื่องต่อแอดมิน, ฟีเจอร์ LINE ฟรี 0 โควต้า (Mark as Read + Loading Animation 15 วิ), Multicast หลายแท็กแบบ OR + สถานะ `"กำลังส่ง..."` ของ Queue, โหมดคีย์ LINE OA 2 แบบ, เวลาทำการกะข้ามคืน (`22:00–02:00`), และเงื่อนไขป้องกันลบหมวด/ลดสิทธิ์ Superadmin
+  - **เพิ่มตารางอ้างอิงโครงสร้าง (`reference`) 3 ชุด** ใน [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) และแสดงผล+จัดทำดัชนีค้นหาใน [GuideView.tsx](file:///d:/zzchat/src/components/views/GuideView.tsx) โดยคงรูปแบบเดิมไว้ทั้งหมด:
+    - **บทที่ 04:** ประเภทข้อความขาเข้าจาก LINE และฟีเจอร์ฟรี (0 โควต้า)
+    - **บทที่ 07:** รายการคอลัมน์ส่งออก CSV ทั้ง **13 คอลัมน์** + UTF-8 BOM / CSV Injection Protection
+    - **บทที่ 10:** รายละเอียดสิทธิ์ทีมแอดมินทั้ง **11 รายการ (Granular RBAC Permissions)** ตรงตาม UI จริง
+- **แก้สคริปต์แคปภาพและสร้างภาพ WebP ชุดใหม่สะอาด 100%:**
+  - [capture-guide-screenshots.mjs](file:///d:/zzchat/scripts/capture-guide-screenshots.mjs): แก้สถานะ Demo Broadcast จาก `'sent'` → `'completed'` (แก้ป้ายแดง `ไม่สำเร็จ` เป็นเขียว `สำเร็จ`), แก้ปุ่มไฮไลต์ `'แนบรูป/ไฟล์'` → `'แนบรูปภาพ'`, แก้ตัวจับหัวข้อกราฟ Analytics เป็น `/ปริมาณแชตตาม/`, เปลี่ยนโดเมนตัวอย่างใน Demo LINE OA เป็น `https://chat.example.com`, และสร้าง `widget_hmac_secret` บน Local อัตโนมัติหากฐานข้อมูลเพิ่งรีเซ็ตใหม่ (ป้องกันข้ามภาพขั้นตอนที่ 4 บทที่ 11)
+  - รีเซ็ต Local D1 (`0001`–`0007` + `scripts/seed.sql`) และ DO Cache ให้สะอาด แล้วรัน `npm run guide:screenshots` ได้ภาพ WebP ชุดใหม่ครบทั้ง **11 บท × 4 ขั้นตอน × 2 อุปกรณ์ (88 มุมมอง / 69 ไฟล์ Deduplicated รวม 3.73 MB)** ใน `public/guide/` + [guideScreenshots.generated.ts](file:///d:/zzchat/src/components/guide/guideScreenshots.generated.ts)
+- **ผลการทดสอบ Local & Deploy Staging (100% PASS):**
+  - `npm run lint` → 0 errors
+  - `npm run build` → สำเร็จใน `1.48s`
+  - `npx playwright test` ([smoke-audit.spec.mjs](file:///d:/zzchat/tests/e2e/smoke-audit.spec.mjs) เพิ่มตรวจตารางอ้างอิงบทที่ 04/07/10 + ตรวจโหลดภาพ WebP ครบ) → **3/3 Local E2E passed** (0 console/page/5xx errors, 0 horizontal overflow)
+  - **Deploy Staging (`zzchat-staging`) สำเร็จ:** `npm run release:staging` (`No migrations to apply!`, อัปโหลด 80 Static Assets ใน 1.93s, Version ID `4f726b64-dc1d-412c-8516-629302f7169b`, Startup **10 ms**), Live Staging WebP Checks (**5/5** `200 image/webp`) และ Playwright Live Staging (**2/2**, `9.5s`) ผ่านครบ 100%
+
+---
+
+## 2A. งานรอบก่อนหน้า (Handoff #12 — Pre-Production Full Audit Remediation: Phase 1–3 + Local Verification)
 
 ### 2.1 Phase 1 — P0 Critical Bugs, Security, Data Loss & Build Hardening (17 รายการ)
 - **Media & LINE Broadcast Queues:**
@@ -355,10 +381,10 @@
 
 ## 5. งานถัดไปที่รอทำ (Next Steps)
 
-1. **ทดสอบใช้งานจริงบน Staging (`https://staging.zzchat.xyz` & `https://demo-staging.zzchat.xyz`):**
-   - ทดสอบนโยบาย Image-Only (Web Widget + Admin Inbox + LINE OA), ปุ่ม Pin ทุกแอดมิน, Lightbox เต็มจอใน Widget, โหลดข้อความก่อนหน้าไม่เด้ง และกราฟ Analytics โหมด `7d`/`today`/`all`
+1. **ตรวจใช้งานคู่มือชุดใหม่บน Staging (`https://staging.zzchat.xyz`)** — เปิดปุ่ม **`คู่มือ`** มุมขวาบนเพื่อตรวจเนื้อหาทั้ง 11 บท ตารางอ้างอิงบทที่ 04/07/10 และภาพชุดใหม่ทั้งคอมพิวเตอร์และมือถือ
 2. **รออนุมัติ `git commit` & `git push`** ตามกติกา [AGENTS.md](file:///d:/zzchat/AGENTS.md)
-3. **เมื่อ Staging ผ่านการทดสอบและผู้ใช้สั่ง Go-Live — ขึ้น Production ระยะที่ 1 (`chat1`)** *(ต้องขออนุมัติแยกตาม `AGENTS.md`)*:
+3. **ถอดคู่มือเป็นเอกสารส่งมอบลูกค้า (อนาคต):** สามารถดึงโครงสร้างเนื้อหาจาก [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) และภาพ WebP สะอาดจาก `public/guide/` ไปสร้างเป็นไฟล์ Markdown / PDF ส่งมอบลูกค้าได้ทันที
+4. **เมื่อ Staging ผ่านการทดสอบและผู้ใช้สั่ง Go-Live — ขึ้น Production ระยะที่ 1 (`chat1`)** *(ต้องขออนุมัติแยกตาม `AGENTS.md`)*:
    - สร้าง `zzchat-chat1-db` (`--location=apac`) และ `zzchat-chat1-uploads` (ปิด `r2.dev` + Custom Domain + R2 Lifecycle Rule 90 วัน) และ Cloudflare Queue `zzchat-chat1-line-queue`
    - เพิ่มบล็อก `env.chat1` ใน `wrangler.local.jsonc` (`chat1.zzchat.xyz`, `PUBLIC_CHAT_ORIGIN`, `PUBLIC_MEDIA_ORIGIN`, `TURNSTILE_SITE_KEY`, `TURNSTILE_HOSTNAMES`)
    - รัน `npm run release:prod:dry` → `npm run release:prod` (**ห้ามรัน `seed.sql` หรือ `seed-staging.sql` บน Production เด็ดขาด**)
@@ -394,6 +420,7 @@ npm run release:prod
 
 ## 7. ประวัติรอบงาน (Handoff Log)
 
+- **2026-12-09 (Handoff #13 — ตรวจสอบและปรับปรุงคู่มือการใช้งานระบบหลังบ้านครบ 11 บท พร้อมถอดเป็นเอกสารส่งมอบลูกค้า + แคปภาพ WebP ใหม่ครบ 88 มุมมอง + Deploy Staging สำเร็จ):** ตรวจเทียบคู่มือกับซอร์สโค้ดจริงหลัง Handoff #10–#12B และแก้ไขจุดผิด/ขัดแย้ง 7 จุด + เติมรายละเอียดเชิงปฏิบัติครบทั้ง 11 บทใน [guideData.ts](file:///d:/zzchat/src/components/guide/guideData.ts) พร้อมเพิ่มตารางอ้างอิงโครงสร้าง (`reference`) 3 ชุด (ประเภทข้อความ LINE, 13 คอลัมน์ CSV, 11 สิทธิ์ RBAC) ใน [GuideView.tsx](file:///d:/zzchat/src/components/views/GuideView.tsx) โดยคงเลย์เอาต์เดิม; แก้บั๊กสคริปต์ [capture-guide-screenshots.mjs](file:///d:/zzchat/scripts/capture-guide-screenshots.mjs) (`completed`, `แนบรูปภาพ`, `/ปริมาณแชตตาม/`, `https://chat.example.com`, auto-seed `widget_hmac_secret`) และแคปภาพชุดใหม่จาก Local D1 สะอาดครบ 88 มุมมอง (69 ไฟล์ WebP, 3.73 MB); ผ่าน Local (`lint`, `build`, Playwright Local **3/3** รวมตรวจตารางอ้างอิงใน [smoke-audit.spec.mjs](file:///d:/zzchat/tests/e2e/smoke-audit.spec.mjs)), **Deploy ขึ้น `zzchat-staging` สำเร็จ** (Version ID `4f726b64-dc1d-412c-8516-629302f7169b`, Startup **10 ms**, อัปโหลด 80 Static Assets), และตรวจ Live Staging WebP (**5/5**) + Playwright Live Staging (**2/2**, `9.5s`) ผ่านครบ 100% (รอคำสั่ง Git Commit & Push)
 - **2026-12-09 (Handoff #12C — Deploy Staging `zzchat-staging` สำเร็จ + Live Verification ผ่าน 100%):** รัน `npm run release:staging` อัปเดต Remote D1 `zzchat-staging-db` ด้วย `0007_broadcast_chunk_tracking.sql` (**3 คำสั่งใน 1.26 ms** ✅) และ Deploy `zzchat-staging` (Version ID `15a188e5-3f63-496d-b9f4-3b18e8d2963b`, Upload `516.09 KiB / gzip 103.87 KiB`, Startup **8 ms**, Static Assets +13 ไฟล์ รวม `/widget.js`); ตรวจ Live Staging HTTPS (**5/5**) และ Playwright Live Staging (**2/2**, `9.4s`) ผ่านครบ 100% (ยังไม่แตะ Production `chat1` ตามคำสั่ง; รอผู้ใช้ยืนยัน Git Commit & Push)
 - **2026-12-09 (Handoff #12B — ตรวจทวนโค้ดจริงครบ 40/40 รายการ Phase 1–3 + ปิดบั๊กตกหล่นอีก 12 จุด):** ตรวจเทียบโค้ดทุกไฟล์กับ `pre_production_full_audit_report.md` และปิดจุดสำคัญเพิ่มอีก 12 จุด: อุด RBAC bypass ใน `updateCustomerProfile` + ย้าย SQL scope ก่อน `LIMIT 150` ใน `getAdminInitBundle`/`listRooms` ([workers/db.ts](file:///d:/zzchat/workers/db.ts)), แก้ Widget Lightbox ที่ถูก `transform` ของ `panelEl` กักไว้ใน 392px + แก้ปุ่มโหลดข้อความเก่าค้าง `disabled` ตอนโหลดสำเร็จ + รองรับ `<head>` `data-mount` + หด textarea หลังส่ง ([workers/widgetBundle.ts](file:///d:/zzchat/workers/widgetBundle.ts)), แก้ตรรกะเวลาทำการกะข้ามคืนเมื่อเมื่อวานปิด ([src/shared/types.ts](file:///d:/zzchat/src/shared/types.ts), [workers/widgetBundle.ts](file:///d:/zzchat/workers/widgetBundle.ts)), แก้กราฟ Analytics `all` ไม่ตัดห้องเมื่อวาน, เพิ่ม `try/catch` รอบ `LINE_QUEUE.sendBatch` ([workers/lineService.ts](file:///d:/zzchat/workers/lineService.ts)), แก้ `Escape` ปิด `/` canned popover + คืน draft ตรง `roomId` ([InboxView.tsx](file:///d:/zzchat/src/components/views/InboxView.tsx)), เติม `+` บน modal ส่งออก ([CustomersView.tsx](file:///d:/zzchat/src/components/views/CustomersView.tsx)), เติม `aria-label` บนปุ่มไอคอน LINE OA ([LineSettingsSection.tsx](file:///d:/zzchat/src/components/views/LineSettingsSection.tsx)), และลบ Dead Code ที่เหลือ (`markRoomReadIfUnread`, `claimRoomMarkAsReadToken`, `markLineRoomAsReadAsync`); ทดสอบซ้ำผ่านครบ 100% (`lint`, `build` 1.61s, Overnight 5/5, `verify-local` 13/13, `verify-line-local` 9/9, Playwright Local 3/3, `release:staging:dry` OK)
 - **2026-12-09 (Handoff #12 — Pre-Production Full Audit Remediation Phase 1–3 + Phase 4 Local Verification ครบ 100%, ยังไม่ Deploy Prod):** ดำเนินการครบตามรายงาน `pre_production_full_audit_report.md` ทั้ง 39 รายการ + 2 นโยบายยืนยัน (Image-Only 2 ฝั่ง และ Pin unlock สำหรับทุกแอดมิน): เพิ่ม Migration [0007_broadcast_chunk_tracking.sql](file:///d:/zzchat/migrations/0007_broadcast_chunk_tracking.sql) ติดตาม Broadcast chunks + `cleanupStuckLineBroadcasts` ใน Cron, ย้าย `line_mark_read`/`line_loading_animation` ลง Queue ตัด DO Self-RPC, อุดช่อง RBAC `categoryIds = []` + Composite Cursor `beforeId` + `room:removed` + `volumeGranularity` บน Analytics, Widget `<head>` DOMContentLoaded + close WS on `resolved` + `localStorage` 10 นาที + Scroll anchor preserve, ล้างบั๊ก race/edge cases ครบทั้ง UI & LINE, ตัด `buildWidgetScript` ออกจาก Worker bundle (`E-1`), ยุบ `broadcastQueuedCustomersPosition` เป็น lightweight `SELECT id` + `queue:position` (`E-2`), ลด DO SQLite writes (`E-4`), ใช้ `getReadDb` on `/api/line/broadcasts` (`E-5`), และลบ Dead Code (`E-6`); ผ่าน `npm run lint`, `npm run build` (1.47s), `verify-local.mjs` (**13/13**), `verify-line-local.mjs` (**9/9**), Playwright Local (**3/3**), และ `release:staging:dry` (**OK**) ครบทุกข้อ (รอคำสั่งอนุมัติ Staging & Git Commit/Push; Production `chat1` ยังคงระงับตามคำสั่ง)
